@@ -539,6 +539,7 @@ steps:
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
       tests/models/qwen4_exp/test_qsa_indexer_compact.py
+      tests/models/qwen4_exp/test_qsa_indexer_launch_config.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
   mirror:
     amd:

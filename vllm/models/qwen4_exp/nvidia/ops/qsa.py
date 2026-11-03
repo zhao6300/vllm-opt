@@ -11,18 +11,13 @@ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
 )
 from vllm.models.qwen4_exp.nvidia.ops import qsa_fp8
 from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+    _is_sm120,
     qsa_selected_tokens,
     qsa_selection_count,
     qsa_selection_width,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-
-
-@lru_cache(maxsize=1)
-def _is_sm120() -> bool:
-    """True on sm_120 (RTX PRO 6000 Blackwell): selects the sm_120 tuning table."""
-    return current_platform.get_device_capability() == (12, 0)
 
 
 @triton.jit
