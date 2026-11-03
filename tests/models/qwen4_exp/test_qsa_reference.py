@@ -1894,8 +1894,12 @@ def test_qsa_decode_selection_correctness(
         ([3, 33], [5120, 4224]),
         ([1030, 64], [5120, 4224]),
         ([1030, 64], [140_000, 139_264]),
+        (
+            [300] + [1, 2, 3, 4] * 25,
+            [5120 - 896 * (i % 2) for i in range(101)],
+        ),
     ],
-    ids=["small-chunk", "large-chunk", "large-chunk-wide"],
+    ids=["small-chunk", "large-chunk", "large-chunk-wide", "mixed-step"],
 )
 def test_qsa_prefill_selection_correctness(
     monkeypatch: pytest.MonkeyPatch,
@@ -1910,7 +1914,9 @@ def test_qsa_prefill_selection_correctness(
     # max_seq_len, not page geometry. seq_len_slack > 0 simulates the
     # spec-decode case where the bound is an over-estimate. force_chunk
     # drives the logits budget to one row per chunk. large-chunk-wide
-    # covers gvr_2's streaming prefill engine on SM100.
+    # covers gvr_2's streaming prefill engine on SM100. mixed-step is one long
+    # chunk beside many requests of one to four rows, which launches the
+    # compact row-tile grid.
     if force_chunk:
         monkeypatch.setenv("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "0")
     torch.manual_seed(2)
