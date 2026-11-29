@@ -220,6 +220,15 @@ matrix). Every N steps each worker logs CUDA-event averages:
   earlier step to come back from stage 1. Both stages idling with a large
   `token_wait` (or `recv_wait` on stage 1) means the round trip through the
   stages, not either stage's work, limits the pipeline. That is when M=3 helps.
+- With data parallelism the line ends with `dp_sync X (host Y, Z/step)`: the
+  per-step DP all-reduce (a CPU collective on the host). `host` is how long the
+  host waited in it, `dp_sync` is how long the stream sat idle meanwhile, and
+  `Z` is the collectives per step (above 1, dummy batches ran between steps).
+  `dp_sync` far below `host` means the host ran ahead of the GPU and the wait
+  cost nothing. `dp_sync` close to `host` means the GPU starved while the host
+  waited for the slowest rank. `dp_sync` is part of `execute`, so `busy` counts
+  it. DP ranks log windows of N steps from their own step counters, so compare
+  ranks by log timestamp, not by line.
 
 The host never synchronizes; events are read once they complete.
 

@@ -6,8 +6,10 @@ uniformly across DP ranks."""
 
 from unittest import mock
 
+import torch
+
 from vllm.config.compilation import CUDAGraphMode
-from vllm.v1.worker.gpu import dp_utils
+from vllm.v1.worker.gpu import dp_utils, pp_step_profiler
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 
 
@@ -208,3 +210,57 @@ def test_full_decode_steps_are_never_sent_eager(monkeypatch):
             dp_rank=0,
         )
     decide.assert_not_called()
+
+
+def test_dp_sync_is_timed_when_the_step_profiler_is_on(monkeypatch):
+    """The per-step DP all-reduce is a `dp_sync` span: the host's wait and the
+    stream's idle time during it."""
+    now = {"gpu": 0.0, "host": 0.0}
+
+    class _Event:
+        def record(self):
+            self.t = now["gpu"]
+
+        def query(self):
+            return True
+
+        def elapsed_time(self, other):
+            return other.t - self.t
+
+    prof = pp_step_profiler.PPStepProfiler(
+        interval=100,
+        label="pp_rank=0 dp_rank=0",
+        event_factory=_Event,
+        log=lambda *args: None,
+        clock=lambda: now["host"],
+    )
+    monkeypatch.setattr(pp_step_profiler, "_profiler", prof)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    def slow_all_reduce(tensor):
+        now["gpu"] += 1.5  # The stream idles for the last 1.5 ms of the wait.
+        now["host"] += 0.004
+        tensor[0][1] = 8
+        tensor[1][1] = CUDAGraphMode.NONE.value
+
+    desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.NONE, num_tokens=4, num_reqs=2
+    )
+    prof.begin_step()
+    with mock.patch.object(dp_utils, "get_dp_group") as mock_group:
+        mock_group.return_value.cpu_all_reduce_ = slow_all_reduce
+        dp_utils.sync_cudagraph_and_dp_padding(
+            cudagraph_manager=None,
+            desired_batch_desc=desc,
+            num_tokens=4,
+            num_reqs=2,
+            uniform_token_count=None,
+            dp_size=2,
+            dp_rank=0,
+        )
+    prof.begin_step()  # Closes the first step.
+
+    summary = prof.stats.summary()
+    assert summary["dp_sync"] == 1.5
+    assert summary["dp_sync_host"] == 4.0
+    assert summary["dp_syncs"] == 1.0

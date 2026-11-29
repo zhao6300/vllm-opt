@@ -1052,7 +1052,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PP_SEND_BUFFERS": lambda: int(os.getenv("VLLM_PP_SEND_BUFFERS", "0")),
     # Log per-rank PP step timings (GPU time from CUDA events: step cadence,
     # execute, receive and send waits, sampling, drafting) averaged over this
-    # many steps. 0 disables it.
+    # many steps. With data parallelism it also reports the per-step DP
+    # all-reduce: the host's wait and the stream's idle time during it. 0
+    # disables it.
     "VLLM_PP_STEP_PROFILE_INTERVAL": lambda: int(
         os.getenv("VLLM_PP_STEP_PROFILE_INTERVAL", "0")
     ),
