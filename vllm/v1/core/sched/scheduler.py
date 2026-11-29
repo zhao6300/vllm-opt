@@ -971,24 +971,25 @@ class Scheduler(SchedulerInterface):
             for new, old in zip(theta, self._logged_fit, strict=True)
         ):
             self._logged_fit = theta
-            assert self.cost_fit is not None
-            window = self.cost_fit.solver.diagnostics(theta)
-            logger.info(
-                "Prefill cost model fitted: fixed %.2f ms, %.4g ms/token, "
-                "%.3g ms/token/context (%d steps this round; window of %d steps, "
-                "%d with prefill, token std %.0f, attention work std %.3g, "
-                "residual %.1f ms, median period %.1f ms)",
-                fixed_ms,
-                ms_per_token,
-                ms_per_token_context,
-                len(samples),
-                window.steps,
-                window.prefill_steps,
-                window.tokens_std,
-                window.attn_work_std,
-                window.residual_ms,
-                window.median_period_ms,
-            )
+            if envs.VLLM_PREFILL_COST_FIT_LOG:
+                assert self.cost_fit is not None
+                window = self.cost_fit.solver.diagnostics(theta)
+                logger.info(
+                    "Prefill cost model fitted: fixed %.2f ms, %.4g ms/token, "
+                    "%.3g ms/token/context (%d steps this round; window of %d steps, "
+                    "%d with prefill, token std %.0f, attention work std %.3g, "
+                    "residual %.1f ms, median period %.1f ms)",
+                    fixed_ms,
+                    ms_per_token,
+                    ms_per_token_context,
+                    len(samples),
+                    window.steps,
+                    window.prefill_steps,
+                    window.tokens_std,
+                    window.attn_work_std,
+                    window.residual_ms,
+                    window.median_period_ms,
+                )
         if self.prefill_target is not None:
             self.prefill_target.fixed_ms = fixed_ms
             seqs = [
