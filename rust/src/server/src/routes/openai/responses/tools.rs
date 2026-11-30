@@ -96,6 +96,9 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
                 })),
             }
         }
+        // Like Python, which keys only named tools: a built-in tool has no
+        // name to replace it by, so it is appended.
+        built_in => tools.push(built_in),
     }
 }
 
@@ -165,6 +168,9 @@ impl ResponsesToolNames {
                         });
                     }
                 }
+                // Built-in tools are never shown to the model, like Python's
+                // `get_function_tools`.
+                _ => {}
             }
         }
         (chat_tools, Self { namespaced })
@@ -206,7 +212,7 @@ impl ResponsesToolNames {
             .iter()
             .filter_map(|tool| match tool {
                 ResponsesTool::Namespace(namespace) => Some(namespace),
-                ResponsesTool::Function(_) => None,
+                _ => None,
             })
             .flat_map(|namespace| {
                 namespace
@@ -289,6 +295,69 @@ mod tests {
         assert_eq!(shown[1].description.as_deref(), Some("Get a contact."));
         assert_eq!(shown[1].parameters, json!({"type": "object"}));
         assert_eq!(shown[1].strict, Some(true));
+    }
+
+    #[test]
+    fn built_in_tools_are_kept_for_the_echo_and_hidden_from_the_model() {
+        let tools = request_tools(json!([
+            {"type": "web_search", "search_context_size": "low"},
+            {"type": "function", "name": "lookup"},
+            namespace("crm", &["get_contact"]),
+            {"type": "code_interpreter", "container": {"type": "auto"}},
+        ]));
+
+        let (shown, _) = ResponsesToolNames::convert(&tools);
+
+        let names = shown.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["lookup", "crm__get_contact"]);
+        expect![[r#"
+            [
+                "built-in web_search",
+                "lookup: ",
+                "crm: Grouped tools. [get_contact: ]",
+                "built-in code_interpreter",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+        assert_eq!(
+            serde_json::to_value(&tools[0]).unwrap(),
+            json!({"type": "web_search", "search_context_size": "low"})
+        );
+    }
+
+    #[test]
+    fn a_misspelled_tool_type_is_still_rejected() {
+        let error = serde_json::from_value::<Vec<ResponsesTool>>(json!([
+            {"type": "function", "name": "lookup"},
+            {"type": "web_serch"},
+        ]))
+        .expect_err("misspelled tool type");
+
+        let report = error.to_report_string();
+        assert!(report.contains("unknown variant `web_serch`"), "{report}");
+        assert!(report.contains("`web_search_preview`"), "{report}");
+    }
+
+    #[test]
+    fn built_in_tools_of_additional_tools_items_are_appended() {
+        let (_, tools) = hoist(
+            json!([additional_tools(json!([
+                {"type": "web_search"},
+                function("get_time", ""),
+                {"type": "web_search"},
+            ]))]),
+            json!([function("get_weather", "")]),
+        );
+
+        expect![[r#"
+            [
+                "get_weather: ",
+                "built-in web_search",
+                "get_time: ",
+                "built-in web_search",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
     }
 
     #[test]
@@ -407,6 +476,10 @@ mod tests {
                         .map(|NamespacedTool::Function(f)| function(f))
                         .join(", ")
                 ),
+                built_in => {
+                    let built_in = serde_json::to_value(built_in).unwrap();
+                    format!("built-in {}", built_in["type"].as_str().unwrap())
+                }
             })
             .collect()
     }

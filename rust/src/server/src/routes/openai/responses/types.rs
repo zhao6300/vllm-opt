@@ -222,9 +222,15 @@ pub enum PromptCacheTtl {
 /// One Responses API tool.
 ///
 /// The function tool is the chat-completions [`Function`] flattened next to
-/// `type`. Built-in tool types (web search, code interpreter, MCP, ...) are
-/// rejected during deserialization because this frontend has no built-in
-/// tool executor.
+/// `type`. The built-in tool types (web search, code interpreter, MCP, ...)
+/// are accepted and never shown to the model, as in the Python frontend
+/// without a tool server, where `get_function_tools` drops them: this
+/// frontend has no built-in tool executor, and clients such as Codex declare
+/// `web_search` in every request. Only their definitions are kept, to echo.
+/// A tool choice that names one is still rejected (see
+/// `normalize_tool_choice`). The type names are those of the OpenAI SDK's
+/// `Tool` union, so a misspelled `type` is still an error. Custom tools are
+/// not accepted yet.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ResponsesTool {
@@ -232,7 +238,29 @@ pub enum ResponsesTool {
     /// Function tools grouped under a namespace. The model sees each one as
     /// `<namespace>__<name>`; see `tools.rs`.
     Namespace(NamespaceTool),
+    FileSearch(BuiltInTool),
+    Computer(BuiltInTool),
+    ComputerUsePreview(BuiltInTool),
+    WebSearch(BuiltInTool),
+    #[serde(rename = "web_search_2025_08_26")]
+    WebSearch20250826(BuiltInTool),
+    Mcp(BuiltInTool),
+    CodeInterpreter(BuiltInTool),
+    ProgrammaticToolCalling(BuiltInTool),
+    ImageGeneration(BuiltInTool),
+    LocalShell(BuiltInTool),
+    Shell(BuiltInTool),
+    ToolSearch(BuiltInTool),
+    WebSearchPreview(BuiltInTool),
+    #[serde(rename = "web_search_preview_2025_03_11")]
+    WebSearchPreview20250311(BuiltInTool),
+    ApplyPatch(BuiltInTool),
 }
+
+/// The definition of a built-in tool: every field next to `type`, unread and
+/// echoed as sent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BuiltInTool(pub serde_json::Map<String, serde_json::Value>);
 
 /// Responses API `namespace` tool.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

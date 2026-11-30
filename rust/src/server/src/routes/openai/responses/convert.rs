@@ -152,6 +152,7 @@ pub(crate) fn prepare_responses_request(
     let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
     let requested_tool_choice =
         normalize_tool_choice(tool_choice, &tools, &tool_names, converted_tools.is_empty())?;
+    let requested_auto = matches!(requested_tool_choice, None | Some(ChatToolChoice::Auto));
     let tool_context = ResolvedToolContext::new(
         &messages,
         converted_tools,
@@ -160,7 +161,14 @@ pub(crate) fn prepare_responses_request(
     )
     .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
 
-    let tool_choice_echo = echo_tool_choice(&tool_context);
+    // Python turns `auto` into `none` only when `tools` is empty: with
+    // built-in tools alone it stays `auto`, though the model is shown none.
+    let tool_choice_echo = match tool_context.tool_choice {
+        ChatToolChoice::None if requested_auto && !tools.is_empty() => {
+            ResponseToolChoice::Value(ToolChoiceValue::Auto)
+        }
+        _ => echo_tool_choice(&tool_context),
+    };
 
     let reasoning_effort = reasoning.as_ref().and_then(|reasoning| reasoning.effort);
 
@@ -918,6 +926,102 @@ mod tests {
             }
         );
         expect![[r#"{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"crm__get_contact"}]}"#]].assert_eq(&serde_json::to_string(&prepared.meta.tool_choice).unwrap());
+    }
+
+    /// Built-in tools (Codex declares `web_search` in every request) are
+    /// accepted and echoed, and the model is shown the function tools alone.
+    #[test]
+    fn built_in_tools_are_echoed_and_not_shown_to_the_model() {
+        let tools = json!([
+            {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+            {"type": "web_search", "search_context_size": "low"},
+            {"type": "mcp", "server_label": "deepwiki", "server_url": "https://example.com"},
+            {"type": "web_search_preview_2025_03_11"},
+        ]);
+        let request: ResponsesRequest =
+            serde_json::from_value(json!({"input": "hi", "tools": tools.clone()}))
+                .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default())
+            .expect("prepare request");
+
+        let names = prepared.chat_request.tool_context.initial_tools.iter().map(|t| &t.name);
+        assert_eq!(names.collect::<Vec<_>>(), ["lookup"]);
+        assert_eq!(serde_json::to_value(&prepared.meta.tools).unwrap(), tools);
+    }
+
+    /// Python turns `auto` into `none` only without `tools`: built-in tools
+    /// alone keep it, an explicit `none` stays `none`.
+    #[test]
+    fn the_echoed_tool_choice_is_auto_with_built_in_tools_alone() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let echoed = |tools: Value, tool_choice: Option<&str>| {
+            let mut request = json!({"input": "hi", "tools": tools});
+            if let Some(choice) = tool_choice {
+                request["tool_choice"] = json!(choice);
+            }
+            let request = serde_json::from_value(request).expect("deserialize request");
+            let prepared = prepare_responses_request(request, &served, Default::default())
+                .expect("prepare request");
+            serde_json::to_value(prepared.meta.tool_choice).unwrap()
+        };
+        let web_search = json!([{"type": "web_search"}]);
+
+        assert_eq!(echoed(web_search.clone(), None), json!("auto"));
+        assert_eq!(echoed(web_search.clone(), Some("auto")), json!("auto"));
+        assert_eq!(echoed(web_search, Some("none")), json!("none"));
+        assert_eq!(echoed(json!([]), None), json!("none"));
+    }
+
+    /// With no function tool the model can call, a tool choice that requires
+    /// a call can never be satisfied, as in Python's `require_function_tools`.
+    #[test]
+    fn a_required_call_needs_a_function_tool_besides_the_built_in_ones() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let prepare = |tools: Value, tool_choice: Value| {
+            let request = serde_json::from_value(
+                json!({"input": "hi", "tools": tools, "tool_choice": tool_choice}),
+            )
+            .expect("deserialize request");
+            prepare_responses_request(request, &served, Default::default())
+        };
+        let web_search = json!([{"type": "web_search"}]);
+
+        let Err(required) = prepare(web_search.clone(), json!("required")) else {
+            panic!("required without a function tool");
+        };
+        let Err(named) = prepare(web_search, json!({"type": "function", "name": "lookup"})) else {
+            panic!("named function without a function tool");
+        };
+        expect![[r#"
+            (
+                InvalidRequest {
+                    message: "tool_choice requires at least one available tool",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+                InvalidRequest {
+                    message: "Tool choice 'function' not found in 'tools' parameter.",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+            )
+        "#]]
+        .assert_debug_eq(&(required, named));
+        let with_function = json!([{"type": "web_search"}, {"type": "function", "name": "lookup"}]);
+        assert!(prepare(with_function, json!("required")).is_ok());
     }
 
     #[test]

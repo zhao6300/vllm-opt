@@ -1422,6 +1422,32 @@ async fn responses_additional_tools_item_declares_tools() {
     }
 }
 
+/// Built-in tool types are accepted and echoed, but never offered to the
+/// model, as in Python without a tool server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_built_in_tools_are_accepted_and_echoed() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let built_in_tools = json!([
+        {"type": "web_search_preview"},
+        {"type": "web_search", "search_context_size": "low"},
+    ]);
+
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": built_in_tools
+        }),
+    )
+    .await;
+
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["tools"], built_in_tools);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_store_dependent_features_are_rejected() {
@@ -1482,13 +1508,14 @@ async fn responses_store_dependent_features_are_rejected() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
 
-    // Built-in tool types are rejected: only function tools are supported.
+    // A misspelled tool type is an error (the built-in types are accepted, see
+    // `responses_built_in_tools_are_accepted_and_echoed`).
     let response = responses_call(
         &app,
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "input": "hello",
-            "tools": [{"type": "web_search_preview"}]
+            "tools": [{"type": "web_serch"}]
         }),
     )
     .await;
@@ -1497,7 +1524,7 @@ async fn responses_store_dependent_features_are_rejected() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
     let message = json["error"]["message"].as_str().expect("error message");
     assert!(
-        message.contains("tools[0]") && message.contains("web_search_preview"),
+        message.contains("tools[0]") && message.contains("web_serch"),
         "{message}"
     );
 
