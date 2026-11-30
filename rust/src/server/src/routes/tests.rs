@@ -75,6 +75,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
 mod decisions;
 mod responses;
 
@@ -859,6 +860,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }
 }
 
@@ -1145,8 +1147,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/v1/decisions"),
         ("POST", "/v1/systemone"),
@@ -1679,11 +1679,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 3] = [
-        "/v1/messages/render",
-        "/v1/chat/completions/derender",
-        "/v1/completions/derender",
-    ];
+    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -2065,6 +2061,7 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
         "/v1/chat/completions/render",
         "/v1/completions/render",
         "/v1/responses/render",
+        "/v1/messages/render",
     ] {
         let response = disabled
             .clone()
@@ -2724,6 +2721,7 @@ async fn render_list_models_reports_configured_max_model_len() {
 async fn render_accepts_lora_adapter_model() {
     let mut app = build_render_router(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic: Default::default(),
         ..test_render_state(Some(128))
     }));
 
@@ -2883,6 +2881,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }))
 }
 
@@ -3185,6 +3184,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            anthropic: Default::default(),
         }));
         let (status, json) = post_json(
             &mut app,

@@ -3153,6 +3153,7 @@ fn render_state_with(backend: FakeRenderBackend) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), 1024),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }
 }
 
@@ -3372,6 +3373,7 @@ async fn render_chat_rejects_unknown_model() {
 async fn render_chat_accepts_lora_adapter_model() {
     let service = RenderServiceImpl::new(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic: Default::default(),
         ..render_state()
     }));
     let chat = pb::ChatRequest {
@@ -3941,6 +3943,7 @@ async fn render_raw_chat_enforces_validation_parity() {
 async fn render_raw_chat_accepts_lora_adapter_model() {
     let service = RenderServiceImpl::new(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic: Default::default(),
         ..render_state()
     }));
     let body = serde_json::json!({

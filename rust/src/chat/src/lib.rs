@@ -257,6 +257,12 @@ impl ChatRequestProcessor {
         self.backend.chat_renderer().render_completion_suffix(prompt, suffix)
     }
 
+    /// Whether the renderer is a Jinja chat template, which can also render
+    /// a request's own `chat_template`.
+    pub fn renders_request_chat_template(&self) -> bool {
+        self.backend.chat_renderer().renders_request_chat_template()
+    }
+
     /// Render one request's chat template, without media, tokenization or
     /// validation. Rendering blocks, so call it off the async workers.
     pub fn render(&self, request: &ChatRequest) -> Result<RenderedPrompt> {
