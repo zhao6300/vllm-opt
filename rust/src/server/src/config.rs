@@ -103,6 +103,9 @@ pub struct ApiServerOptions {
     /// `/server_info` is not registered, and neither `vllm:cache_config_info`
     /// nor the KV connector metrics are exported.
     pub expose_deployment_info: bool,
+    /// Keep Responses API responses in memory for retrieval, `background`,
+    /// and `previous_response_id` (`VLLM_ENABLE_RESPONSES_API_STORE`).
+    pub enable_responses_api_store: bool,
     /// When `true`, register the LoRA load and unload routes
     /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
     pub allow_runtime_lora_updating: bool,

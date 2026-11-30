@@ -69,6 +69,8 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// Responses API store (`VLLM_ENABLE_RESPONSES_API_STORE`).
+    pub(crate) responses: crate::routes::openai::responses::ResponseStore,
 }
 
 impl AppState {
@@ -101,6 +103,7 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            responses: Default::default(),
         }
     }
 

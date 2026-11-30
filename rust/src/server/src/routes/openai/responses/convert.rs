@@ -21,14 +21,15 @@ use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
 use super::custom::encode_input;
+use super::store::PreviousResponse;
 use super::tools::{ResponsesToolNames, ToolIdentity, hoist_additional_tools};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
     ResponseInputItem, ResponseInputReasoning, ResponseInputRole, ResponseItemStatus,
-    ResponseMessageContent, ResponseObject, ResponseTextConfig, ResponseTextFormat,
-    ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation, ResponseUsage,
-    ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool,
-    ServiceTier,
+    ResponseMessageContent, ResponseObject, ResponseOutputContentPart, ResponseOutputItem,
+    ResponseTextConfig, ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject,
+    ResponseTruncation, ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest,
+    ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_submit_error};
@@ -55,6 +56,7 @@ pub(crate) struct ResponseMeta {
     pub tool_choice: ResponseToolChoice,
     pub parallel_tool_calls: bool,
     pub previous_response_id: Option<String>,
+    pub background: bool,
     pub reasoning: Option<ResponsesReasoning>,
     pub service_tier: ServiceTier,
     pub top_logprobs: Option<i32>,
@@ -86,9 +88,11 @@ pub(crate) fn prepare_responses_request(
     request: ResponsesRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
+    store_enabled: bool,
+    previous: Option<PreviousResponse>,
 ) -> Result<PreparedResponsesRequest, ApiError> {
     lora_resolution.model_names.check(request.model.as_deref())?;
-    validate::validate_request(&request)?;
+    validate::validate_request(&request, store_enabled)?;
 
     let request_id = format!("resp_{}", ctx.request_id);
     // Python echoes `top_logprobs` only when output logprobs are requested.
@@ -112,7 +116,8 @@ pub(crate) fn prepare_responses_request(
         reasoning,
         include_reasoning,
         service_tier,
-        background: _,
+        background,
+        store: _,
         stream,
         temperature,
         watermarking,
@@ -153,7 +158,7 @@ pub(crate) fn prepare_responses_request(
     let response_model = lora_resolution.response_model();
 
     hoist_additional_tools(&mut input, &mut tools);
-    let (messages, continue_final) = convert_input(&instructions, input)?;
+    let (messages, continue_final) = convert_input(&instructions, previous.as_ref(), input)?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
     } else {
@@ -304,6 +309,7 @@ pub(crate) fn prepare_responses_request(
         tool_choice: tool_choice_echo,
         parallel_tool_calls: parallel_tool_calls.unwrap_or(true),
         previous_response_id,
+        background: background.unwrap_or(false),
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
         top_logprobs: output_top_logprobs,
@@ -429,6 +435,7 @@ fn echo_tool_choice(tool_context: &ResolvedToolContext) -> ResponseToolChoice {
 /// `should_continue_final_message` in the Python frontend.
 fn convert_input(
     instructions: &Option<String>,
+    previous: Option<&PreviousResponse>,
     input: ResponsesInput,
 ) -> Result<(Vec<ChatMessage>, bool), ApiError> {
     let mut messages = Vec::new();
@@ -436,6 +443,31 @@ fn convert_input(
         && !instructions.is_empty()
     {
         messages.push(ChatMessage::system(instructions.clone()));
+    }
+    // Like Python's `construct_input_messages`: the earlier conversation
+    // without its system messages (instructions do not carry over), then the
+    // text of the previous response's messages. Its reasoning and tool calls
+    // are dropped.
+    if let Some(previous) = previous {
+        if let Some(history) = &previous.messages {
+            messages.extend(
+                history
+                    .iter()
+                    .filter(|message| !matches!(message, ChatMessage::System { .. }))
+                    .cloned(),
+            );
+        }
+        for item in &previous.output {
+            if let ResponseOutputItem::Message { content, .. } = item {
+                for part in content {
+                    if let ResponseOutputContentPart::OutputText { text, .. } = part {
+                        messages.push(ChatMessage::assistant_blocks(vec![
+                            AssistantContentBlock::Text { text: text.clone() },
+                        ]));
+                    }
+                }
+            }
+        }
     }
 
     let items = match input {
@@ -772,6 +804,7 @@ pub(crate) fn build_response(
         tool_choice,
         parallel_tool_calls,
         previous_response_id,
+        background,
         reasoning,
         service_tier,
         top_logprobs,
@@ -788,7 +821,7 @@ pub(crate) fn build_response(
         created_at,
         status: ResponseItemStatus::InProgress,
         error: None,
-        background: false,
+        background,
         incomplete_details: None,
         instructions,
         max_output_tokens: sampling.max_tokens,
@@ -900,7 +933,7 @@ mod tests {
             lora_request: None,
         };
 
-        let prepared = prepare_responses_request(request, &served, Default::default())
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
@@ -955,7 +988,7 @@ mod tests {
             lora_request: None,
         };
 
-        let prepared = prepare_responses_request(request, &served, Default::default())
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
@@ -992,7 +1025,7 @@ mod tests {
             lora_request: None,
         };
 
-        let prepared = prepare_responses_request(request, &served, Default::default())
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
             .expect("prepare request");
 
         let names = prepared.chat_request.tool_context.initial_tools.iter().map(|t| &t.name);
@@ -1014,8 +1047,9 @@ mod tests {
                 request["tool_choice"] = json!(choice);
             }
             let request = serde_json::from_value(request).expect("deserialize request");
-            let prepared = prepare_responses_request(request, &served, Default::default())
-                .expect("prepare request");
+            let prepared =
+                prepare_responses_request(request, &served, Default::default(), false, None)
+                    .expect("prepare request");
             serde_json::to_value(prepared.meta.tool_choice).unwrap()
         };
         let web_search = json!([{"type": "web_search"}]);
@@ -1039,7 +1073,7 @@ mod tests {
                 json!({"input": "hi", "tools": tools, "tool_choice": tool_choice}),
             )
             .expect("deserialize request");
-            prepare_responses_request(request, &served, Default::default())
+            prepare_responses_request(request, &served, Default::default(), false, None)
         };
         let web_search = json!([{"type": "web_search"}]);
 
@@ -1087,7 +1121,9 @@ mod tests {
             lora_request: None,
         };
 
-        let Err(error) = prepare_responses_request(request, &served, Default::default()) else {
+        let Err(error) =
+            prepare_responses_request(request, &served, Default::default(), false, None)
+        else {
             panic!("mcp tools are not supported");
         };
         expect![[r#"
@@ -1126,7 +1162,7 @@ mod tests {
                 request["tool_choice"] = tool_choice;
             }
             let request = serde_json::from_value(request).expect("deserialize request");
-            prepare_responses_request(request, &served, Default::default())
+            prepare_responses_request(request, &served, Default::default(), false, None)
                 .expect("prepare request")
         };
 
@@ -1216,7 +1252,7 @@ mod tests {
         ]))
         .expect("deserialize Responses input");
 
-        let (messages, _) = convert_input(&None, input).expect("convert Responses input");
+        let (messages, _) = convert_input(&None, None, input).expect("convert Responses input");
         assert_eq!(
             messages[1..],
             [
@@ -1306,5 +1342,42 @@ mod tests {
                 image(Some(llm_multimodal::ImageDetail::High))
             ])
         );
+    }
+
+    #[test]
+    fn previous_response_history_precedes_input_without_system_or_reasoning() {
+        let previous = PreviousResponse {
+            messages: Some(std::sync::Arc::new(vec![
+                ChatMessage::system("old instructions"),
+                ChatMessage::user("first"),
+            ])),
+            output: vec![ResponseOutputItem::Message {
+                id: "m".to_string(),
+                role: crate::routes::openai::responses::types::AssistantRole,
+                status: ResponseItemStatus::Completed,
+                content: vec![ResponseOutputContentPart::OutputText {
+                    text: "answer".to_string(),
+                    annotations: vec![],
+                    logprobs: None,
+                }],
+            }],
+        };
+        let (messages, _) = convert_input(
+            &Some("new instructions".to_string()),
+            Some(&previous),
+            ResponsesInput::Text("second".to_string()),
+        )
+        .unwrap();
+        let roles: Vec<String> = messages
+            .iter()
+            .map(|message| match message {
+                ChatMessage::System { .. } => "system".to_string(),
+                ChatMessage::User { .. } => "user".to_string(),
+                ChatMessage::Assistant { .. } => "assistant".to_string(),
+                _ => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(messages[0], ChatMessage::system("new instructions"));
     }
 }

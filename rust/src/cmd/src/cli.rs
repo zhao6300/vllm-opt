@@ -786,6 +786,20 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub expose_deployment_info: bool,
 
+    /// Keep Responses API responses in memory for retrieval, `background`,
+    /// and `previous_response_id`. Like Python, it is set only through
+    /// `VLLM_ENABLE_RESPONSES_API_STORE`, which must be an integer.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_RESPONSES_API_STORE",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub enable_responses_api_store: bool,
+
     /// Register the routes that load and unload LoRA adapters at runtime. Like
     /// Python, it is set only through `VLLM_ALLOW_RUNTIME_LORA_UPDATING`.
     #[arg(
@@ -1273,6 +1287,7 @@ impl SharedRuntimeArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             server_dev_mode: self.server_dev_mode,
             expose_deployment_info: self.expose_deployment_info,
+            enable_responses_api_store: self.enable_responses_api_store,
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),

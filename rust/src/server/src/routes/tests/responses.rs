@@ -1843,3 +1843,108 @@ async fn responses_omit_raw_messages_by_default() {
     assert_eq!(json["input_messages"], json!(null));
     assert_eq!(json["output_messages"], json!(null));
 }
+
+async fn test_app_with_responses_store() -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-responses-store",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+        .with_api_server_options(ApiServerOptions {
+            enable_responses_api_store: true,
+            ..Default::default()
+        });
+    (build_router(Arc::new(state)), engine_task)
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    String::from_utf8(body.to_vec()).expect("utf8 body")
+}
+
+async fn get_uri(app: &axum::Router, method: &str, uri: &str) -> axum::response::Response {
+    app.clone()
+        .call(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+        .await
+        .expect("call app")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_background_stream_is_stored_replayable_and_not_cancellable_when_done() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let response = responses_call(
+        &app,
+        json!({"input": "hello", "stream": true, "background": true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_text(response).await;
+    engine_task.await.expect("mock engine task");
+    let payloads = sse_json_payloads(&text);
+    assert_eq!(payloads[0]["type"], "response.created");
+    assert_eq!(payloads[0]["response"]["background"], true);
+    let completed = &payloads.last().unwrap()["response"];
+    assert_eq!(completed["status"], "completed", "{text}");
+    let id = completed["id"].as_str().unwrap().to_string();
+
+    // The stored response is the final one.
+    let stored: serde_json::Value = serde_json::from_str(
+        &body_text(get_uri(&app, "GET", &format!("/v1/responses/{id}")).await).await,
+    )
+    .unwrap();
+    assert_eq!(stored["status"], "completed");
+    assert_eq!(stored["output"], completed["output"]);
+
+    // Replay after `sequence_number` 1 skips the first two frames.
+    let replay = body_text(
+        get_uri(
+            &app,
+            "GET",
+            &format!("/v1/responses/{id}?stream=true&starting_after=1"),
+        )
+        .await,
+    )
+    .await;
+    let replayed = sse_json_payloads(&replay);
+    assert_eq!(replayed.len(), payloads.len() - 2, "{replay}");
+    assert_eq!(replayed[0]["sequence_number"], 2);
+    assert_eq!(replayed.last(), payloads.last());
+
+    // A finished response cannot be cancelled.
+    let response = get_uri(&app, "POST", &format!("/v1/responses/{id}/cancel")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(
+        json["error"]["message"],
+        "Cannot cancel a synchronous response."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_store_keeps_streamed_response_but_has_no_event_log() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello"})).await;
+    engine_task.await.expect("mock engine task");
+    let id = json["id"].as_str().unwrap();
+
+    let stored = get_uri(&app, "GET", &format!("/v1/responses/{id}")).await;
+    assert_eq!(stored.status(), StatusCode::OK);
+    // Only background streams keep their events, as in Python.
+    let replay = get_uri(&app, "GET", &format!("/v1/responses/{id}?stream=true")).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_store_false_is_not_stored() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello", "store": false})).await;
+    engine_task.await.expect("mock engine task");
+    let id = json["id"].as_str().unwrap();
+    let response = get_uri(&app, "GET", &format!("/v1/responses/{id}")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}

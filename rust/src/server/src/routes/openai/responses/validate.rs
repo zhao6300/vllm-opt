@@ -11,17 +11,33 @@ use crate::error::{ApiError, bail_invalid_request};
 /// IDs, `cache_salt`, chat messages/tools) belong in `vllm-text` or
 /// `vllm-chat`, not here.
 ///
-/// Store-dependent features are rejected because the Rust frontend has no
-/// response store (the Python frontend gates them behind
-/// `VLLM_ENABLE_RESPONSES_API_STORE=1`):
-/// - `store=true` requests still execute, matching the Python frontend's
-///   implicit downgrade when the store is disabled; only the combination
-///   with `background=true` is rejected.
-/// - `previous_response_id` cannot be resolved without a store, and is
-///   rejected with a 404 like an unknown response ID would be.
+/// Store-dependent features depend on `VLLM_ENABLE_RESPONSES_API_STORE=1`:
+/// `store=true` without the store is silently downgraded, as in Python, but
+/// `background=true` with `store=true` is a 400. `previous_response_id` is
+/// resolved by the handler against the store.
 ///
 /// Errors use the shared frontend envelope with numeric HTTP codes.
-pub(super) fn validate_request(request: &ResponsesRequest) -> Result<(), ApiError> {
+pub(super) fn validate_request(
+    request: &ResponsesRequest,
+    store_enabled: bool,
+) -> Result<(), ApiError> {
+    if request.background.unwrap_or(false) && request.store.unwrap_or(true) && !store_enabled {
+        bail_invalid_request!(
+            param = "background",
+            "This vLLM engine does not support `store=True` and therefore does not support the \
+             background mode. To enable these features, set the environment variable \
+             `VLLM_ENABLE_RESPONSES_API_STORE=1` when launching the vLLM server."
+        );
+    }
+    if request.previous_response_id.is_some()
+        && request.previous_input_messages.as_ref().is_some_and(|m| !m.is_empty())
+    {
+        bail_invalid_request!(
+            param = "previous_response_id",
+            "Only one of `previous_input_messages` and `previous_response_id` can be set."
+        );
+    }
+
     reject_unsupported_fields(request)?;
 
     Ok(())
@@ -30,18 +46,6 @@ pub(super) fn validate_request(request: &ResponsesRequest) -> Result<(), ApiErro
 /// Reject request fields that are accepted for deserialization but not yet
 /// implemented in the Rust frontend.
 fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError> {
-    if request.background.unwrap_or(false) {
-        bail_invalid_request!(
-            param = "background",
-            "background=true requires the Responses API store, which is not \
-             supported by this frontend."
-        );
-    }
-
-    if let Some(response_id) = &request.previous_response_id {
-        return Err(super::response_not_found(response_id));
-    }
-
     if request
         .previous_input_messages
         .as_ref()
@@ -95,30 +99,39 @@ mod tests {
     fn background_true_is_rejected() {
         let mut request = base_request();
         request.background = Some(true);
-        let error = validate_request(&request).unwrap_err();
+        let error = validate_request(&request, false).unwrap_err();
         assert!(matches!(error, ApiError::InvalidRequest { .. }));
     }
 
     #[test]
-    fn previous_response_id_is_rejected_with_not_found() {
+    fn previous_response_id_with_previous_input_messages_is_rejected() {
         let mut request = base_request();
-        request.previous_response_id = Some("resp_missing".to_string());
-        let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, ApiError::NotFound { .. }));
-        assert_eq!(error.status_code(), axum::http::StatusCode::NOT_FOUND);
+        request.previous_response_id = Some("resp_1".to_string());
+        request.previous_input_messages = Some(vec![json!({"role": "user", "content": "hi"})]);
+        assert!(matches!(
+            validate_request(&request, true),
+            Err(ApiError::InvalidRequest { .. })
+        ));
+    }
+
+    #[test]
+    fn background_is_accepted_with_the_store() {
+        let mut request = base_request();
+        request.background = Some(true);
+        assert!(validate_request(&request, true).is_ok());
     }
 
     #[test]
     fn store_true_without_background_is_accepted() {
         let request = serde_json::from_value(json!({"input": "hello", "store": true})).unwrap();
-        assert!(validate_request(&request).is_ok());
+        assert!(validate_request(&request, false).is_ok());
     }
 
     #[test]
     fn prompt_template_is_rejected() {
         let mut request = base_request();
         request.prompt = Some(json!({"id": "ptmpl"}));
-        let error = validate_request(&request).unwrap_err();
+        let error = validate_request(&request, false).unwrap_err();
         assert!(matches!(error, ApiError::InvalidRequest { .. }));
     }
 
@@ -127,7 +140,7 @@ mod tests {
         let mut request = base_request();
         request.previous_input_messages = Some(vec![json!({"role": "user", "content": "hi"})]);
         assert!(matches!(
-            validate_request(&request),
+            validate_request(&request, false),
             Err(ApiError::InvalidRequest { .. })
         ));
     }
@@ -136,14 +149,14 @@ mod tests {
     fn spaces_between_special_tokens_false_is_accepted() {
         let mut request = base_request();
         request.spaces_between_special_tokens = false;
-        assert!(validate_request(&request).is_ok());
+        assert!(validate_request(&request, false).is_ok());
     }
 
     #[test]
     fn max_tool_calls_is_accepted_without_builtin_tools() {
         let mut request = base_request();
         request.echo.max_tool_calls = Some(1);
-        assert!(validate_request(&request).is_ok());
+        assert!(validate_request(&request, false).is_ok());
     }
 
     #[test]
@@ -151,7 +164,7 @@ mod tests {
         let mut request = base_request();
         request.previous_input_messages = Some(vec![]);
 
-        assert!(validate_request(&request).is_ok());
+        assert!(validate_request(&request, false).is_ok());
     }
 
     #[test]
@@ -163,6 +176,6 @@ mod tests {
             "text": {"verbosity": "low"},
         }))
         .unwrap();
-        assert!(validate_request(&request).is_ok());
+        assert!(validate_request(&request, false).is_ok());
     }
 }

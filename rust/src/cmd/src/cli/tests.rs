@@ -329,6 +329,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -1226,6 +1227,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     let config = parse(&[]);
     assert!(!config.server.api_server_options.server_dev_mode);
     assert!(!config.server.api_server_options.expose_deployment_info);
+    assert!(!config.server.api_server_options.enable_responses_api_store);
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 16384);
     assert!(!config.server.keep_alive_on_engine_death);
@@ -1262,6 +1264,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         " 1",
         "--expose-deployment-info",
         "1",
+        "--enable-responses-api-store",
+        "1",
         "--allow-runtime-lora-updating",
         " True ",
         "--max-n-sequences",
@@ -1269,6 +1273,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     ]);
     assert!(config.server.api_server_options.server_dev_mode);
     assert!(config.server.api_server_options.expose_deployment_info);
+    assert!(config.server.api_server_options.enable_responses_api_store);
     assert!(config.server.api_server_options.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 8);
     assert!(config.server.keep_alive_on_engine_death);
@@ -2532,6 +2537,7 @@ fn frontend_args_accept_json() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -3350,11 +3356,6 @@ fn unsupported_env_switches_fail_startup() {
             "VLLM_ENABLE_COHERE_API",
         ),
         (
-            "--enable-responses-api-store",
-            "enable_responses_api_store",
-            "VLLM_ENABLE_RESPONSES_API_STORE",
-        ),
-        (
             "--max-tokenize-tokens",
             "max_tokenize_tokens",
             "VLLM_MAX_TOKENIZE_TOKENS",
@@ -3701,6 +3702,7 @@ fn serve_args_accept_handshake_aliases() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -3991,6 +3993,7 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
@@ -4146,6 +4149,7 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
@@ -4407,6 +4411,7 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(

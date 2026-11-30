@@ -471,6 +471,9 @@ pub struct ResponsesRequest {
     pub service_tier: Option<ServiceTier>,
     #[serde(default)]
     pub background: Option<bool>,
+    /// Keep the response in the store (default true), when the store is on.
+    #[serde(default)]
+    pub store: Option<bool>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
