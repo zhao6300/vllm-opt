@@ -3497,6 +3497,69 @@ async fn api_key_auth_rejects_missing_token_on_guarded_route() {
     assert_eq!(json, json!({ "error": "Unauthorized" }));
 }
 
+/// Like the Anthropic API, a key is also accepted in `x-api-key`; either
+/// header may carry it. The Anthropic routes answer 401 in Anthropic's shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn api_key_auth_accepts_x_api_key_and_answers_anthropic_routes_in_kind() {
+    let (app, _engine_task) = test_app_with_api_keys(vec!["secret".to_string()]).await;
+    let status = |method: &'static str, uri: &'static str, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::empty()).expect("build request");
+        let mut app = app.clone();
+        async move {
+            let response = app.call(request).await.expect("call app");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            )
+        }
+    };
+
+    for (headers, expected) in [
+        (&[("x-api-key", "secret")][..], StatusCode::OK),
+        (&[("x-api-key", "wrong")][..], StatusCode::UNAUTHORIZED),
+        (
+            &[("x-api-key", "Bearer secret")][..],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &[("x-api-key", "dummy"), ("authorization", "Bearer secret")][..],
+            StatusCode::OK,
+        ),
+        (
+            &[("x-api-key", "secret"), ("authorization", "Bearer dummy")][..],
+            StatusCode::OK,
+        ),
+    ] {
+        assert_eq!(
+            status("GET", "/v1/models", headers).await.0,
+            expected,
+            "{headers:?}"
+        );
+    }
+
+    let (code, body) = status("POST", "/v1/messages", &[("x-api-key", "wrong")]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        Some(json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "Unauthorized"},
+        }))
+    );
+    let (code, body) = status("POST", "/v1/messages/count_tokens", &[]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(body.unwrap()["error"]["type"], "authentication_error");
+    let (_, body) = status("GET", "/v1/models", &[]).await;
+    assert_eq!(body, Some(json!({ "error": "Unauthorized" })));
+}
+
 /// The root path is stripped up to a path segment boundary, like Starlette's
 /// `get_route_path`, keeping the query.
 #[test]
