@@ -148,7 +148,6 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("text", json!({"verbosity": "unknown"})),
         ("media_io_kwargs", json!({"image": {}})),
         ("mm_processor_kwargs", json!({"a": 1})),
-        ("enable_response_messages", json!(true)),
         ("prompt_cache_retention", json!("1w")),
         ("prompt_cache_options", json!({"ttl": "1h"})),
         ("prompt_cache_options", json!({"mode": "bogus"})),
@@ -1802,4 +1801,45 @@ async fn responses_output_logprobs_reach_deltas_and_final_item() {
         .find(|payload| payload["type"] == "response.output_text.done")
         .expect("output_text.done");
     assert_eq!(text_done["logprobs"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_enable_response_messages_returns_raw_prompt_and_output() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let json = responses_stream_terminal(
+        &app,
+        json!({"input": "hello", "enable_response_messages": true}),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+
+    let input = &json["input_messages"];
+    assert_eq!(input.as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(input[0]["type"], "raw_message_tokens");
+    assert!(!input[0]["tokens"].as_array().unwrap().is_empty());
+    assert!(
+        input[0]["message"].as_str().unwrap().contains("hello"),
+        "{json}"
+    );
+
+    let output = &json["output_messages"];
+    assert_eq!(output.as_array().map(Vec::len), Some(1), "{json}");
+    // The raw output also holds the stop token the visible text drops.
+    let visible = json["output"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        output[0]["message"].as_str().unwrap().starts_with(visible),
+        "{json}"
+    );
+    assert!(!output[0]["tokens"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_omit_raw_messages_by_default() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello"})).await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["input_messages"], json!(null));
+    assert_eq!(json["output_messages"], json!(null));
 }

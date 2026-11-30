@@ -950,9 +950,31 @@ pub struct ResponsesResponse {
     pub kv_transfer_params: Option<Value>,
     #[serde(default)]
     pub ec_transfer_params: Option<Value>,
+    /// Raw prompt, set when `enable_response_messages` is requested.
+    #[serde(default)]
+    pub input_messages: Option<Vec<RawMessageAndToken>>,
+    /// Raw model output, set when `enable_response_messages` is requested.
+    #[serde(default)]
+    pub output_messages: Option<Vec<RawMessageAndToken>>,
     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
     #[serde(flatten)]
     pub echo: ResponseEchoFields,
+}
+
+/// Mirrors Python's `ResponseRawMessageAndToken`: when the text and tokens
+/// diverge, the tokens are the source of truth.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RawMessageAndToken {
+    pub message: String,
+    pub tokens: Vec<u32>,
+    #[serde(rename = "type")]
+    pub kind: RawMessageType,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RawMessageType {
+    RawMessageTokens,
 }
 
 /// The failure detail carried by a failed Responses API response.
@@ -1133,6 +1155,8 @@ mod tests {
             presence_penalty: 0.0,
             frequency_penalty: 0.0,
             kv_transfer_params: None,
+            input_messages: None,
+            output_messages: None,
             ec_transfer_params: None,
         };
 
@@ -1196,6 +1220,8 @@ mod tests {
               "frequency_penalty": 0.0,
               "kv_transfer_params": null,
               "ec_transfer_params": null,
+              "input_messages": null,
+              "output_messages": null,
               "max_tool_calls": null,
               "metadata": null,
               "prompt_cache_key": null,

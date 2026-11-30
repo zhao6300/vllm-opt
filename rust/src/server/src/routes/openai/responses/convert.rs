@@ -74,6 +74,9 @@ pub(crate) struct PreparedResponsesRequest {
     pub tool_names: ResponsesToolNames,
     /// Top-logprobs count when `include` asks for output logprobs.
     pub output_top_logprobs: Option<i32>,
+    /// `skip_special_tokens` for the raw output message, set when
+    /// `enable_response_messages` is requested.
+    pub raw_messages_skip_special_tokens: Option<bool>,
     pub chat_request: ChatRequest,
 }
 
@@ -140,7 +143,7 @@ pub(crate) fn prepare_responses_request(
         chat_template_kwargs,
         media_io_kwargs: _,
         mm_processor_kwargs: _,
-        enable_response_messages: _,
+        enable_response_messages,
         structured_outputs,
         kv_transfer_params,
         ec_transfer_params,
@@ -314,6 +317,8 @@ pub(crate) fn prepare_responses_request(
         include_reasoning,
         tool_names,
         output_top_logprobs,
+        raw_messages_skip_special_tokens: enable_response_messages
+            .then(|| skip_special_tokens.unwrap_or(true)),
         chat_request,
     })
 }
@@ -807,6 +812,8 @@ pub(crate) fn build_response(
         presence_penalty: sampling.presence_penalty,
         frequency_penalty: sampling.frequency_penalty,
         kv_transfer_params: None,
+        input_messages: None,
+        output_messages: None,
         ec_transfer_params: None,
     }
 }

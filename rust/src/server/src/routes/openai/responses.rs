@@ -39,8 +39,8 @@ use vllm_llm::RequestTimestamps;
 use self::convert::{build_response, build_usage, prepare_responses_request};
 use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
 use self::types::{
-    IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
-    ResponsesResponse,
+    IncompleteDetails, RawMessageAndToken, ResponseError, ResponseItemStatus, ResponseOutputItem,
+    ResponsesRequest, ResponsesResponse,
 };
 use crate::config::ApiServerOptions;
 use crate::error::{ApiError, chat_submit_error, engine_error, server_error};
@@ -85,11 +85,14 @@ pub async fn create_responses(
         created_at,
     );
 
-    let items = OutputItemStreamer::new(
+    let mut items = OutputItemStreamer::new(
         prepared.include_reasoning,
         prepared.tool_names,
         prepared.output_top_logprobs,
     );
+    if let Some(skip_special_tokens) = prepared.raw_messages_skip_special_tokens {
+        items = items.with_raw_messages(state.chat.text().tokenizer(), skip_special_tokens);
+    }
     if stream_requested {
         let event_stream = responses_event_stream(
             chat_stream,
@@ -180,11 +183,13 @@ async fn collect_responses(
         );
     }
 
+    let raw_messages = items.take_raw_messages();
     Ok(completed_response(
         response,
         items.into_output_items(),
         terminal,
         *enable_per_request_metrics,
+        raw_messages,
     ))
 }
 
@@ -248,8 +253,10 @@ fn completed_response(
         first_content_token_ts,
     }: TerminalOutput,
     enable_per_request_metrics: bool,
+    raw_messages: Option<(Vec<RawMessageAndToken>, Vec<RawMessageAndToken>)>,
 ) -> ResponsesResponse {
     let status = response_status(&finish_reason);
+    let (input_messages, output_messages) = raw_messages.unzip();
     ResponsesResponse {
         status,
         incomplete_details: (status == ResponseItemStatus::Incomplete).then(|| IncompleteDetails {
@@ -266,6 +273,8 @@ fn completed_response(
         }),
         kv_transfer_params,
         ec_transfer_params,
+        input_messages,
+        output_messages,
         ..response
     }
 }
@@ -352,6 +361,7 @@ async fn responses_event_stream(
     for event in items.on_stream_end(terminal.as_ref().map(|output| &output.finish_reason)) {
         y.yield_ok(event).await;
     }
+    let raw_messages = items.take_raw_messages();
     let output = items.into_output_items();
 
     let final_response = match terminal {
@@ -372,9 +382,13 @@ async fn responses_event_stream(
                 Some(&terminal.usage),
             )
         }
-        Some(terminal) => {
-            completed_response(response, output, terminal, enable_per_request_metrics)
-        }
+        Some(terminal) => completed_response(
+            response,
+            output,
+            terminal,
+            enable_per_request_metrics,
+            raw_messages,
+        ),
     };
     y.yield_ok(terminal_event(Arc::new(final_response))).await;
     Ok(())

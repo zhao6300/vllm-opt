@@ -25,8 +25,8 @@ use crate::routes::openai::utils::logprobs::position_to_chat_logprobs_content;
 use super::custom::{InputPrefixDecoder, decode_input};
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
-    AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
-    ResponsesResponse, TextPart,
+    AssistantRole, RawMessageAndToken, RawMessageType, ResponseItemStatus,
+    ResponseOutputContentPart, ResponseOutputItem, ResponsesResponse, TextPart,
 };
 
 /// One Responses API SSE event payload.
@@ -257,6 +257,16 @@ pub(crate) struct OutputItemStreamer {
     /// `LogprobsDelta` arrives (chat emits it after the update's blocks) so
     /// the logprobs go on the update's text delta. Only used with logprobs.
     held: Vec<ResponseStreamEvent>,
+    /// Captures the raw prompt and output tokens for `enable_response_messages`.
+    raw: Option<RawCapture>,
+}
+
+/// Prompt and output tokens of one request, for `enable_response_messages`.
+struct RawCapture {
+    tokenizer: vllm_text::tokenizer::DynTokenizer,
+    skip_special_tokens: bool,
+    prompt_tokens: Vec<u32>,
+    output_tokens: Vec<u32>,
 }
 
 /// The currently streamed assistant output item.
@@ -299,12 +309,51 @@ impl OutputItemStreamer {
         Self {
             top_logprobs,
             held: Vec::new(),
+            raw: None,
             current: None,
             include_reasoning,
             tool_names,
             completed_items: Vec::new(),
             last_item_done_pending: false,
         }
+    }
+
+    /// Capture the raw prompt and output tokens, as Python's
+    /// `enable_response_messages` does.
+    pub(crate) fn with_raw_messages(
+        mut self,
+        tokenizer: vllm_text::tokenizer::DynTokenizer,
+        skip_special_tokens: bool,
+    ) -> Self {
+        self.raw = Some(RawCapture {
+            tokenizer,
+            skip_special_tokens,
+            prompt_tokens: Vec::new(),
+            output_tokens: Vec::new(),
+        });
+        self
+    }
+
+    /// The `input_messages` and `output_messages` of the response, when
+    /// requested. Like Python's `SimpleContext`, the prompt is one message
+    /// and the output is one message (none when nothing was generated).
+    /// `message` is the tokens decoded here: the prompt keeps special
+    /// tokens and the output follows `skip_special_tokens`.
+    pub(crate) fn take_raw_messages(
+        &mut self,
+    ) -> Option<(Vec<RawMessageAndToken>, Vec<RawMessageAndToken>)> {
+        let raw = self.raw.take()?;
+        let message = |tokens: Vec<u32>, skip: bool| RawMessageAndToken {
+            message: raw.tokenizer.decode(&tokens, skip).unwrap_or_default(),
+            tokens,
+            kind: RawMessageType::RawMessageTokens,
+        };
+        let output = if raw.output_tokens.is_empty() {
+            vec![]
+        } else {
+            vec![message(raw.output_tokens.clone(), raw.skip_special_tokens)]
+        };
+        Some((vec![message(raw.prompt_tokens.clone(), false)], output))
     }
 
     /// Process one chat event, returning the SSE events to emit.
@@ -386,6 +435,17 @@ impl OutputItemStreamer {
     }
 
     fn on_event_inner(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
+        if let Some(raw) = self.raw.as_mut() {
+            match event {
+                ChatEvent::Start {
+                    prompt_token_ids, ..
+                } => raw.prompt_tokens = prompt_token_ids.to_vec(),
+                ChatEvent::LogprobsDelta { token_ids, .. } => {
+                    raw.output_tokens.extend_from_slice(token_ids);
+                }
+                _ => {}
+            }
+        }
         let mut events = match event {
             ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. } => {
                 vec![]
