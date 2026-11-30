@@ -3645,7 +3645,8 @@ fn deployment_metrics_follow_expose_deployment_info() {
         # TYPE vllm:cache_config_info gauge
         vllm:cache_config_info{block_size="16",engine="0"} 1.0
         # TYPE vllm:nixl_num_failed_transfers counter
-        vllm:nixl_num_failed_transfers_total{model_name="test-model",engine="0"} 1"#]].assert_eq(&series.join("\n"));
+        vllm:nixl_num_failed_transfers_total{model_name="test-model",engine="0"} 1"#]]
+    .assert_eq(&series.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

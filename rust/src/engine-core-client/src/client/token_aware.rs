@@ -91,11 +91,8 @@ impl TokenAwareRouting {
                 .max(1.0),
             step_budget_ms: budget_ms.max(0.0),
             default_ms_per_token: number("VLLM_PREFILL_COST_MS_PER_TOKEN", 0.0),
-            max_pending_requests: number(
-                "VLLM_DP_LB_MAX_PENDING_REQUESTS",
-                MAX_PENDING_REQUESTS,
-            )
-            .max(0.0),
+            max_pending_requests: number("VLLM_DP_LB_MAX_PENDING_REQUESTS", MAX_PENDING_REQUESTS)
+                .max(0.0),
         })
     }
 
