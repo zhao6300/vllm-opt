@@ -234,7 +234,7 @@ fn position_top_logprobs_map(
         .collect()
 }
 
-fn position_to_chat_logprobs_content(
+pub(crate) fn position_to_chat_logprobs_content(
     position: &DecodedPositionLogprobs,
     top_logprobs: i32,
     return_tokens_as_token_ids: bool,

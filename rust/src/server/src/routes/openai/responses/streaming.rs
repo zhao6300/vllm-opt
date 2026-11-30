@@ -13,11 +13,14 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
 };
+use vllm_text::DecodedLogprobs;
+
+use crate::routes::openai::utils::logprobs::position_to_chat_logprobs_content;
 
 use super::custom::{InputPrefixDecoder, decode_input};
 use super::tools::{ResponsesToolNames, ToolIdentity};
@@ -74,7 +77,7 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         delta: String,
-        /// TODO: populated when output logprobs are implemented.
+        /// Logprobs of this delta's tokens, without `bytes`.
         logprobs: Vec<Value>,
     },
     OutputTextDone {
@@ -82,7 +85,7 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         text: String,
-        /// TODO: populated when output logprobs are implemented.
+        /// Always empty, like Python.
         logprobs: Vec<Value>,
     },
     ReasoningTextDelta {
@@ -176,6 +179,36 @@ pub(crate) enum ResponseStreamPart {
     Reasoning(TextPart),
 }
 
+/// A logprob as carried by `response.output_text.delta`: unlike the output
+/// item's, it has no `bytes` (OpenAI's `ResponseTextDeltaEvent.Logprob`).
+fn stream_logprob(logprob: &Value) -> Value {
+    let top = logprob["top_logprobs"].as_array().map(|top| {
+        top.iter()
+            .map(|entry| json!({"token": entry["token"], "logprob": entry["logprob"]}))
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "token": logprob["token"],
+        "logprob": logprob["logprob"],
+        "top_logprobs": top.unwrap_or_default(),
+    })
+}
+
+fn extend_part_logprobs(part: &mut ResponseOutputContentPart, extra: &[Value]) {
+    if let ResponseOutputContentPart::OutputText { logprobs, .. } = part {
+        logprobs.get_or_insert_with(Vec::new).extend_from_slice(extra);
+    }
+}
+
+fn extend_message_logprobs(item: &mut ResponseOutputItem, item_id: &str, extra: &[Value]) {
+    if let ResponseOutputItem::Message { id, content, .. } = item
+        && id == item_id
+        && let Some(part) = content.first_mut()
+    {
+        extend_part_logprobs(part, extra);
+    }
+}
+
 /// Delta event moving the streamed custom tool input to `payload`, if it
 /// changed. An input that does not extend what was streamed cannot be
 /// retracted, so it is resent in full, as Python does.
@@ -218,6 +251,12 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+    /// Top-logprobs count when output logprobs are requested.
+    top_logprobs: Option<i32>,
+    /// Events of the current decoded update, held until its
+    /// `LogprobsDelta` arrives (chat emits it after the update's blocks) so
+    /// the logprobs go on the update's text delta. Only used with logprobs.
+    held: Vec<ResponseStreamEvent>,
 }
 
 /// The currently streamed assistant output item.
@@ -229,6 +268,8 @@ enum OpenItem {
     Message {
         item_id: String,
         text: String,
+        /// Logprobs of the text so far, with `bytes`.
+        logprobs: Vec<Value>,
     },
     FunctionCall {
         item_id: String,
@@ -250,8 +291,14 @@ enum OpenItem {
 }
 
 impl OutputItemStreamer {
-    pub(crate) fn new(include_reasoning: bool, tool_names: ResponsesToolNames) -> Self {
+    pub(crate) fn new(
+        include_reasoning: bool,
+        tool_names: ResponsesToolNames,
+        top_logprobs: Option<i32>,
+    ) -> Self {
         Self {
+            top_logprobs,
+            held: Vec::new(),
             current: None,
             include_reasoning,
             tool_names,
@@ -262,6 +309,83 @@ impl OutputItemStreamer {
 
     /// Process one chat event, returning the SSE events to emit.
     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
+        let events = self.on_event_inner(event);
+        if self.top_logprobs.is_none() {
+            return events;
+        }
+        self.held.extend(events);
+        match event {
+            ChatEvent::LogprobsDelta {
+                logprobs: Some(logprobs),
+                ..
+            } => {
+                self.attach_logprobs(logprobs);
+                std::mem::take(&mut self.held)
+            }
+            ChatEvent::LogprobsDelta { .. } => std::mem::take(&mut self.held),
+            _ => vec![],
+        }
+    }
+
+    /// Put the logprobs of one decoded update on the text delta it produced,
+    /// and on the message item that text belongs to.
+    fn attach_logprobs(&mut self, logprobs: &DecodedLogprobs) {
+        let top_logprobs = self.top_logprobs.unwrap_or(0);
+        let full: Vec<Value> = logprobs
+            .positions
+            .iter()
+            .filter_map(|position| {
+                position_to_chat_logprobs_content(position, top_logprobs, false).ok()
+            })
+            .filter_map(|content| serde_json::to_value(content).ok())
+            .collect();
+        if full.is_empty() {
+            return;
+        }
+        let Some(item_id) = self.held.iter_mut().find_map(|event| match event {
+            ResponseStreamEvent::OutputTextDelta {
+                item_id,
+                logprobs: delta_logprobs,
+                ..
+            } => {
+                *delta_logprobs = full.iter().map(stream_logprob).collect();
+                Some(item_id.clone())
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+
+        // The message may have been closed within the same update.
+        if let Some(OpenItem::Message {
+            item_id: open_id,
+            logprobs,
+            ..
+        }) = self.current.as_mut()
+            && *open_id == item_id
+        {
+            logprobs.extend(full);
+            return;
+        }
+        for item in self.completed_items.iter_mut() {
+            extend_message_logprobs(item, &item_id, &full);
+        }
+        for event in &mut self.held {
+            match event {
+                ResponseStreamEvent::OutputItemDone { item, .. } => {
+                    extend_message_logprobs(item, &item_id, &full);
+                }
+                ResponseStreamEvent::ContentPartDone {
+                    item_id: part_item,
+                    part: ResponseStreamPart::Output(part),
+                    ..
+                } if *part_item == item_id => extend_part_logprobs(part, &full),
+                _ => {}
+            }
+        }
+    }
+
+    fn on_event_inner(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
         let mut events = match event {
             ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. } => {
                 vec![]
@@ -332,7 +456,8 @@ impl OutputItemStreamer {
         &mut self,
         finish_reason: Option<&FinishReason>,
     ) -> Vec<ResponseStreamEvent> {
-        let mut events = self.close_current(None);
+        let mut events = std::mem::take(&mut self.held);
+        events.extend(self.close_current(None));
         if matches!(finish_reason, Some(FinishReason::Length))
             && let Some(last) = self.completed_items.last_mut()
         {
@@ -406,6 +531,7 @@ impl OutputItemStreamer {
         self.current = Some(OpenItem::Message {
             item_id: item_id.clone(),
             text: String::new(),
+            logprobs: Vec::new(),
         });
         vec![
             ResponseStreamEvent::OutputItemAdded { output_index, item },
@@ -497,7 +623,7 @@ impl OutputItemStreamer {
     }
 
     fn text_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::Message { item_id, text }) = self.current.as_mut() else {
+        let Some(OpenItem::Message { item_id, text, .. }) = self.current.as_mut() else {
             unreachable!("text delta requires an open message item");
         };
         text.push_str(&delta);
@@ -591,11 +717,15 @@ impl OutputItemStreamer {
                     item,
                 )
             }
-            OpenItem::Message { item_id, text } => {
+            OpenItem::Message {
+                item_id,
+                text,
+                logprobs,
+            } => {
                 let part = ResponseOutputContentPart::OutputText {
                     text: text.clone(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: (!logprobs.is_empty()).then_some(logprobs),
                 };
                 let item = ResponseOutputItem::Message {
                     id: item_id.clone(),
@@ -704,7 +834,7 @@ mod tests {
 
     #[test]
     fn empty_function_call_emits_arguments_done() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default(), None);
         streamer.on_event(&ChatEvent::ToolCallStart {
             index: 0,
             id: "call_1".to_string(),
@@ -732,7 +862,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_block_is_not_an_output_item() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default(), None);
         for event in [
             ChatEvent::BlockStart {
                 index: 0,

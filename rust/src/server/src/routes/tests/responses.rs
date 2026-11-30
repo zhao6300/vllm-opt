@@ -143,7 +143,6 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("metadata", json!({"nested": {"value": "no"}})),
         ("metadata", json!({"number": 1})),
         ("service_tier", json!("bogus")),
-        ("include", json!(["message.output_text.logprobs"])),
         ("include", json!(["unknown"])),
         ("reasoning", json!({"summary": "unknown"})),
         ("text", json!({"verbosity": "unknown"})),
@@ -1698,4 +1697,109 @@ async fn responses_rejects_grammar_custom_tools() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `include=message.output_text.logprobs` reaches the engine as sampling
+/// logprobs and comes back on the text deltas (without `bytes`, like the SDK
+/// delta event) and on the final message part (with `bytes`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_logprobs_reach_deltas_and_final_item() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-responses-logprobs".to_vec(),
+        |dealer, push| {
+            boxed_test_future(async move {
+                let add = recv_engine_message(dealer).await;
+                let request = decode_add_request(&add);
+                assert_eq!(request.sampling_params.as_ref().unwrap().logprobs, Some(1));
+                for (bytes, finish) in [
+                    (&b"h"[..], None),
+                    (b"i", None),
+                    (b"!", Some(EngineCoreFinishReason::Stop)),
+                ] {
+                    let token_ids = bytes_to_token_ids(bytes);
+                    let logprobs = sample_logprobs_for_tokens(&token_ids);
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![request_output_with_logprobs(
+                                &request.request_id,
+                                token_ids,
+                                finish,
+                                None,
+                                Some(logprobs),
+                                None,
+                            )],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                }
+            })
+        },
+    ));
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address)
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+    let app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let response = responses_call(
+        &app,
+        json!({
+            "input": "hello", "stream": true,
+            "include": ["message.output_text.logprobs"], "top_logprobs": 1
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_json_payloads(&text);
+
+    let deltas: Vec<&serde_json::Value> = payloads
+        .iter()
+        .filter(|payload| payload["type"] == "response.output_text.delta")
+        .collect();
+    assert_eq!(deltas.len(), 2, "{text}");
+    for (delta, token) in deltas.iter().zip(["h", "i"]) {
+        let logprobs = delta["logprobs"].as_array().expect("delta logprobs");
+        assert_eq!(logprobs.len(), 1, "{text}");
+        assert_eq!(logprobs[0]["token"], token);
+        assert!(logprobs[0].get("bytes").is_none());
+        assert_eq!(logprobs[0]["top_logprobs"].as_array().unwrap().len(), 1);
+    }
+
+    let completed = &payloads.last().unwrap()["response"];
+    assert_eq!(completed["top_logprobs"], 1);
+    let part = &completed["output"][0]["content"][0];
+    let final_logprobs = part["logprobs"].as_array().expect("final logprobs");
+    assert_eq!(final_logprobs.len(), 2, "{text}");
+    assert_eq!(final_logprobs[1]["token"], "i");
+    assert_eq!(final_logprobs[1]["bytes"], json!([105]));
+    let done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.content_part.done")
+        .expect("content_part.done");
+    assert_eq!(done["part"]["logprobs"], part["logprobs"]);
+    let text_done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.output_text.done")
+        .expect("output_text.done");
+    assert_eq!(text_done["logprobs"], json!([]));
 }

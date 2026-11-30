@@ -783,8 +783,7 @@ pub enum ResponseOutputContentPart {
         /// Empty on `response.content_part.added`, like Python; omitted
         /// elsewhere.
         ///
-        /// TODO: populated when `include=message.output_text.logprobs` is
-        /// implemented.
+        /// Logprobs, with `bytes`, when `include=message.output_text.logprobs`.
         logprobs: Option<Vec<Value>>,
     },
     Refusal {

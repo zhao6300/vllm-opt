@@ -57,16 +57,8 @@ fn reject_unsupported_fields(request: &ResponsesRequest) -> Result<(), ApiError>
         bail_invalid_request!(param = "prompt", "prompt template is not supported");
     }
 
-    if request.includes_output_logprobs() {
-        // TODO(P3): remove once output logprobs are implemented.
-        bail_invalid_request!(
-            param = "include",
-            "message.output_text.logprobs is not supported yet by this frontend"
-        );
-    }
-
     // Python ignores `top_logprobs` unless `include` asks for output
-    // logprobs, so it is not validated here.
+    // logprobs; the value's range is validated with the sampling params.
 
     // Empty maps carry no information, so they are accepted.
     if request.media_io_kwargs.as_ref().is_some_and(|map| !map.is_empty()) {

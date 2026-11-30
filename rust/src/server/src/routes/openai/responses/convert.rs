@@ -72,6 +72,8 @@ pub(crate) struct PreparedResponsesRequest {
     pub include_reasoning: bool,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
+    /// Top-logprobs count when `include` asks for output logprobs.
+    pub output_top_logprobs: Option<i32>,
     pub chat_request: ChatRequest,
 }
 
@@ -87,7 +89,10 @@ pub(crate) fn prepare_responses_request(
 
     let request_id = format!("resp_{}", ctx.request_id);
     // Python echoes `top_logprobs` only when output logprobs are requested.
-    let output_logprobs = request.includes_output_logprobs();
+    // Python: `logprobs=self.top_logprobs if include logprobs else None`,
+    // with `top_logprobs` defaulting to 0.
+    let output_top_logprobs =
+        request.includes_output_logprobs().then(|| request.top_logprobs.unwrap_or(0));
 
     let ResponsesRequest {
         model: _,
@@ -111,7 +116,7 @@ pub(crate) fn prepare_responses_request(
         top_p,
         top_k,
         min_p,
-        top_logprobs,
+        top_logprobs: _,
         text,
         truncation,
         include: _,
@@ -238,7 +243,7 @@ pub(crate) fn prepare_responses_request(
             max_tokens: max_output_tokens,
             min_tokens,
             thinking_token_budget,
-            logprobs: None,
+            logprobs: output_top_logprobs,
             prompt_logprobs: None,
             prompt_logprob_token_ids: None,
             prompt_logprob_start: None,
@@ -298,7 +303,7 @@ pub(crate) fn prepare_responses_request(
         previous_response_id,
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
-        top_logprobs: top_logprobs.filter(|_| output_logprobs),
+        top_logprobs: output_top_logprobs,
         text,
         truncation,
     };
@@ -308,6 +313,7 @@ pub(crate) fn prepare_responses_request(
         meta,
         include_reasoning,
         tool_names,
+        output_top_logprobs,
         chat_request,
     })
 }
