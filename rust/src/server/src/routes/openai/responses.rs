@@ -43,7 +43,7 @@ use self::types::{
     ResponsesRequest, ResponsesResponse,
 };
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, chat_submit_error, engine_error, server_error};
+use crate::error::{ApiError, bail_invalid_request, chat_submit_error, engine_error, server_error};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::state::AppState;
 use crate::utils::{EventExt as _, resolve_request_context, sse_response, unix_timestamp};
@@ -111,6 +111,22 @@ pub async fn create_responses(
             .await?;
         Ok(Json(response).into_response())
     }
+}
+
+/// Lower one Responses request for `/v1/responses/render`, which is stateless:
+/// like Python, `previous_response_id` is a 400 there, not a lookup.
+pub(crate) fn lower_responses_request(
+    body: ResponsesRequest,
+    lora_resolution: &crate::lora::LoraModelResolution,
+    request_context: crate::utils::ResolvedRequestContext,
+) -> Result<vllm_chat::ChatRequest, ApiError> {
+    if body.previous_response_id.is_some() {
+        bail_invalid_request!(
+            param = "previous_response_id",
+            "previous_response_id is not supported by the stateless render endpoint."
+        );
+    }
+    Ok(prepare_responses_request(body, lora_resolution, request_context)?.chat_request)
 }
 
 /// Retrieve one response (`GET /v1/responses/{response_id}`).

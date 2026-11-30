@@ -27,7 +27,8 @@ use crate::routes::inference::generate::{
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
-    ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
+    ChatCompletionRequest, CompletionRequest, ResponsesRequest, lower_chat_request,
+    lower_completion_request, lower_responses_request,
 };
 use crate::utils::{resolve_request_context, unix_timestamp};
 
@@ -43,6 +44,10 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
         .route(
             "/v1/completions/render",
             post(render_completion::<RenderState>),
+        )
+        .route(
+            "/v1/responses/render",
+            post(render_responses::<RenderState>),
         )
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
@@ -230,6 +235,43 @@ pub(crate) async fn render_chat<S: RenderContext>(
         stream_options,
         return_token_ids,
         mm_payload,
+    )?))
+}
+
+/// `/v1/responses/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server.
+pub(crate) async fn render_responses<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<ResponsesRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(body) = body?;
+    let stream = body.stream.unwrap_or(false);
+    let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
+    let lora_resolution = state.resolve_model(requested_model).await;
+    let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
+    let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let chat_request = lower_responses_request(body, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_output_tokens",
+        chat_request.sampling_params.max_tokens,
+        state.text_processor().max_model_len(),
+    )?;
+    let text_request = state
+        .chat_processor()
+        .prepare(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_submit_error("failed to prepare render responses request", error))?
+        .text_request;
+    Ok(Json(lower_render_request(
+        state.as_ref(),
+        text_request,
+        model,
+        None,
+        stream,
+        None,
+        None,
+        MmPayload::Tensors,
     )?))
 }
 

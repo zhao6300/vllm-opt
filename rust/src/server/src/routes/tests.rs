@@ -1679,9 +1679,8 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
+    const ROUTES: [&str; 3] = [
         "/v1/messages/render",
-        "/v1/responses/render",
         "/v1/chat/completions/derender",
         "/v1/completions/derender",
     ];
@@ -2021,6 +2020,26 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
 
     let (status, json) = post_json(
         &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "resp", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_resp");
+    assert_eq!(json["sampling_params"]["max_tokens"], 8);
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "previous_response_id": "resp_x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
+
+    let (status, json) = post_json(
+        &mut enabled,
         "/v1/completions/render",
         json!({"request_id": "completion", "prompt": "hello"}),
     )
@@ -2042,7 +2061,11 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(json["error"]["param"], "max_tokens");
 
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/responses/render",
+    ] {
         let response = disabled
             .clone()
             .call(
