@@ -1558,3 +1558,144 @@ async fn responses_store_dependent_features_are_rejected() {
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
 }
+
+fn custom_tool_call_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    vec![
+        (
+            bytes_to_token_ids(b"<tool_call>\n{\"name\":\"apply_patch\", "),
+            None,
+        ),
+        (
+            bytes_to_token_ids(
+                b"\"arguments\":{\"input\":\"*** Begin\\nline \\\"two\\\"\"}}\n</tool_call>",
+            ),
+            Some(EngineCoreFinishReason::Stop),
+        ),
+    ]
+}
+
+fn apply_patch_custom_tool() -> serde_json::Value {
+    json!({
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Patch files",
+        "format": {"type": "text"}
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_streaming_emits_custom_tool_call_events() {
+    let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        custom_tool_call_output_specs(),
+    )
+    .await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": true,
+            "input": "patch it",
+            "tools": [apply_patch_custom_tool()],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_json_payloads(&text);
+
+    let types: Vec<&str> =
+        payloads.iter().map(|payload| payload["type"].as_str().unwrap()).collect();
+    assert_eq!(types.first(), Some(&"response.created"), "{text}");
+    assert_eq!(types.last(), Some(&"response.completed"), "{text}");
+    let tail: Vec<&str> = types
+        .iter()
+        .copied()
+        .filter(|ty| ty.contains("custom_tool_call") || ty.starts_with("response.output_item"))
+        .collect();
+    assert_eq!(tail.first(), Some(&"response.output_item.added"), "{text}");
+    assert_eq!(tail.last(), Some(&"response.output_item.done"), "{text}");
+    assert_eq!(
+        tail[tail.len() - 2],
+        "response.custom_tool_call_input.done",
+        "{text}"
+    );
+    assert!(
+        !types.iter().any(|ty| ty.contains("function_call_arguments")),
+        "{text}"
+    );
+
+    let streamed: String = payloads
+        .iter()
+        .filter(|payload| payload["type"] == "response.custom_tool_call_input.delta")
+        .map(|payload| payload["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(streamed, "*** Begin\nline \"two\"", "{text}");
+
+    let done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.custom_tool_call_input.done")
+        .expect("input done event");
+    assert_eq!(done["input"], "*** Begin\nline \"two\"");
+
+    let completed = &payloads.last().unwrap()["response"];
+    let call = &completed["output"][0];
+    assert_eq!(call["type"], "custom_tool_call", "{text}");
+    assert_eq!(call["name"], "apply_patch");
+    assert_eq!(call["input"], "*** Begin\nline \"two\"");
+    assert!(call["id"].as_str().unwrap().starts_with("ctc_"));
+    assert!(call.get("status").is_none());
+    assert_eq!(done["item_id"], call["id"]);
+    assert_eq!(completed["tools"], json!([apply_patch_custom_tool()]));
+    assert_eq!(
+        completed["tool_choice"],
+        json!({"type": "custom", "name": "apply_patch"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_accepts_custom_tool_history_items() {
+    let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        custom_tool_call_output_specs(),
+    )
+    .await;
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "max_output_tokens": 64,
+            "tools": [apply_patch_custom_tool()],
+            "input": [
+                {"role": "user", "content": "patch it"},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "apply_patch",
+                 "input": "*** Begin"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed", "{json}");
+    assert_eq!(json["output"][0]["type"], "custom_tool_call", "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_rejects_grammar_custom_tools() {
+    let (app, _engine_task) = test_app_with_engine_handle().await;
+    let response = responses_call(
+        &app,
+        json!({"input": "hi", "tools": [{
+            "type": "custom", "name": "sql",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: x"}
+        }]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

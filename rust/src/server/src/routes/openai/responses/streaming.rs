@@ -19,6 +19,7 @@ use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
 };
 
+use super::custom::{InputPrefixDecoder, decode_input};
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
     AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
@@ -107,6 +108,16 @@ pub(crate) enum ResponseStreamEvent {
         name: String,
         arguments: String,
     },
+    CustomToolCallInputDelta {
+        item_id: String,
+        output_index: u32,
+        delta: String,
+    },
+    CustomToolCallInputDone {
+        item_id: String,
+        output_index: u32,
+        input: String,
+    },
 }
 
 impl ResponseStreamEvent {
@@ -128,6 +139,8 @@ impl ResponseStreamEvent {
             Self::ReasoningTextDone { .. } => "response.reasoning_text.done",
             Self::FunctionCallArgumentsDelta { .. } => "response.function_call_arguments.delta",
             Self::FunctionCallArgumentsDone { .. } => "response.function_call_arguments.done",
+            Self::CustomToolCallInputDelta { .. } => "response.custom_tool_call_input.delta",
+            Self::CustomToolCallInputDone { .. } => "response.custom_tool_call_input.done",
         }
     }
 }
@@ -161,6 +174,27 @@ impl<'a> SequencedEvent<'a> {
 pub(crate) enum ResponseStreamPart {
     Output(ResponseOutputContentPart),
     Reasoning(TextPart),
+}
+
+/// Delta event moving the streamed custom tool input to `payload`, if it
+/// changed. An input that does not extend what was streamed cannot be
+/// retracted, so it is resent in full, as Python does.
+fn custom_input_delta(
+    item_id: &str,
+    output_index: u32,
+    streamed: &mut String,
+    payload: &str,
+) -> Vec<ResponseStreamEvent> {
+    if payload == streamed {
+        return vec![];
+    }
+    let delta = payload.strip_prefix(streamed.as_str()).unwrap_or(payload).to_string();
+    *streamed = payload.to_string();
+    vec![ResponseStreamEvent::CustomToolCallInputDelta {
+        item_id: item_id.to_string(),
+        output_index,
+        delta,
+    }]
 }
 
 /// State machine that maps one `vllm-chat` event stream onto Responses API
@@ -202,6 +236,16 @@ enum OpenItem {
         /// The name the model called, flat for a namespaced function.
         called_name: String,
         arguments: String,
+    },
+    /// A `custom` tool call. `arguments` are the shim function arguments;
+    /// `payload` is the part of the free-form input already streamed.
+    CustomToolCall {
+        item_id: String,
+        call_id: String,
+        name: String,
+        arguments: String,
+        payload: String,
+        decoder: InputPrefixDecoder,
     },
 }
 
@@ -254,12 +298,19 @@ impl OutputItemStreamer {
             },
             ChatEvent::ToolCallStart { id, name, .. } => {
                 let mut events = self.close_current(None);
-                events.push(self.open_function_call(id, name));
+                events.push(if self.tool_names.is_custom(name) {
+                    self.open_custom_tool_call(id, name)
+                } else {
+                    self.open_function_call(id, name)
+                });
                 events
             }
             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
                 if delta.is_empty() {
                     return vec![];
+                }
+                if matches!(self.current, Some(OpenItem::CustomToolCall { .. })) {
+                    return self.custom_tool_call_delta(delta);
                 }
                 vec![self.function_call_delta(delta.clone())]
             }
@@ -393,6 +444,45 @@ impl OutputItemStreamer {
         ResponseStreamEvent::OutputItemAdded { output_index, item }
     }
 
+    fn open_custom_tool_call(&mut self, id: &str, name: &str) -> ResponseStreamEvent {
+        let item_id = format!("ctc_{}", Uuid::new_v4().simple());
+        let output_index = self.output_index();
+        self.current = Some(OpenItem::CustomToolCall {
+            item_id: item_id.clone(),
+            call_id: id.to_string(),
+            name: name.to_string(),
+            arguments: String::new(),
+            payload: String::new(),
+            decoder: InputPrefixDecoder::default(),
+        });
+        let item = ResponseOutputItem::CustomToolCall {
+            id: item_id,
+            call_id: id.to_string(),
+            name: name.to_string(),
+            input: String::new(),
+        };
+        ResponseStreamEvent::OutputItemAdded { output_index, item }
+    }
+
+    fn custom_tool_call_delta(&mut self, delta: &str) -> Vec<ResponseStreamEvent> {
+        let output_index = self.output_index();
+        let Some(OpenItem::CustomToolCall {
+            item_id,
+            arguments,
+            payload,
+            decoder,
+            ..
+        }) = self.current.as_mut()
+        else {
+            unreachable!("custom tool call delta requires an open custom tool call item");
+        };
+        arguments.push_str(delta);
+        match decoder.advance(arguments) {
+            Some(decoded) => custom_input_delta(item_id, output_index, payload, decoded),
+            None => vec![],
+        }
+    }
+
     fn reasoning_delta(&mut self, delta: String) -> ResponseStreamEvent {
         let Some(OpenItem::Reasoning { item_id, text }) = self.current.as_mut() else {
             unreachable!("reasoning delta requires an open reasoning item");
@@ -448,6 +538,33 @@ impl OutputItemStreamer {
         };
         let output_index = self.output_index();
         let (events, item) = match open {
+            OpenItem::CustomToolCall {
+                item_id,
+                call_id,
+                name,
+                arguments,
+                mut payload,
+                ..
+            } => {
+                let (call_id, name, arguments) = match final_call {
+                    Some(call) => (call.id.clone(), call.name.clone(), call.arguments.clone()),
+                    None => (call_id, name, arguments),
+                };
+                let input = decode_input(&arguments);
+                let mut events = custom_input_delta(&item_id, output_index, &mut payload, &input);
+                events.push(ResponseStreamEvent::CustomToolCallInputDone {
+                    item_id: item_id.clone(),
+                    output_index,
+                    input: input.clone(),
+                });
+                let item = ResponseOutputItem::CustomToolCall {
+                    id: item_id,
+                    call_id,
+                    name,
+                    input,
+                };
+                (events, item)
+            }
             OpenItem::Reasoning { item_id, text } => {
                 let part = TextPart::reasoning_text(text.clone());
                 let item = ResponseOutputItem::Reasoning {

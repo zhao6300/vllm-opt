@@ -14,6 +14,7 @@
 pub mod types;
 
 mod convert;
+mod custom;
 mod streaming;
 mod tools;
 mod validate;

@@ -20,6 +20,7 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
+use super::custom::encode_input;
 use super::tools::{ResponsesToolNames, ToolIdentity, hoist_additional_tools};
 use super::types::{
     InputTokensDetails, OutputTokensDetails, ResponseEchoFields, ResponseInputContentPart,
@@ -151,9 +152,12 @@ pub(crate) fn prepare_responses_request(
         GenerationPromptMode::StartNewAssistant
     };
 
-    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
+    let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools)?;
     let other_tool_choice = match &tool_choice {
-        Some(choice @ ResponseToolChoice::Other(_)) => Some(choice.clone()),
+        Some(
+            choice @ (ResponseToolChoice::Other(_)
+            | ResponseToolChoice::Object(ResponseToolChoiceObject::Custom(_))),
+        ) => Some(choice.clone()),
         _ => None,
     };
     let requested_tool_choice =
@@ -349,7 +353,10 @@ fn normalize_tool_choice(
             ChatToolChoice::Auto
         }
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
-        ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
+        ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Function(FunctionChoice { name })
+            | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
+        ) => {
             if tools_empty {
                 bail_invalid_request!(
                     param = "tool_choice",
@@ -466,6 +473,22 @@ fn convert_input(
                 }));
             }
             ResponseInputItem::FunctionCallOutput(output) => {
+                assistant.flush(&mut messages);
+                messages.push(ChatMessage::tool_response(
+                    output.output.into_text_content()?,
+                    output.call_id,
+                ));
+            }
+            ResponseInputItem::CustomToolCall(call) => {
+                // Like Python, the call goes to the model as a shim function
+                // call carrying the free-form input.
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: call.call_id,
+                    name: call.name,
+                    arguments: encode_input(call.input.as_deref().unwrap_or_default()),
+                }));
+            }
+            ResponseInputItem::CustomToolCallOutput(output) => {
                 assistant.flush(&mut messages);
                 messages.push(ChatMessage::tool_response(
                     output.output.into_text_content()?,
