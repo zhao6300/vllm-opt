@@ -85,6 +85,8 @@ pub(crate) fn prepare_responses_request(
     validate::validate_request(&request)?;
 
     let request_id = format!("resp_{}", ctx.request_id);
+    // Python echoes `top_logprobs` only when output logprobs are requested.
+    let output_logprobs = request.includes_output_logprobs();
 
     let ResponsesRequest {
         model: _,
@@ -150,6 +152,10 @@ pub(crate) fn prepare_responses_request(
     };
 
     let (converted_tools, tool_names) = ResponsesToolNames::convert(&tools);
+    let other_tool_choice = match &tool_choice {
+        Some(choice @ ResponseToolChoice::Other(_)) => Some(choice.clone()),
+        _ => None,
+    };
     let requested_tool_choice =
         normalize_tool_choice(tool_choice, &tools, &tool_names, converted_tools.is_empty())?;
     let requested_auto = matches!(requested_tool_choice, None | Some(ChatToolChoice::Auto));
@@ -164,6 +170,7 @@ pub(crate) fn prepare_responses_request(
     // Python turns `auto` into `none` only when `tools` is empty: with
     // built-in tools alone it stays `auto`, though the model is shown none.
     let tool_choice_echo = match tool_context.tool_choice {
+        _ if other_tool_choice.is_some() => other_tool_choice.unwrap(),
         ChatToolChoice::None if requested_auto && !tools.is_empty() => {
             ResponseToolChoice::Value(ToolChoiceValue::Auto)
         }
@@ -287,7 +294,7 @@ pub(crate) fn prepare_responses_request(
         previous_response_id,
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
-        top_logprobs,
+        top_logprobs: top_logprobs.filter(|_| output_logprobs),
         text,
         truncation,
     };
@@ -337,7 +344,10 @@ fn normalize_tool_choice(
     };
     Ok(Some(match tool_choice {
         ResponseToolChoice::Value(ToolChoiceValue::None) => ChatToolChoice::None,
-        ResponseToolChoice::Value(ToolChoiceValue::Auto) => ChatToolChoice::Auto,
+        // Python passes unrecognized `type` choices through as non-named.
+        ResponseToolChoice::Value(ToolChoiceValue::Auto) | ResponseToolChoice::Other(_) => {
+            ChatToolChoice::Auto
+        }
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
         ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
             if tools_empty {

@@ -142,25 +142,13 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("metadata", json!([])),
         ("metadata", json!({"nested": {"value": "no"}})),
         ("metadata", json!({"number": 1})),
-        ("metadata", json!({"x".repeat(65): "value"})),
-        ("metadata", json!({"key": "x".repeat(513)})),
-        (
-            "metadata",
-            serde_json::to_value(
-                (0..17)
-                    .map(|i| (i.to_string(), "value"))
-                    .collect::<std::collections::HashMap<_, _>>(),
-            )
-            .unwrap(),
-        ),
         ("service_tier", json!("bogus")),
         ("include", json!(["message.output_text.logprobs"])),
         ("include", json!(["unknown"])),
-        ("top_logprobs", json!(1)),
         ("reasoning", json!({"summary": "unknown"})),
         ("text", json!({"verbosity": "unknown"})),
         ("media_io_kwargs", json!({"image": {}})),
-        ("mm_processor_kwargs", json!({})),
+        ("mm_processor_kwargs", json!({"a": 1})),
         ("enable_response_messages", json!(true)),
         ("prompt_cache_retention", json!("1w")),
         ("prompt_cache_options", json!({"ttl": "1h"})),
@@ -191,6 +179,35 @@ async fn responses_accepts_codex_controls_and_metadata_boundaries() {
     engine_task.await.expect("mock engine task");
     assert_eq!(response["metadata"], json!(metadata));
     assert_eq!(response["service_tier"], "default");
+}
+
+/// Python-permissive fields: no metadata limits, `top_logprobs` without
+/// `include`, empty multimodal kwargs, and non-named `tool_choice` types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_accepts_python_permissive_fields() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let metadata = (0..20)
+        .map(|i| (format!("{i:070}"), "x".repeat(600)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let response = responses_stream_terminal(
+        &app,
+        json!({
+            "input": "hello", "metadata": metadata,
+            "top_logprobs": 3, "media_io_kwargs": {}, "mm_processor_kwargs": {},
+            "include": ["file_search_call.results", "message.input_image.image_url"],
+            "tools": [{"type": "web_search_preview"}],
+            "tool_choice": {"type": "web_search_preview"},
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(response["metadata"], json!(metadata));
+    assert_eq!(response["top_logprobs"], json!(null));
+    assert_eq!(
+        response["tool_choice"],
+        json!({"type": "web_search_preview"})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

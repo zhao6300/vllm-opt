@@ -291,6 +291,58 @@ pub enum ResponseToolChoice {
     /// `none` / `auto` / `required`.
     Value(ToolChoiceValue),
     Object(ResponseToolChoiceObject),
+    /// Any other `{"type": ...}` choice, such as `web_search_preview`.
+    /// Python does not treat it as a named choice and passes it through,
+    /// so it is echoed as sent and the model keeps its automatic choice.
+    Other(OtherToolChoice),
+}
+
+/// An object `tool_choice` whose `type` is neither `function` nor
+/// `allowed_tools`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Map<String, serde_json::Value>")]
+pub struct OtherToolChoice(pub serde_json::Map<String, serde_json::Value>);
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for OtherToolChoice {
+    type Error = String;
+
+    fn try_from(map: serde_json::Map<String, serde_json::Value>) -> Result<Self, String> {
+        match map.get("type").and_then(serde_json::Value::as_str) {
+            Some("function" | "allowed_tools") => {
+                Err("malformed `function` or `allowed_tools` tool_choice".to_string())
+            }
+            Some(_) => Ok(Self(map)),
+            None => Err("tool_choice object requires a string `type`".to_string()),
+        }
+    }
+}
+
+/// Values accepted in the request's `include` list: the Literal values of
+/// Python's `ResponseIncludable`. Unknown values fail deserialization, as
+/// they fail Python's pydantic validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResponseIncludable {
+    #[serde(rename = "code_interpreter_call.outputs")]
+    CodeInterpreterCallOutputs,
+    #[serde(rename = "computer_call_output.output.image_url")]
+    ComputerCallOutputImageUrl,
+    #[serde(rename = "file_search_call.results")]
+    FileSearchCallResults,
+    #[serde(rename = "message.input_image.image_url")]
+    MessageInputImageUrl,
+    #[serde(rename = "message.output_text.logprobs")]
+    MessageOutputTextLogprobs,
+    #[serde(rename = "reasoning.encrypted_content")]
+    ReasoningEncryptedContent,
+}
+
+impl ResponsesRequest {
+    /// Whether the request asks for output token logprobs.
+    pub fn includes_output_logprobs(&self) -> bool {
+        self.include
+            .as_ref()
+            .is_some_and(|include| include.contains(&ResponseIncludable::MessageOutputTextLogprobs))
+    }
 }
 
 /// Object form of [`ResponseToolChoice`].
@@ -383,7 +435,7 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub truncation: Option<ResponseTruncation>,
     #[serde(default)]
-    pub include: Option<Vec<String>>,
+    pub include: Option<Vec<ResponseIncludable>>,
     #[serde(default)]
     pub presence_penalty: Option<f32>,
     #[serde(default)]
