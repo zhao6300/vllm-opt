@@ -32,7 +32,7 @@ use super::types::{
     ResponsesResponse, ResponsesTool, ServiceTier,
 };
 use super::validate;
-use crate::error::{ApiError, bail_invalid_request, chat_submit_error};
+use crate::error::{ApiError, bail_invalid_request, chat_request_error};
 use crate::lora::LoraModelResolution;
 use crate::routes::openai::utils::resolve_generation_prompt_truncation;
 use crate::routes::openai::utils::structured_outputs::{
@@ -94,7 +94,7 @@ pub(crate) fn prepare_responses_request(
     lora_resolution.model_names.check(request.model.as_deref())?;
     validate::validate_request(&request, store_enabled)?;
 
-    let request_id = format!("resp_{}", ctx.request_id);
+    let request_id = ctx.request_id.clone();
     // Python echoes `top_logprobs` only when output logprobs are requested.
     // Python: `logprobs=self.top_logprobs if include logprobs else None`,
     // with `top_logprobs` defaulting to 0.
@@ -182,7 +182,7 @@ pub(crate) fn prepare_responses_request(
         requested_tool_choice,
         parallel_tool_calls.unwrap_or(true),
     )
-    .map_err(|error| chat_submit_error("failed to resolve request tools", error))?;
+    .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
     // Python turns `auto` into `none` only when `tools` is empty: with
     // built-in tools alone it stays `auto`, though the model is shown none.

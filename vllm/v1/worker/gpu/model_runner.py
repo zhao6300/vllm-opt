@@ -2470,6 +2470,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            take_kv_transfer_results=self.kv_connector.transfer_results_taker(),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.
@@ -2650,6 +2651,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def shutdown(self) -> None:
         """Release GPU tensors (model weights, KV caches, workspace) so that
         memory is reclaimable when running in the same process."""
+        if self.eplb_state is not None:
+            self.eplb_state.stop_async_loop()
         torch.accelerator.synchronize()
         if current_platform.is_rocm():
             # RCCL's ncclCommAbort waits for live graphs that captured the comm:

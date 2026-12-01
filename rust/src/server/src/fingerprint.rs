@@ -29,21 +29,23 @@ impl FingerprintMode {
     /// (`VLLM_EXPOSE_DEPLOYMENT_INFO`) leaves none, whatever the mode.
     pub(crate) fn fingerprint(
         &self,
-        fingerprint: &LlmFingerprint,
+        fingerprint: Option<&LlmFingerprint>,
         expose_deployment_info: bool,
     ) -> Option<String> {
         if !expose_deployment_info {
             return None;
         }
         let hash8 = || {
-            (fingerprint.config_hash.as_deref())
+            fingerprint
+                .and_then(|info| info.config_hash.as_deref())
                 .map_or("nohash", |hash| hash.get(..8).unwrap_or(hash))
         };
         match self {
             Self::None => None,
             Self::Custom(value) => Some(value.clone()),
-            Self::Hash => Some(format!("vllm-{}-{}", fingerprint.vllm_version, hash8())),
+            Self::Hash => Some(format!("vllm-{}-{}", fingerprint?.vllm_version, hash8())),
             Self::Full => {
+                let fingerprint = fingerprint?;
                 let mut parts = vec![format!("vllm-{}", fingerprint.vllm_version)];
                 if fingerprint.tensor_parallel_size > 1 {
                     parts.push(format!("tp{}", fingerprint.tensor_parallel_size));
@@ -96,8 +98,8 @@ mod tests {
             let dp = engine.data_parallel_size;
             format!(
                 "{mode:?} dp{dp}: {:?}, withheld {:?}",
-                mode.fingerprint(&engine, true),
-                mode.fingerprint(&engine, false)
+                mode.fingerprint(Some(&engine), true),
+                mode.fingerprint(Some(&engine), false)
             )
         });
         expect![[r#"
@@ -108,5 +110,11 @@ mod tests {
             Custom("fp-1") dp4: Some("fp-1"), withheld None
             None dp4: None, withheld None"#]]
         .assert_eq(&fingerprints.join("\n"));
+        assert_eq!(FingerprintMode::Full.fingerprint(None, true), None);
+        assert_eq!(FingerprintMode::Hash.fingerprint(None, true), None);
+        assert_eq!(
+            FingerprintMode::Custom("fp-1".to_string()).fingerprint(None, true).as_deref(),
+            Some("fp-1")
+        );
     }
 }

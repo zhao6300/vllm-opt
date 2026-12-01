@@ -40,7 +40,7 @@ use self::types::{
     ContextManagement, CountTokensRequest, CountTokensResponse, ErrorResponse, ErrorResponseType,
     MessagesRequest, StreamEvent,
 };
-use crate::error::{ApiError, chat_submit_error, engine_error, server_error, text_submit_error};
+use crate::error::{ApiError, chat_request_error, engine_error, server_error, text_request_error};
 use crate::render::RenderContext as _;
 use crate::routes::openai::chat_completions::convert::prepare_chat_request;
 use crate::routes::openai::utils::types::Usage;
@@ -100,7 +100,8 @@ async fn serve_messages(
     headers: HeaderMap,
     body: MessagesRequest,
 ) -> Result<Response, ApiError> {
-    let request_context = resolve_request_context(&headers, None)?;
+    // Python serves these through the chat path, so IDs are chat IDs.
+    let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
     let policy = state.anthropic.resolve(state.as_ref(), body.prompt.thinking.as_ref()).await;
     let stream = body.stream;
     let chat_body = messages_chat_request(body, policy)?;
@@ -126,7 +127,7 @@ async fn serve_messages(
         .chat(prepared.chat_request)
         .instrument(request_span.clone())
         .await
-        .map_err(|error| chat_submit_error("failed to submit messages request", error))?;
+        .map_err(|error| chat_request_error("failed to submit messages request", error))?;
 
     if stream {
         let streamer = MessageStreamer::new(prepared.request_id, prepared.response_model);
@@ -199,7 +200,7 @@ async fn message_events(
             }
             Some(Err(error)) => {
                 error!(error = %error.as_report(), "messages stream failed");
-                break streamer.on_error(&server_error!("{}", error.to_report_string()));
+                break streamer.on_error(&chat_request_error("messages stream failed", error));
             }
             None => {
                 break streamer.on_error(&server_error!(
@@ -242,7 +243,8 @@ async fn serve_count_tokens(
     headers: HeaderMap,
     body: CountTokensRequest,
 ) -> Result<CountTokensResponse, ApiError> {
-    let request_context = resolve_request_context(&headers, None)?;
+    // Python serves these through the chat path, so IDs are chat IDs.
+    let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
     let policy = state.anthropic.resolve(state.as_ref(), body.prompt.thinking.as_ref()).await;
     let chat_body = prompt_chat_request(body.prompt, policy)?;
     let requested_model = chat_body.model.as_deref().filter(|model| !model.is_empty());
@@ -253,13 +255,13 @@ async fn serve_count_tokens(
         .request_processor()
         .prepare_for_tokenization(prepared.chat_request)
         .await
-        .map_err(|error| chat_submit_error("count_tokens failed", error))?;
+        .map_err(|error| chat_request_error("count_tokens failed", error))?;
     let input_tokens = state
         .chat
         .text()
         .request_processor()
         .tokenize(text_request)
-        .map_err(|error| text_submit_error("count_tokens failed", error))?
+        .map_err(|error| text_request_error("count_tokens failed", error))?
         .len();
     Ok(CountTokensResponse {
         input_tokens,
