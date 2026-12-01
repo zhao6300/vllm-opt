@@ -763,6 +763,9 @@ class ModelCudaGraphManager(CudaGraphManager):
         capture_ops_warmup = getattr(model, "warmup_capture_ops", None)
         if not callable(capture_ops_warmup):
             capture_ops_warmup = None
+        # The capture loop prepares each descriptor first for its eager warmup
+        # pass and, for FULL and breakable PIECEWISE graphs, again for capture.
+        warmed_up: set[BatchExecutionDescriptor] = set()
 
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
@@ -770,10 +773,12 @@ class ModelCudaGraphManager(CudaGraphManager):
             num_tokens = desc.num_tokens
             num_reqs = desc.num_reqs or min(num_tokens, self.max_num_reqs)
 
-            if warmup and capture_ops_warmup is not None:
+            if capture_ops_warmup is not None and desc not in warmed_up:
                 # Ops that only the captured path runs never execute in the
                 # eager warmup below, and building their kernels host-side is
-                # unsafe under capture. Run them once, outside the graph.
+                # unsafe under capture. Run them once, outside the graph, in
+                # the descriptor's warmup pass.
+                warmed_up.add(desc)
                 with torch.inference_mode():
                     capture_ops_warmup(num_tokens)
 
