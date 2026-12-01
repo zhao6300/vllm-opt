@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     VLLM_PREFILL_TARGET_INIT_TOKENS: int = 0
     VLLM_PREFILL_COST_FIT: bool = False
     VLLM_PREFILL_COST_FIT_INTERVAL: int = 64
+    VLLM_PREFILL_COST_FIT_LOG: bool = True
     VLLM_PREFILL_TARGET_UPDATE_MS: float = 200.0
     VLLM_PREFILL_TARGET_DECODE_MS: float = 0.0
     VLLM_PREFILL_TPOT_TARGET_MS: float = 0.0
@@ -1496,6 +1497,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # equal on every DP rank.
     "VLLM_PREFILL_COST_FIT_INTERVAL": lambda: int(
         os.getenv("VLLM_PREFILL_COST_FIT_INTERVAL", "64")
+    ),
+    # With VLLM_PREFILL_COST_FIT: log each fit round whose coefficients moved
+    # by more than 5%. Default: on; set to 0 to keep the log quiet.
+    "VLLM_PREFILL_COST_FIT_LOG": lambda: bool(
+        int(os.getenv("VLLM_PREFILL_COST_FIT_LOG", "1"))
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
