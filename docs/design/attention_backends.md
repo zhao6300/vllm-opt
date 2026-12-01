@@ -262,7 +262,7 @@ several launches, and prefill stays on the sparse kernels that read the same
 cache. The layout is part of the cache, so a prefix cache or KV-transfer
 snapshot written with one setting cannot be loaded with the other.
 
-Three further SM120/SM121 FlashInfer kernels are opt-in and independent of the
+Four further SM120/SM121 FlashInfer kernels are opt-in and independent of the
 decode backend above. Each defaults off, and when it is off — or declines the
 operands it was handed — vLLM runs the path it ran before, which makes them
 safe to A/B against the default:
@@ -281,6 +281,27 @@ safe to A/B against the default:
   logits rows are as wide as the addressable KV rather than `max_model_len`,
   and its non-device routes flush denormals, so logits can differ from
   DeepGEMM's on denormal inputs.
+- `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK=1` runs the DSA indexer
+  decode step as one FlashInfer SM120 kernel:
+  `flashinfer.dsa_indexer.dsa_indexer_det_topk` scores the paged indexer
+  cache, applies the two-level candidate selection (the source layer writes
+  its blocks, later layers rank only theirs) and selects the exact top-k,
+  instead of the paged logits + candidate mask + top-k chain. It takes both
+  the FP8 (132-byte) and MXFP4 (68-byte) indexer K caches, needs no DCP, and
+  takes `next_n` 1–16 rows per request. It keeps a per-device
+  `[rows, addressable KV]` FP32 logits scratch, like the logits path it
+  replaces. The kernel returns the same top-k set in an unspecified order,
+  so its numerics can differ from the chain's; off keeps the chain. When
+  both it and `VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS` are set, the
+  fused kernel takes precedence for the decode step.
+  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES` (default
+  `plain,source,consumer`) restricts which indexer roles fuse, and
+  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT`
+  (tokens, default 0) keeps the consumer on the chain below that context,
+  where the fused kernel loses at large batches and medium contexts. The
+  role mask is static and applies to FULL graphs too; the context floor is
+  evaluated where the indexer runs eagerly (PIECEWISE or eager steps),
+  because a FULL graph is captured with the worst-case context.
 - `VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER=1` writes the 528-byte
   DeepSeek-V4.1 FP8 records (compressed main cache) with FlashInfer's record
   writer, in both the inline-scale and the `cake` page-footer layouts. Its

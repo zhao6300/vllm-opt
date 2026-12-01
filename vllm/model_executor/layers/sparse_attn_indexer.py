@@ -68,9 +68,12 @@ from vllm.utils.deep_gemm import (
     mqa_logits_use_mx_scales,
 )
 from vllm.utils.flashinfer import (
+    flashinfer_dsa_indexer_det_topk,
     flashinfer_sm120_fp8_paged_mqa_logits,
     flashinfer_sm120_paged_logits_stride,
     flashinfer_sm120_paged_mqa_route_available,
+    sm120_fused_indexer_topk_enabled,
+    sm120_fused_indexer_topk_roles,
     sm120_indexer_logits_enabled,
 )
 from vllm.utils.import_utils import has_cutedsl
@@ -701,6 +704,139 @@ def _sm120_paged_logits_width(
     except (RuntimeError, TypeError, ValueError):
         return None
     return max_context_len
+
+
+def _sm120_fused_indexer_topk_kwargs(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_seq_len: int,
+    indices: torch.Tensor | None,
+    dcp_world_size: int,
+    use_fp4_cache: bool,
+    topk_tokens: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+    needs_padded_path: bool,
+) -> dict[str, torch.Tensor | int] | None:
+    """Keyword arguments for FlashInfer's SM120 fused DSA indexer top-k, else None.
+
+    Restates the kernel's contract so an unsupported batch falls back to the
+    logits + candidate + top-k chain instead of raising mid-decode. Takes the
+    same FP8 (132-byte) and MXFP4 (68-byte) indexer caches the chain does; the
+    MXFP4 form needs the packed Q and its int32 ue8m0 block scales.
+    """
+    if not sm120_fused_indexer_topk_enabled():
+        return None
+    if candidate_write:
+        role = "source"
+    elif candidate_blocks is not None:
+        role = "consumer"
+    else:
+        role = "plain"
+    if role not in sm120_fused_indexer_topk_roles():
+        return None
+    if (
+        role == "consumer"
+        and max_seq_len
+        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT
+    ):
+        return None
+    if (
+        dcp_world_size != 1
+        or indices is not None
+        or needs_padded_path
+        or q.dim() != 4
+        or not q.is_contiguous()
+        or kv_cache.dtype != torch.uint8
+        or not 1 <= topk_tokens <= 4096
+    ):
+        return None
+    batch, next_n, num_heads = (int(v) for v in q.shape[:3])
+    if num_heads not in (32, 64) or not 1 <= next_n <= 16:
+        return None
+    if use_fp4_cache:
+        if (
+            q.dtype not in (torch.uint8, torch.int8)
+            or q.shape[3] != 64
+            or q_scale is None
+            or q_scale.dtype != torch.int32
+            or q_scale.device != q.device
+            or not q_scale.is_contiguous()
+            or tuple(q_scale.shape) != (batch, next_n, num_heads)
+        ):
+            return None
+        head_width = 68
+    else:
+        if q.dtype != torch.float8_e4m3fn or q.shape[3] != 128 or q_scale is not None:
+            return None
+        head_width = 132
+    if (
+        kv_cache.dim() != 4
+        or kv_cache.shape[2] != 1
+        or kv_cache.shape[3] != head_width
+        or kv_cache.stride(3) != 1
+    ):
+        return None
+    page_kv = int(kv_cache.shape[1])
+    if (
+        page_kv not in (64, 128)
+        or (page_kv > 1 and kv_cache.stride(1) != head_width)
+        or kv_cache.stride(0) < page_kv * head_width
+        or kv_cache.stride(0) % 16
+        or kv_cache.data_ptr() % 16
+    ):
+        return None
+    rows = batch * next_n
+    if (
+        weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or tuple(weights.shape) != (rows, num_heads)
+    ):
+        return None
+    if (
+        seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or tuple(seq_lens.shape) != (batch, next_n)
+    ):
+        return None
+    if (
+        block_table.dtype != torch.int32
+        or block_table.dim() != 2
+        or int(block_table.shape[0]) != batch
+        or block_table.stride(1) != 1
+    ):
+        return None
+    if candidate_blocks is not None:
+        if (
+            candidate_blocks.dtype != torch.int32
+            or candidate_blocks.dim() != 2
+            or candidate_blocks.device != q.device
+        ):
+            return None
+        if int(candidate_blocks.shape[0]) < rows:
+            return None
+        if candidate_write:
+            # The source layer writes the blocks back through `candidate_out`.
+            if candidate_block_size not in (8, 16):
+                return None
+            if candidate_blocks.shape[1] > 4096 or not candidate_blocks.is_contiguous():
+                return None
+        elif (
+            candidate_block_size < 8
+            or candidate_block_size & (candidate_block_size - 1)
+            or candidate_block_size > min(page_kv, 128)
+            or candidate_blocks.shape[1] * candidate_block_size > 16384
+        ):
+            return None
+    return {
+        "top_k": topk_tokens,
+        "candidate_block_size": candidate_block_size,
+    }
 
 
 @lru_cache(maxsize=128)
@@ -1343,6 +1479,47 @@ def sparse_attn_indexer(
                         end,
                     )
                 return topk_indices_buffer
+        fused_kwargs = _sm120_fused_indexer_topk_kwargs(
+            padded_q_quant_cast,
+            padded_q_scale,
+            kv_cache,
+            weights[:num_padded_tokens],
+            seq_lens,
+            decode_metadata.block_table,
+            attn_metadata_narrowed.max_seq_len,
+            decode_metadata.indices,
+            dcp_world_size,
+            use_fp4_cache,
+            topk_tokens,
+            candidate_blocks,
+            candidate_block_size,
+            candidate_write,
+            needs_padded_path,
+        )
+        if fused_kwargs is not None:
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+            if candidate_blocks is not None:
+                decode_candidates = candidate_blocks[:num_padded_tokens]
+                if candidate_write:
+                    fused_kwargs["candidate_out"] = decode_candidates
+                else:
+                    fused_kwargs["candidate_blocks"] = decode_candidates
+            flashinfer_dsa_indexer_det_topk(
+                padded_q_quant_cast,
+                kv_cache,
+                weights[:num_padded_tokens],
+                None,
+                None,
+                top_k=topk_tokens,
+                q_scale=padded_q_scale,
+                indices=topk_indices,
+                return_scores=False,
+                backend="sm120",
+                block_table=decode_metadata.block_table,
+                context_lens=seq_lens,
+                **fused_kwargs,
+            )
+            return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
         decode_width = max_model_len

@@ -219,6 +219,226 @@ def test_indexer_logits_match_deepgemm(monkeypatch):
         fi.sm120_indexer_logits_enabled.cache_clear()
 
 
+def _fused_indexer_inputs(batch, next_n, pages, page_kv, heads, dim):
+    torch.manual_seed(0)
+    kv_cache = torch.zeros(
+        batch * pages, page_kv, 1, dim + 4, dtype=torch.uint8, device="cuda"
+    )
+    values = torch.randn(batch * pages, page_kv, 1, dim, device="cuda")
+    kv_cache[..., :dim] = values.to(torch.float8_e4m3fn).view(torch.uint8)
+    scale = torch.full((1,), 0.125, device="cuda")
+    kv_cache[..., dim:] = scale.view(torch.uint8).expand(kv_cache[..., dim:].shape)
+    block_table = torch.stack(
+        [
+            torch.arange(pages, dtype=torch.int32, device="cuda") + i * pages
+            for i in range(batch)
+        ]
+    )
+    context = torch.full(
+        (batch, next_n),
+        (pages - 2) * page_kv + 1,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    q = torch.randn(batch, next_n, heads, dim, device="cuda").to(torch.float8_e4m3fn)
+    weights = torch.randn(batch * next_n, heads, device="cuda")
+    return q, kv_cache, weights, context, block_table
+
+
+def _reference_logits(q, kv_cache, weights, context, block_table, page_kv):
+    from vllm.utils.deep_gemm import (
+        fp8_fp4_paged_mqa_logits,
+        get_paged_mqa_logits_metadata,
+    )
+
+    num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    return fp8_fp4_paged_mqa_logits(
+        (q, None),
+        kv_cache,
+        weights,
+        context,
+        block_table,
+        get_paged_mqa_logits_metadata(context, page_kv, num_sms),
+        max_model_len=block_table.shape[1] * page_kv,
+    )
+
+
+@pytest.mark.parametrize("batch,next_n", [(1, 1), (8, 2), (32, 4)])
+def test_fused_indexer_topk_matches_the_chain(monkeypatch, batch, next_n):
+    """The fused SM120 kernel selects the same top-k set as logits + top-k."""
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK", "1")
+    fi.sm120_fused_indexer_topk_enabled.cache_clear()
+    if not fi.sm120_fused_indexer_topk_enabled():
+        pytest.skip("FlashInfer has no SM120 fused DSA indexer top-k here")
+    try:
+        heads, dim, page_kv, pages, topk = 32, 128, 64, 12, 512
+        q, kv_cache, weights, context, block_table = _fused_indexer_inputs(
+            batch, next_n, pages, page_kv, heads, dim
+        )
+        logits = _reference_logits(q, kv_cache, weights, context, block_table, page_kv)
+        out = torch.empty(batch * next_n, topk, dtype=torch.int32, device="cuda")
+        fi.flashinfer_dsa_indexer_det_topk(
+            q,
+            kv_cache,
+            weights,
+            None,
+            None,
+            top_k=topk,
+            indices=out,
+            return_scores=False,
+            backend="sm120",
+            block_table=block_table,
+            context_lens=context,
+        )
+        for row in range(batch * next_n):
+            visible = int(context.reshape(-1)[row])
+            expected = set(torch.topk(logits[row, :visible], topk).indices.tolist())
+            assert set(out[row].tolist()) - {-1} == expected
+    finally:
+        monkeypatch.delenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK")
+        fi.sm120_fused_indexer_topk_enabled.cache_clear()
+
+
+def _fused_indexer_inputs_mxfp4(batch, next_n, pages, page_kv, heads, dim):
+    from tests.models.deepseek_v41.nvidia.specialized_decode.ampere.reference import (
+        mxfp4_quantize,
+    )
+
+    torch.manual_seed(0)
+    rows = batch * next_n
+    q_f = torch.randn(batch, next_n, heads, dim, device="cuda") * 0.5
+    q_packed, q_scales = mxfp4_quantize(q_f)
+    q_scale = q_scales.view(torch.int32).squeeze(-1)
+    k_f = torch.randn(batch * pages, page_kv, 1, dim, device="cuda") * 0.5
+    k_packed, k_scales = mxfp4_quantize(k_f)
+    # The page is segregated: `page_kv` 64-byte value rows, then their
+    # `page_kv` 4-byte ue8m0 scale rows (what indexer_k_store writes).
+    kv_cache = torch.zeros(
+        batch * pages, page_kv, 1, dim // 2 + 4, dtype=torch.uint8, device="cuda"
+    )
+    flat = kv_cache.view(batch * pages, -1)
+    flat[:, : page_kv * (dim // 2)] = k_packed.reshape(batch * pages, -1)
+    flat[:, page_kv * (dim // 2) :] = k_scales.reshape(batch * pages, -1)
+    block_table = torch.stack(
+        [
+            torch.arange(pages, dtype=torch.int32, device="cuda") + i * pages
+            for i in range(batch)
+        ]
+    )
+    context = torch.full(
+        (batch, next_n),
+        (pages - 2) * page_kv + 1,
+        dtype=torch.int32,
+        device="cuda",
+    )
+    weights = torch.randn(rows, heads, device="cuda")
+    return q_packed, q_scale, kv_cache, weights, context, block_table
+
+
+@pytest.mark.parametrize("batch,next_n", [(1, 1), (8, 2), (32, 4)])
+def test_fused_indexer_topk_matches_the_chain_mxfp4(monkeypatch, batch, next_n):
+    """The MXFP4 fused kernel selects the same top-k set as logits + top-k."""
+    from vllm.utils.deep_gemm import (
+        fp8_fp4_paged_mqa_logits,
+        get_paged_mqa_logits_metadata,
+    )
+
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK", "1")
+    fi.sm120_fused_indexer_topk_enabled.cache_clear()
+    if not fi.sm120_fused_indexer_topk_enabled():
+        pytest.skip("FlashInfer has no SM120 fused DSA indexer top-k here")
+    try:
+        heads, dim, page_kv, pages, topk = 32, 128, 64, 12, 512
+        q, q_scale, kv_cache, weights, context, block_table = (
+            _fused_indexer_inputs_mxfp4(batch, next_n, pages, page_kv, heads, dim)
+        )
+        num_sms = torch.cuda.get_device_properties(0).multi_processor_count
+        logits = fp8_fp4_paged_mqa_logits(
+            (q.view(torch.int8), q_scale),
+            kv_cache,
+            weights,
+            context,
+            block_table,
+            get_paged_mqa_logits_metadata(context, page_kv, num_sms),
+            max_model_len=block_table.shape[1] * page_kv,
+        )
+        out = torch.empty(batch * next_n, topk, dtype=torch.int32, device="cuda")
+        fi.flashinfer_dsa_indexer_det_topk(
+            q.view(torch.int8),
+            kv_cache,
+            weights,
+            None,
+            None,
+            top_k=topk,
+            q_scale=q_scale,
+            indices=out,
+            return_scores=False,
+            backend="sm120",
+            block_table=block_table,
+            context_lens=context,
+        )
+        for row in range(batch * next_n):
+            visible = int(context.reshape(-1)[row])
+            expected = set(torch.topk(logits[row, :visible], topk).indices.tolist())
+            assert set(out[row].tolist()) - {-1} == expected
+    finally:
+        monkeypatch.delenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK")
+        fi.sm120_fused_indexer_topk_enabled.cache_clear()
+
+
+def test_fused_indexer_candidate_source_matches_select_candidate_blocks(monkeypatch):
+    """The fused kernel's `candidate_out` matches the chain's block selection."""
+    from vllm.model_executor.kernels.attention.dsa.candidate_blocks import (
+        select_candidate_blocks,
+    )
+
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK", "1")
+    fi.sm120_fused_indexer_topk_enabled.cache_clear()
+    if not fi.sm120_fused_indexer_topk_enabled():
+        pytest.skip("FlashInfer has no SM120 fused DSA indexer top-k here")
+    try:
+        batch, next_n, heads, dim, page_kv, pages = 8, 1, 32, 128, 64, 12
+        topk, block_size, topk_blocks = 512, 8, 8
+        q, kv_cache, weights, context, block_table = _fused_indexer_inputs(
+            batch, next_n, pages, page_kv, heads, dim
+        )
+        logits = _reference_logits(q, kv_cache, weights, context, block_table, page_kv)
+        rows = batch * next_n
+        expected = torch.full((rows, topk_blocks), -1, dtype=torch.int32, device="cuda")
+        select_candidate_blocks(
+            logits,
+            None,
+            context.reshape(-1),
+            topk_blocks,
+            block_size,
+            expected,
+        )
+        out = torch.empty(rows, topk, dtype=torch.int32, device="cuda")
+        candidates = torch.empty(rows, topk_blocks, dtype=torch.int32, device="cuda")
+        fi.flashinfer_dsa_indexer_det_topk(
+            q,
+            kv_cache,
+            weights,
+            None,
+            None,
+            top_k=topk,
+            indices=out,
+            return_scores=False,
+            backend="sm120",
+            block_table=block_table,
+            context_lens=context,
+            candidate_out=candidates,
+            candidate_block_size=block_size,
+        )
+        for row in range(rows):
+            assert set(candidates[row].tolist()) - {-1} == (
+                set(expected[row].tolist()) - {-1}
+            )
+    finally:
+        monkeypatch.delenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK")
+        fi.sm120_fused_indexer_topk_enabled.cache_clear()
+
+
 def test_fp8_cache_writer_matches_triton_writer(monkeypatch):
     from vllm.models.deepseek_v41.common.ops.fused_compress_quant_cache import (
         rope_quant_insert,

@@ -377,6 +377,11 @@ flashinfer_sm120_fp8_paged_mqa_logits = _lazy_import_wrapper(
     "fp8_paged_mqa_logits",
     fallback_fn=_missing_sparse_mla,
 )
+flashinfer_dsa_indexer_det_topk = _lazy_import_wrapper(
+    "flashinfer.dsa_indexer",
+    "dsa_indexer_det_topk",
+    fallback_fn=_missing_sparse_mla,
+)
 flashinfer_sm120_paged_logits_stride = _lazy_import_wrapper(
     "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits.sm120_paged_mqa",
     "paged_logits_stride",
@@ -699,6 +704,44 @@ def sm120_indexer_logits_enabled() -> bool:
     ):
         return False
     return has_flashinfer_sm120_paged_mqa_logits()
+
+
+@functools.cache
+def has_flashinfer_dsa_indexer_sm120() -> bool:
+    """Return whether FlashInfer ships the SM120 fused DSA indexer top-k."""
+    mod = _get_submodule("flashinfer.dsa_indexer")
+    return mod is not None and callable(getattr(mod, "dsa_indexer_det_topk", None))
+
+
+@functools.cache
+def sm120_fused_indexer_topk_enabled() -> bool:
+    """Whether the opt-in SM120 fused indexer top-k may replace the chain."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_dsa_indexer_sm120()
+
+
+@functools.cache
+def sm120_fused_indexer_topk_roles() -> frozenset[str]:
+    """The indexer roles the opt-in fused kernel may replace.
+
+    One or more of `plain`, `source` and `consumer`; unknown entries are
+    dropped with a warning.
+    """
+    raw = envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES
+    roles = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+    unknown = roles - {"plain", "source", "consumer"}
+    if unknown:
+        logger.warning_once(
+            "Ignoring unknown VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES "
+            "entries: %s",
+            ", ".join(sorted(unknown)),
+        )
+    return roles & {"plain", "source", "consumer"}
 
 
 @functools.cache
@@ -1697,6 +1740,10 @@ __all__ = [
     "sm12x_mega_gate_arch_error",
     "has_flashinfer_sm120_paged_mqa_logits",
     "sm120_indexer_logits_enabled",
+    "flashinfer_dsa_indexer_det_topk",
+    "has_flashinfer_dsa_indexer_sm120",
+    "sm120_fused_indexer_topk_enabled",
+    "sm120_fused_indexer_topk_roles",
     "has_flashinfer_dsv41_fp8_cache_writer",
     "dsv41_fp8_cache_writer_enabled",
     "has_flashinfer_fp8_blockscale_gemm",

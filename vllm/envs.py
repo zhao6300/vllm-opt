@@ -66,6 +66,9 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS: int = 256
     VLLM_FLASHINFER_DSV41_SM120_MEGA_GATE: bool = False
     VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES: str = "plain,source,consumer"
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT: int = 0
     VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
     VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
@@ -1277,6 +1280,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bit except where logits cancel to near zero; off keeps DeepGEMM.
     "VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS", "0"))
+    ),
+    # Opt-in SM120 fused indexer top-k: score the decode indexer, apply the
+    # two-level candidate selection and select the exact top-k in one
+    # FlashInfer SM120 kernel (`flashinfer.dsa_indexer.dsa_indexer_det_topk`)
+    # instead of the paged logits + candidate mask + top-k chain. The fused
+    # kernel returns the same top-k set in an unspecified order, so its
+    # numerics can differ from the chain's; off keeps the chain.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK", "0"))
+    ),
+    # Which indexer roles the fused kernel may replace: a comma-separated
+    # subset of `plain` (layers before the candidate source), `source` (the
+    # candidate source) and `consumer` (layers after it). A static choice, so
+    # it also applies to FULL CUDA graphs, whose indexer is captured.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES",
+        "plain,source,consumer",
+    ),
+    # Consumer-only context floor (tokens): below it the consumer falls back
+    # to the chain, where the fused kernel loses at large batches and medium
+    # contexts. Evaluated where the indexer runs eagerly (PIECEWISE/mixed
+    # steps); a FULL graph is captured with the worst-case context, so the
+    # choice is baked there and this floor does not apply.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT": lambda: int(
+        os.getenv(
+            "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT",
+            "0",
+        )
     ),
     # Opt-in SM120 main-cache writer: publish the 528-byte V4.1 latent with
     # FlashInfer's `dsv41_fp8_quantize_*` kernels instead of the Triton
