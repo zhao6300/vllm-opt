@@ -85,10 +85,16 @@ export VLLM_PP_STEP_PROFILE_INTERVAL=200   # 每 200 步每个 worker 打一行�
 ```
 PP step profile <label> over N steps (ms/step): step X, execute X (busy X%),
 recv_wait X, send_wait X, token_wait X, sample X, draft X, gpu X%
+[, dp_sync X (host Y, Z/step)]
 ```
+
+方括号那一段只在开了数据并行时出现。
 
 - `step`：GPU 上相邻两步开始的间隔（步周期）。
 - `busy` = `(execute - token_wait) / step`；`gpu` 再加上最后一个 stage 的 `sample`（含 `draft`），看 stage 1 负载用 `gpu`。
+- `dp_sync`：每步 DP all-reduce（CPU 上的 gloo 集合通信）。`host` 是主机等待的时间，`dp_sync` 是同一段时间里 stream 空闲的时间，`Z/step` 是每步的次数（大于 1 说明两步之间跑了空批）。`dp_sync` 在 `execute` 之内，所以 `busy` 把它算作忙。
+- 各 DP rank 按自己的步计数打日志，同一行号不是同一时间窗口；比较 rank 要按日志时间戳对齐。
+- 步间空隙 = `step − execute`（stage 0），其中包含 `send_wait`；stage 1 则是 `step − recv_wait − execute − sample`。
 
 | 现象 | 含义 | 方向 |
 | --- | --- | --- |
@@ -97,6 +103,8 @@ recv_wait X, send_wait X, token_wait X, sample X, draft X, gpu X%
 | `token_wait` 大，两个 stage 都在等 | stage 间往返（采样结果、draft）限速 | `VLLM_PP_NUM_MICROBATCHES=3` |
 | `sample` / `draft` 占比大 | 采样或 dspark 太重 | 调 dspark 的 k、sampler 路径 |
 | 各 DP rank `step` 相同但 `gpu` 差很多 | DP 锁步在等最慢的 rank | token-aware 路由、prefill 对齐、`VLLM_DP_EAGER_PAD_TOKENS` |
+| `host` 大、`dp_sync` 接近 0 | 主机跑在 GPU 前面，等待没有让 GPU 空闲 | 不是瓶颈，不用动 |
+| `dp_sync` 接近 `host` 且占步的比例大 | 主机在等最慢的 DP rank，GPU 因此饿着 | 看最晚到的 rank（`host` 最小的那个）在到达前做什么 |
 
 对比同一时间窗口里 8 个 worker（DP0–3 × PP0/1）的行。
 

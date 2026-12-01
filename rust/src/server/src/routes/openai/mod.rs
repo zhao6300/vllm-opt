@@ -13,3 +13,4 @@ pub use completions::completions;
 pub(crate) use completions::{CompletionRequest, lower_completion_request};
 pub use models::list_models;
 pub use responses::{cancel_response, create_responses, retrieve_response};
+pub(crate) use responses::{lower_responses_request, types::ResponsesRequest};

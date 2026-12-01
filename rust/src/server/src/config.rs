@@ -103,6 +103,9 @@ pub struct ApiServerOptions {
     /// `/server_info` is not registered, and neither `vllm:cache_config_info`
     /// nor the KV connector metrics are exported.
     pub expose_deployment_info: bool,
+    /// Keep Responses API responses in memory for retrieval, `background`,
+    /// and `previous_response_id` (`VLLM_ENABLE_RESPONSES_API_STORE`).
+    pub enable_responses_api_store: bool,
     /// When `true`, register the LoRA load and unload routes
     /// (`VLLM_ALLOW_RUNTIME_LORA_UPDATING`).
     pub allow_runtime_lora_updating: bool,
@@ -114,9 +117,43 @@ pub struct ApiServerOptions {
     /// removes the limit.
     #[educe(Default(expression = Some(DEFAULT_REQUEST_BODY_LIMIT_BYTES)))]
     pub request_body_limit_bytes: Option<usize>,
+    /// The `reasoning_effort` that Anthropic disabled thinking maps to.
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     /// Upper bound on a request's `n` (`VLLM_MAX_N_SEQUENCES`, default 16384).
     #[educe(Default(expression = DEFAULT_MAX_N_SEQUENCES))]
     pub max_n_sequences: i64,
+}
+
+/// The `reasoning_effort` of Anthropic requests with `thinking.type`
+/// `disabled` or `between_tools` (`--anthropic-disabled-thinking-effort`).
+///
+/// `none` turns thinking off for models that support it; `low` suits models
+/// that always think or reject `none`. `auto` uses `low` when the renderer
+/// rejects `none` or renders it the same as a thinking effort, and `none`
+/// otherwise.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AnthropicDisabledThinkingEffort {
+    #[default]
+    Auto,
+    None,
+    Low,
+    Medium,
+    High,
+    Xhigh,
+    Max,
+}
+
+impl FromStr for AnthropicDisabledThinkingEffort {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, String> {
+        serde_json::from_value(serde_json::Value::String(value.to_string())).map_err(|_| {
+            format!(
+                "invalid value {value:?}; expected one of auto, none, low, medium, high, xhigh, max"
+            )
+        })
+    }
 }
 
 /// The Decisions API read strategies the Rust frontend implements, named

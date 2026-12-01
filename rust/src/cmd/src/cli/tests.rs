@@ -10,9 +10,9 @@ use vllm_engine_core_client::protocol::dtype::ModelDtype;
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputBackend;
 use vllm_engine_core_client::{CoordinatorMode as EngineCoreCoordinatorMode, TransportMode};
 use vllm_server::{
-    AdmissionLimits, DecisionsReadStrategy, EngineCoreConfig, FingerprintMode,
-    GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RendererSelection,
+    AdmissionLimits, AnthropicDisabledThinkingEffort, DecisionsReadStrategy, EngineCoreConfig,
+    FingerprintMode, GenerationConfigMode, HttpListenerMode, LoraModulePath, OutputLogConfig,
+    OutputLogging, ParserSelection, ReasoningEffort, RendererSelection,
 };
 use vllm_text::backend::hf::{HfToken, ModelSource};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -298,6 +298,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        anthropic_disabled_thinking_effort: Auto,
                         limit_mm_per_prompt: {},
                         mm_processor_kwargs: {},
                         lora_modules: [],
@@ -329,6 +330,7 @@ fn serve_args_forward_python_flags_with_separator() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -1226,6 +1228,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     let config = parse(&[]);
     assert!(!config.server.api_server_options.server_dev_mode);
     assert!(!config.server.api_server_options.expose_deployment_info);
+    assert!(!config.server.api_server_options.enable_responses_api_store);
     assert!(!config.server.api_server_options.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 16384);
     assert!(!config.server.keep_alive_on_engine_death);
@@ -1262,6 +1265,8 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
         " 1",
         "--expose-deployment-info",
         "1",
+        "--enable-responses-api-store",
+        "1",
         "--allow-runtime-lora-updating",
         " True ",
         "--max-n-sequences",
@@ -1269,6 +1274,7 @@ fn serve_args_forward_env_only_settings_to_frontend_config() {
     ]);
     assert!(config.server.api_server_options.server_dev_mode);
     assert!(config.server.api_server_options.expose_deployment_info);
+    assert!(config.server.api_server_options.enable_responses_api_store);
     assert!(config.server.api_server_options.allow_runtime_lora_updating);
     assert_eq!(config.server.api_server_options.max_n_sequences, 8);
     assert!(config.server.keep_alive_on_engine_death);
@@ -2501,6 +2507,7 @@ fn frontend_args_accept_json() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        anthropic_disabled_thinking_effort: Auto,
                         limit_mm_per_prompt: {},
                         mm_processor_kwargs: {},
                         lora_modules: [],
@@ -2532,6 +2539,7 @@ fn frontend_args_accept_json() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -3350,11 +3358,6 @@ fn unsupported_env_switches_fail_startup() {
             "VLLM_ENABLE_COHERE_API",
         ),
         (
-            "--enable-responses-api-store",
-            "enable_responses_api_store",
-            "VLLM_ENABLE_RESPONSES_API_STORE",
-        ),
-        (
             "--max-tokenize-tokens",
             "max_tokenize_tokens",
             "VLLM_MAX_TOKENIZE_TOKENS",
@@ -3670,6 +3673,7 @@ fn serve_args_accept_handshake_aliases() {
                         reasoning_effort_map: None,
                         trust_request_chat_template: false,
                         exclude_tools_when_tool_choice_none: false,
+                        anthropic_disabled_thinking_effort: Auto,
                         limit_mm_per_prompt: {},
                         mm_processor_kwargs: {},
                         lora_modules: [],
@@ -3701,6 +3705,7 @@ fn serve_args_accept_handshake_aliases() {
                         skip_model_name_validation: false,
                         server_dev_mode: false,
                         expose_deployment_info: false,
+                        enable_responses_api_store: false,
                         allow_runtime_lora_updating: false,
                         max_n_sequences: None,
                         decisions_read_strategy: None,
@@ -3991,11 +3996,13 @@ fn serve_frontend_config_uses_dp_address_as_advertised_host() {
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                     max_n_sequences: 16384,
                 },
                 fingerprint_mode: Full,
@@ -4146,11 +4153,13 @@ fn serve_frontend_config_keeps_tcp_transport_for_non_local_only_topology() {
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                     max_n_sequences: 16384,
                 },
                 fingerprint_mode: Full,
@@ -4407,11 +4416,13 @@ fn frontend_config_uses_external_coordinator_when_coordinator_address_is_present
                     skip_model_name_validation: false,
                     server_dev_mode: false,
                     expose_deployment_info: false,
+                    enable_responses_api_store: false,
                     allow_runtime_lora_updating: false,
                     sse_keep_alive_interval: None,
                     request_body_limit_bytes: Some(
                         33554432,
                     ),
+                    anthropic_disabled_thinking_effort: Auto,
                     max_n_sequences: 16384,
                 },
                 fingerprint_mode: Full,
@@ -4740,4 +4751,64 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
         panic!("expected render args")
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
+}
+
+/// `--anthropic-disabled-thinking-effort` reaches the frontend from the CLI and
+/// from Python's `--args-json`, and the render server; an unknown effort fails.
+#[test]
+fn anthropic_disabled_thinking_effort_reaches_frontend_and_render() {
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "serve",
+        "Qwen/Qwen3-0.6B",
+        "--anthropic-disabled-thinking-effort",
+        "low",
+    ])
+    .unwrap();
+    let Command::Serve(args) = cli.command else {
+        panic!("expected serve args")
+    };
+    assert_eq!(
+        args.to_frontend_config("tcp://127.0.0.1:62100".to_string(), &topology(&args))
+            .server
+            .api_server_options
+            .anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::Low
+    );
+
+    let args = parse_runtime_args_json(
+        r#"{"model_tag":"Qwen/Qwen3-0.6B","anthropic_disabled_thinking_effort":"xhigh"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        args.api_server_options().anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::Xhigh
+    );
+
+    let cli = Cli::try_parse_from([
+        "vllm-rs",
+        "render",
+        "Qwen/Qwen3-0.6B",
+        "--anthropic-disabled-thinking-effort",
+        "none",
+    ])
+    .unwrap();
+    let Command::Render(args) = cli.command else {
+        panic!("expected render args")
+    };
+    assert_eq!(
+        args.into_config().anthropic_disabled_thinking_effort,
+        AnthropicDisabledThinkingEffort::None
+    );
+
+    assert!(
+        Cli::try_parse_from([
+            "vllm-rs",
+            "serve",
+            "Qwen/Qwen3-0.6B",
+            "--anthropic-disabled-thinking-effort",
+            "minimal",
+        ])
+        .is_err()
+    );
 }

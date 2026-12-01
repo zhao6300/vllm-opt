@@ -196,7 +196,7 @@ The `--api-key` flag (or `VLLM_API_KEY` environment variable) provides authentic
 
 ### Protected Endpoints (Require API Key)
 
-When `--api-key` is configured, the following endpoints require Bearer token authentication:
+When `--api-key` is configured, the following endpoints require an API key, sent as `Authorization: Bearer <key>` or, as the Anthropic API accepts it, `x-api-key: <key>`. A request is accepted when either header carries a valid key:
 
 - `/v1/models` - List available models
 - `/v1/chat/completions` - Chat completions

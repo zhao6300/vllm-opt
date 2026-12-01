@@ -75,6 +75,7 @@ use crate::model_names::ServedModelNames;
 use crate::render::RenderState;
 use crate::state::AppState;
 
+mod anthropic;
 mod decisions;
 mod responses;
 
@@ -859,6 +860,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }
 }
 
@@ -1145,8 +1147,6 @@ async fn unimplemented_python_routes_return_not_implemented() {
     let (app, _engine_task) = test_app().await;
 
     for (method, uri) in [
-        ("POST", "/v1/messages"),
-        ("POST", "/v1/messages/count_tokens"),
         ("POST", "/v1/chat/completions/batch"),
         ("POST", "/v1/decisions"),
         ("POST", "/v1/systemone"),
@@ -1679,12 +1679,7 @@ async fn scale_out_abort_requests_finishes_generate_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn unimplemented_scale_out_routes_follow_scale_out_gate() {
-    const ROUTES: [&str; 4] = [
-        "/v1/messages/render",
-        "/v1/responses/render",
-        "/v1/chat/completions/derender",
-        "/v1/completions/derender",
-    ];
+    const ROUTES: [&str; 2] = ["/v1/chat/completions/derender", "/v1/completions/derender"];
     let (chat, _engine_task) = test_models_with_engine_outputs_and_backend(
         b"engine-scale-out-unimplemented",
         default_stream_output_specs(),
@@ -2021,6 +2016,26 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
 
     let (status, json) = post_json(
         &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "resp", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_resp");
+    assert_eq!(json["sampling_params"]["max_tokens"], 8);
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "previous_response_id": "resp_x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
+
+    let (status, json) = post_json(
+        &mut enabled,
         "/v1/completions/render",
         json!({"request_id": "completion", "prompt": "hello"}),
     )
@@ -2042,7 +2057,12 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(json["error"]["param"], "max_tokens");
 
     let disabled = build_router_with_gates(state, RouteGates::default());
-    for uri in ["/v1/chat/completions/render", "/v1/completions/render"] {
+    for uri in [
+        "/v1/chat/completions/render",
+        "/v1/completions/render",
+        "/v1/responses/render",
+        "/v1/messages/render",
+    ] {
         let response = disabled
             .clone()
             .call(
@@ -2701,6 +2721,7 @@ async fn render_list_models_reports_configured_max_model_len() {
 async fn render_accepts_lora_adapter_model() {
     let mut app = build_render_router(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic: Default::default(),
         ..test_render_state(Some(128))
     }));
 
@@ -2860,6 +2881,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }))
 }
 
@@ -3162,6 +3184,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            anthropic: Default::default(),
         }));
         let (status, json) = post_json(
             &mut app,
@@ -3472,6 +3495,69 @@ async fn api_key_auth_rejects_missing_token_on_guarded_route() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
     assert_eq!(json, json!({ "error": "Unauthorized" }));
+}
+
+/// Like the Anthropic API, a key is also accepted in `x-api-key`; either
+/// header may carry it. The Anthropic routes answer 401 in Anthropic's shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn api_key_auth_accepts_x_api_key_and_answers_anthropic_routes_in_kind() {
+    let (app, _engine_task) = test_app_with_api_keys(vec!["secret".to_string()]).await;
+    let status = |method: &'static str, uri: &'static str, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::empty()).expect("build request");
+        let mut app = app.clone();
+        async move {
+            let response = app.call(request).await.expect("call app");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            )
+        }
+    };
+
+    for (headers, expected) in [
+        (&[("x-api-key", "secret")][..], StatusCode::OK),
+        (&[("x-api-key", "wrong")][..], StatusCode::UNAUTHORIZED),
+        (
+            &[("x-api-key", "Bearer secret")][..],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &[("x-api-key", "dummy"), ("authorization", "Bearer secret")][..],
+            StatusCode::OK,
+        ),
+        (
+            &[("x-api-key", "secret"), ("authorization", "Bearer dummy")][..],
+            StatusCode::OK,
+        ),
+    ] {
+        assert_eq!(
+            status("GET", "/v1/models", headers).await.0,
+            expected,
+            "{headers:?}"
+        );
+    }
+
+    let (code, body) = status("POST", "/v1/messages", &[("x-api-key", "wrong")]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        Some(json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "Unauthorized"},
+        }))
+    );
+    let (code, body) = status("POST", "/v1/messages/count_tokens", &[]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(body.unwrap()["error"]["type"], "authentication_error");
+    let (_, body) = status("GET", "/v1/models", &[]).await;
+    assert_eq!(body, Some(json!({ "error": "Unauthorized" })));
 }
 
 /// The root path is stripped up to a path segment boundary, like Starlette's

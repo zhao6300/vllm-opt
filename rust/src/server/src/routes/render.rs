@@ -20,6 +20,8 @@ use vllm_text::TextRequest;
 use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, chat_submit_error, text_submit_error};
 use crate::render::{RenderContext, RenderState};
+use crate::routes::anthropic::convert::messages_chat_request;
+use crate::routes::anthropic::types::MessagesRequest;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
     validate_request as validate_generate_request,
@@ -27,7 +29,8 @@ use crate::routes::inference::generate::{
 use crate::routes::openai::utils::types::{ListModelsResponse, ModelObject, StreamOptions};
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::openai::{
-    ChatCompletionRequest, CompletionRequest, lower_chat_request, lower_completion_request,
+    ChatCompletionRequest, CompletionRequest, ResponsesRequest, lower_chat_request,
+    lower_completion_request, lower_responses_request,
 };
 use crate::utils::{resolve_request_context, unix_timestamp};
 
@@ -44,6 +47,11 @@ pub(crate) fn build_router(state: Arc<RenderState>) -> Router {
             "/v1/completions/render",
             post(render_completion::<RenderState>),
         )
+        .route(
+            "/v1/responses/render",
+            post(render_responses::<RenderState>),
+        )
+        .route("/v1/messages/render", post(render_messages::<RenderState>))
         .with_state(state)
         .layer(DefaultBodyLimit::max(DEFAULT_REQUEST_BODY_LIMIT_BYTES))
 }
@@ -201,6 +209,15 @@ pub(crate) async fn render_chat<S: RenderContext>(
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
     let Json(body) = body?;
+    render_chat_request(state.as_ref(), &headers, body).await.map(Json)
+}
+
+/// Render one lowered chat-completions request into a generate request.
+async fn render_chat_request<S: RenderContext>(
+    state: &S,
+    headers: &HeaderMap,
+    body: ChatCompletionRequest,
+) -> Result<GenerateRequest, ApiError> {
     let n = body.n;
     let stream = body.stream;
     let stream_options = body.stream_options.clone();
@@ -212,7 +229,7 @@ pub(crate) async fn render_chat<S: RenderContext>(
     let LoweredChatRender {
         chat_request,
         model,
-    } = lower_chat_render_request(state.as_ref(), body, &headers).await?;
+    } = lower_chat_render_request(state, body, headers).await?;
     let text_request = state
         .chat_processor()
         // The parallel samples of `n` are the generate request's to fan out;
@@ -221,8 +238,8 @@ pub(crate) async fn render_chat<S: RenderContext>(
         .await
         .map_err(|error| chat_submit_error("failed to prepare render chat request", error))?
         .text_request;
-    Ok(Json(lower_render_request(
-        state.as_ref(),
+    lower_render_request(
+        state,
         text_request,
         model,
         n,
@@ -230,6 +247,61 @@ pub(crate) async fn render_chat<S: RenderContext>(
         stream_options,
         return_token_ids,
         mm_payload,
+    )
+}
+
+/// `/v1/messages/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server.
+///
+/// Like Python, the request is lowered as `/v1/messages` lowers it and then
+/// rendered as `/v1/chat/completions/render` renders, so the tokens match
+/// the server's exactly. Errors use the shared envelope, as in Python.
+pub(crate) async fn render_messages<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<MessagesRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(body) = body?;
+    body.validate()?;
+    let policy = state.anthropic().resolve(state.as_ref(), body.prompt.thinking.as_ref()).await;
+    let chat_body = messages_chat_request(body, policy)?;
+    render_chat_request(state.as_ref(), &headers, chat_body).await.map(Json)
+}
+
+/// `/v1/responses/render` on both the render-only server and, with
+/// `--enable-scale-out`, the engine-backed server.
+pub(crate) async fn render_responses<S: RenderContext>(
+    State(state): State<Arc<S>>,
+    headers: HeaderMap,
+    body: Result<Json<ResponsesRequest>, JsonRejection>,
+) -> Result<Json<GenerateRequest>, ApiError> {
+    let Json(body) = body?;
+    let stream = body.stream.unwrap_or(false);
+    let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
+    let lora_resolution = state.resolve_model(requested_model).await;
+    let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
+    let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let chat_request = lower_responses_request(body, &lora_resolution, request_context)?;
+    validate_max_output_tokens(
+        "max_output_tokens",
+        chat_request.sampling_params.max_tokens,
+        state.text_processor().max_model_len(),
+    )?;
+    let text_request = state
+        .chat_processor()
+        .prepare(chat_request, NonZeroU32::MIN, state.text_processor())
+        .await
+        .map_err(|error| chat_submit_error("failed to prepare render responses request", error))?
+        .text_request;
+    Ok(Json(lower_render_request(
+        state.as_ref(),
+        text_request,
+        model,
+        None,
+        stream,
+        None,
+        None,
+        MmPayload::Tensors,
     )?))
 }
 

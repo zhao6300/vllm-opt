@@ -461,10 +461,4 @@ pub struct ServerUnsupportedArgs {
     /// set only through `VLLM_ENABLE_COHERE_API`.
     #[arg(long, hide = true, env = "VLLM_ENABLE_COHERE_API")]
     pub enable_cohere_api: Option<Unsupported>,
-
-    /// Keep Responses API responses in memory for retrieval, `background`, and
-    /// `previous_response_id`. Like Python, it is set only through
-    /// `VLLM_ENABLE_RESPONSES_API_STORE`.
-    #[arg(long, hide = true, env = "VLLM_ENABLE_RESPONSES_API_STORE")]
-    pub enable_responses_api_store: Option<Unsupported>,
 }

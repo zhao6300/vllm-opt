@@ -39,12 +39,12 @@ use vllm_managed_engine::cli::{
 };
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode,
-    LlmSource, LoraModulePath, OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort,
-    RenderConfig, RendererSelection, Server, ServerConfig,
+    AccessLogConfig, AdmissionLimits, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, CustomHistogramBuckets,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_N_SEQUENCES,
+    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
+    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
+    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -255,6 +255,14 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// The `reasoning_effort` used for Anthropic Messages, token counting,
+    /// and render requests with `thinking: {"type": "disabled"}` or
+    /// `thinking: {"type": "between_tools"}`. `none` turns thinking off for
+    /// models that support it; `low` suits models that always think or reject
+    /// `none`. `auto` uses `low` when the renderer rejects `none` or renders it
+    /// the same as a thinking effort, and `none` otherwise.
+    #[arg(long, default_value = "auto")]
+    anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     /// TLS options for HTTPS/mTLS.
     #[command(flatten)]
     ssl: SslArgs,
@@ -301,6 +309,7 @@ impl RenderArgs {
             dtype: self.dtype.model_dtype(),
             limit_mm_per_prompt: self.limit_mm_per_prompt,
             mm_processor_kwargs: self.mm_processor_kwargs,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             tls,
         }
     }
@@ -498,6 +507,16 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub exclude_tools_when_tool_choice_none: bool,
+
+    /// The `reasoning_effort` used for Anthropic Messages, token counting,
+    /// and render requests with `thinking: {"type": "disabled"}` or
+    /// `thinking: {"type": "between_tools"}`. `none` turns thinking off for
+    /// models that support it; `low` suits models that always think or reject
+    /// `none`. `auto` uses `low` when the renderer rejects `none` or renders it
+    /// the same as a thinking effort, and `none` otherwise.
+    #[arg(long, default_value = "auto")]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
@@ -785,6 +804,20 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub expose_deployment_info: bool,
+
+    /// Keep Responses API responses in memory for retrieval, `background`,
+    /// and `previous_response_id`. Like Python, it is set only through
+    /// `VLLM_ENABLE_RESPONSES_API_STORE`, which must be an integer.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_RESPONSES_API_STORE",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub enable_responses_api_store: bool,
 
     /// Register the routes that load and unload LoRA adapters at runtime. Like
     /// Python, it is set only through `VLLM_ALLOW_RUNTIME_LORA_UPDATING`.
@@ -1273,6 +1306,8 @@ impl SharedRuntimeArgs {
             skip_model_name_validation: self.skip_model_name_validation,
             server_dev_mode: self.server_dev_mode,
             expose_deployment_info: self.expose_deployment_info,
+            enable_responses_api_store: self.enable_responses_api_store,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),

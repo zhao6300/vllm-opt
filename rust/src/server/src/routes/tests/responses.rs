@@ -142,26 +142,12 @@ async fn responses_rejects_invalid_controls_before_inference() {
         ("metadata", json!([])),
         ("metadata", json!({"nested": {"value": "no"}})),
         ("metadata", json!({"number": 1})),
-        ("metadata", json!({"x".repeat(65): "value"})),
-        ("metadata", json!({"key": "x".repeat(513)})),
-        (
-            "metadata",
-            serde_json::to_value(
-                (0..17)
-                    .map(|i| (i.to_string(), "value"))
-                    .collect::<std::collections::HashMap<_, _>>(),
-            )
-            .unwrap(),
-        ),
         ("service_tier", json!("bogus")),
-        ("include", json!(["message.output_text.logprobs"])),
         ("include", json!(["unknown"])),
-        ("top_logprobs", json!(1)),
         ("reasoning", json!({"summary": "unknown"})),
         ("text", json!({"verbosity": "unknown"})),
         ("media_io_kwargs", json!({"image": {}})),
-        ("mm_processor_kwargs", json!({})),
-        ("enable_response_messages", json!(true)),
+        ("mm_processor_kwargs", json!({"a": 1})),
         ("prompt_cache_retention", json!("1w")),
         ("prompt_cache_options", json!({"ttl": "1h"})),
         ("prompt_cache_options", json!({"mode": "bogus"})),
@@ -191,6 +177,35 @@ async fn responses_accepts_codex_controls_and_metadata_boundaries() {
     engine_task.await.expect("mock engine task");
     assert_eq!(response["metadata"], json!(metadata));
     assert_eq!(response["service_tier"], "default");
+}
+
+/// Python-permissive fields: no metadata limits, `top_logprobs` without
+/// `include`, empty multimodal kwargs, and non-named `tool_choice` types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_accepts_python_permissive_fields() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let metadata = (0..20)
+        .map(|i| (format!("{i:070}"), "x".repeat(600)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let response = responses_stream_terminal(
+        &app,
+        json!({
+            "input": "hello", "metadata": metadata,
+            "top_logprobs": 3, "media_io_kwargs": {}, "mm_processor_kwargs": {},
+            "include": ["file_search_call.results", "message.input_image.image_url"],
+            "tools": [{"type": "web_search_preview"}],
+            "tool_choice": {"type": "web_search_preview"},
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(response["metadata"], json!(metadata));
+    assert_eq!(response["top_logprobs"], json!(null));
+    assert_eq!(
+        response["tool_choice"],
+        json!({"type": "web_search_preview"})
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1422,6 +1437,32 @@ async fn responses_additional_tools_item_declares_tools() {
     }
 }
 
+/// Built-in tool types are accepted and echoed, but never offered to the
+/// model, as in Python without a tool server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_built_in_tools_are_accepted_and_echoed() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let built_in_tools = json!([
+        {"type": "web_search_preview"},
+        {"type": "web_search", "search_context_size": "low"},
+    ]);
+
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "input": "hello",
+            "tools": built_in_tools
+        }),
+    )
+    .await;
+
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["tools"], built_in_tools);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn responses_store_dependent_features_are_rejected() {
@@ -1482,13 +1523,14 @@ async fn responses_store_dependent_features_are_rejected() {
         assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {uri}");
     }
 
-    // Built-in tool types are rejected: only function tools are supported.
+    // A misspelled tool type is an error (the built-in types are accepted, see
+    // `responses_built_in_tools_are_accepted_and_echoed`).
     let response = responses_call(
         &app,
         json!({
             "model": "Qwen/Qwen1.5-0.5B-Chat",
             "input": "hello",
-            "tools": [{"type": "web_search_preview"}]
+            "tools": [{"type": "web_serch"}]
         }),
     )
     .await;
@@ -1497,7 +1539,7 @@ async fn responses_store_dependent_features_are_rejected() {
     let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
     let message = json["error"]["message"].as_str().expect("error message");
     assert!(
-        message.contains("tools[0]") && message.contains("web_search_preview"),
+        message.contains("tools[0]") && message.contains("web_serch"),
         "{message}"
     );
 
@@ -1513,4 +1555,396 @@ async fn responses_store_dependent_features_are_rejected() {
     .await;
     engine_task.await.expect("mock engine task");
     assert_eq!(json["status"], "completed");
+}
+
+fn custom_tool_call_output_specs() -> Vec<(Vec<u32>, Option<EngineCoreFinishReason>)> {
+    vec![
+        (
+            bytes_to_token_ids(b"<tool_call>\n{\"name\":\"apply_patch\", "),
+            None,
+        ),
+        (
+            bytes_to_token_ids(
+                b"\"arguments\":{\"input\":\"*** Begin\\nline \\\"two\\\"\"}}\n</tool_call>",
+            ),
+            Some(EngineCoreFinishReason::Stop),
+        ),
+    ]
+}
+
+fn apply_patch_custom_tool() -> serde_json::Value {
+    json!({
+        "type": "custom",
+        "name": "apply_patch",
+        "description": "Patch files",
+        "format": {"type": "text"}
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_streaming_emits_custom_tool_call_events() {
+    let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        custom_tool_call_output_specs(),
+    )
+    .await;
+    let response = responses_call(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "stream": true,
+            "input": "patch it",
+            "tools": [apply_patch_custom_tool()],
+            "tool_choice": {"type": "custom", "name": "apply_patch"}
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_json_payloads(&text);
+
+    let types: Vec<&str> =
+        payloads.iter().map(|payload| payload["type"].as_str().unwrap()).collect();
+    assert_eq!(types.first(), Some(&"response.created"), "{text}");
+    assert_eq!(types.last(), Some(&"response.completed"), "{text}");
+    let tail: Vec<&str> = types
+        .iter()
+        .copied()
+        .filter(|ty| ty.contains("custom_tool_call") || ty.starts_with("response.output_item"))
+        .collect();
+    assert_eq!(tail.first(), Some(&"response.output_item.added"), "{text}");
+    assert_eq!(tail.last(), Some(&"response.output_item.done"), "{text}");
+    assert_eq!(
+        tail[tail.len() - 2],
+        "response.custom_tool_call_input.done",
+        "{text}"
+    );
+    assert!(
+        !types.iter().any(|ty| ty.contains("function_call_arguments")),
+        "{text}"
+    );
+
+    let streamed: String = payloads
+        .iter()
+        .filter(|payload| payload["type"] == "response.custom_tool_call_input.delta")
+        .map(|payload| payload["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(streamed, "*** Begin\nline \"two\"", "{text}");
+
+    let done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.custom_tool_call_input.done")
+        .expect("input done event");
+    assert_eq!(done["input"], "*** Begin\nline \"two\"");
+
+    let completed = &payloads.last().unwrap()["response"];
+    let call = &completed["output"][0];
+    assert_eq!(call["type"], "custom_tool_call", "{text}");
+    assert_eq!(call["name"], "apply_patch");
+    assert_eq!(call["input"], "*** Begin\nline \"two\"");
+    assert!(call["id"].as_str().unwrap().starts_with("ctc_"));
+    assert!(call.get("status").is_none());
+    assert_eq!(done["item_id"], call["id"]);
+    assert_eq!(completed["tools"], json!([apply_patch_custom_tool()]));
+    assert_eq!(
+        completed["tool_choice"],
+        json!({"type": "custom", "name": "apply_patch"})
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_accepts_custom_tool_history_items() {
+    let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+        Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+        custom_tool_call_output_specs(),
+    )
+    .await;
+    let json = responses_stream_terminal(
+        &app,
+        json!({
+            "model": "Qwen/Qwen1.5-0.5B-Chat",
+            "max_output_tokens": 64,
+            "tools": [apply_patch_custom_tool()],
+            "input": [
+                {"role": "user", "content": "patch it"},
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "apply_patch",
+                 "input": "*** Begin"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "ok"}
+            ]
+        }),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["status"], "completed", "{json}");
+    assert_eq!(json["output"][0]["type"], "custom_tool_call", "{json}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_rejects_grammar_custom_tools() {
+    let (app, _engine_task) = test_app_with_engine_handle().await;
+    let response = responses_call(
+        &app,
+        json!({"input": "hi", "tools": [{
+            "type": "custom", "name": "sql",
+            "format": {"type": "grammar", "syntax": "lark", "definition": "start: x"}
+        }]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `include=message.output_text.logprobs` reaches the engine as sampling
+/// logprobs and comes back on the text deltas (without `bytes`, like the SDK
+/// delta event) and on the final message part (with `bytes`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_output_logprobs_reach_deltas_and_final_item() {
+    let ipc = IpcNamespace::new().expect("create ipc namespace");
+    let handshake_address = ipc.handshake_endpoint();
+    let engine_task = MockEngineTask::new(spawn_mock_engine_task(
+        handshake_address.clone(),
+        b"engine-responses-logprobs".to_vec(),
+        |dealer, push| {
+            boxed_test_future(async move {
+                let add = recv_engine_message(dealer).await;
+                let request = decode_add_request(&add);
+                assert_eq!(request.sampling_params.as_ref().unwrap().logprobs, Some(1));
+                for (bytes, finish) in [
+                    (&b"h"[..], None),
+                    (b"i", None),
+                    (b"!", Some(EngineCoreFinishReason::Stop)),
+                ] {
+                    let token_ids = bytes_to_token_ids(bytes);
+                    let logprobs = sample_logprobs_for_tokens(&token_ids);
+                    send_outputs(
+                        push,
+                        RequestBatchOutputs {
+                            outputs: vec![request_output_with_logprobs(
+                                &request.request_id,
+                                token_ids,
+                                finish,
+                                None,
+                                Some(logprobs),
+                                None,
+                            )],
+                            ..Default::default()
+                        }
+                        .into(),
+                    )
+                    .await;
+                }
+            })
+        },
+    ));
+    let client = EngineCoreClient::connect(
+        EngineCoreClientConfig::new_single(handshake_address)
+            .with_model_name("test-model")
+            .with_local_input_output_addresses(
+                Some(ipc.input_endpoint()),
+                Some(ipc.output_endpoint()),
+            ),
+    )
+    .await
+    .expect("connect client");
+    let chat = ChatLlm::from_shared_backend(test_llm(client), Arc::new(FakeChatBackend::new()));
+    let app = build_router(Arc::new(AppState::new(
+        vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()],
+        chat,
+    )));
+
+    let response = responses_call(
+        &app,
+        json!({
+            "input": "hello", "stream": true,
+            "include": ["message.output_text.logprobs"], "top_logprobs": 1
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    engine_task.await.expect("mock engine task");
+    let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+    let payloads = sse_json_payloads(&text);
+
+    let deltas: Vec<&serde_json::Value> = payloads
+        .iter()
+        .filter(|payload| payload["type"] == "response.output_text.delta")
+        .collect();
+    assert_eq!(deltas.len(), 2, "{text}");
+    for (delta, token) in deltas.iter().zip(["h", "i"]) {
+        let logprobs = delta["logprobs"].as_array().expect("delta logprobs");
+        assert_eq!(logprobs.len(), 1, "{text}");
+        assert_eq!(logprobs[0]["token"], token);
+        assert!(logprobs[0].get("bytes").is_none());
+        assert_eq!(logprobs[0]["top_logprobs"].as_array().unwrap().len(), 1);
+    }
+
+    let completed = &payloads.last().unwrap()["response"];
+    assert_eq!(completed["top_logprobs"], 1);
+    let part = &completed["output"][0]["content"][0];
+    let final_logprobs = part["logprobs"].as_array().expect("final logprobs");
+    assert_eq!(final_logprobs.len(), 2, "{text}");
+    assert_eq!(final_logprobs[1]["token"], "i");
+    assert_eq!(final_logprobs[1]["bytes"], json!([105]));
+    let done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.content_part.done")
+        .expect("content_part.done");
+    assert_eq!(done["part"]["logprobs"], part["logprobs"]);
+    let text_done = payloads
+        .iter()
+        .find(|payload| payload["type"] == "response.output_text.done")
+        .expect("output_text.done");
+    assert_eq!(text_done["logprobs"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_enable_response_messages_returns_raw_prompt_and_output() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let json = responses_stream_terminal(
+        &app,
+        json!({"input": "hello", "enable_response_messages": true}),
+    )
+    .await;
+    engine_task.await.expect("mock engine task");
+
+    let input = &json["input_messages"];
+    assert_eq!(input.as_array().map(Vec::len), Some(1), "{json}");
+    assert_eq!(input[0]["type"], "raw_message_tokens");
+    assert!(!input[0]["tokens"].as_array().unwrap().is_empty());
+    assert!(
+        input[0]["message"].as_str().unwrap().contains("hello"),
+        "{json}"
+    );
+
+    let output = &json["output_messages"];
+    assert_eq!(output.as_array().map(Vec::len), Some(1), "{json}");
+    // The raw output also holds the stop token the visible text drops.
+    let visible = json["output"][0]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        output[0]["message"].as_str().unwrap().starts_with(visible),
+        "{json}"
+    );
+    assert!(!output[0]["tokens"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_omit_raw_messages_by_default() {
+    let (app, engine_task) = test_app_with_engine_handle().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello"})).await;
+    engine_task.await.expect("mock engine task");
+    assert_eq!(json["input_messages"], json!(null));
+    assert_eq!(json["output_messages"], json!(null));
+}
+
+async fn test_app_with_responses_store() -> (axum::Router, MockEngineTask) {
+    let (chat, engine_task) = test_models_with_engine_outputs_and_backend(
+        b"engine-responses-store",
+        default_stream_output_specs(),
+        Arc::new(FakeChatBackend::new()),
+    )
+    .await;
+    let state = AppState::new(vec!["Qwen/Qwen1.5-0.5B-Chat".to_string()], chat)
+        .with_api_server_options(ApiServerOptions {
+            enable_responses_api_store: true,
+            ..Default::default()
+        });
+    (build_router(Arc::new(state)), engine_task)
+}
+
+async fn body_text(response: axum::response::Response) -> String {
+    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+    String::from_utf8(body.to_vec()).expect("utf8 body")
+}
+
+async fn get_uri(app: &axum::Router, method: &str, uri: &str) -> axum::response::Response {
+    app.clone()
+        .call(Request::builder().method(method).uri(uri).body(Body::empty()).unwrap())
+        .await
+        .expect("call app")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_background_stream_is_stored_replayable_and_not_cancellable_when_done() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let response = responses_call(
+        &app,
+        json!({"input": "hello", "stream": true, "background": true}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = body_text(response).await;
+    engine_task.await.expect("mock engine task");
+    let payloads = sse_json_payloads(&text);
+    assert_eq!(payloads[0]["type"], "response.created");
+    assert_eq!(payloads[0]["response"]["background"], true);
+    let completed = &payloads.last().unwrap()["response"];
+    assert_eq!(completed["status"], "completed", "{text}");
+    let id = completed["id"].as_str().unwrap().to_string();
+
+    // The stored response is the final one.
+    let stored: serde_json::Value = serde_json::from_str(
+        &body_text(get_uri(&app, "GET", &format!("/v1/responses/{id}")).await).await,
+    )
+    .unwrap();
+    assert_eq!(stored["status"], "completed");
+    assert_eq!(stored["output"], completed["output"]);
+
+    // Replay after `sequence_number` 1 skips the first two frames.
+    let replay = body_text(
+        get_uri(
+            &app,
+            "GET",
+            &format!("/v1/responses/{id}?stream=true&starting_after=1"),
+        )
+        .await,
+    )
+    .await;
+    let replayed = sse_json_payloads(&replay);
+    assert_eq!(replayed.len(), payloads.len() - 2, "{replay}");
+    assert_eq!(replayed[0]["sequence_number"], 2);
+    assert_eq!(replayed.last(), payloads.last());
+
+    // A finished response cannot be cancelled.
+    let response = get_uri(&app, "POST", &format!("/v1/responses/{id}/cancel")).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await).unwrap();
+    assert_eq!(
+        json["error"]["message"],
+        "Cannot cancel a synchronous response."
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_store_keeps_streamed_response_but_has_no_event_log() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello"})).await;
+    engine_task.await.expect("mock engine task");
+    let id = json["id"].as_str().unwrap();
+
+    let stored = get_uri(&app, "GET", &format!("/v1/responses/{id}")).await;
+    assert_eq!(stored.status(), StatusCode::OK);
+    // Only background streams keep their events, as in Python.
+    let replay = get_uri(&app, "GET", &format!("/v1/responses/{id}?stream=true")).await;
+    assert_eq!(replay.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn responses_store_false_is_not_stored() {
+    let (app, engine_task) = test_app_with_responses_store().await;
+    let json = responses_stream_terminal(&app, json!({"input": "hello", "store": false})).await;
+    engine_task.await.expect("mock engine task");
+    let id = json["id"].as_str().unwrap();
+    let response = get_uri(&app, "GET", &format!("/v1/responses/{id}")).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }

@@ -20,6 +20,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     BatchExecutionDescriptor,
     CudaGraphManager,
 )
+from vllm.v1.worker.gpu.pp_step_profiler import pp_step_span
 from vllm.v1.worker.ubatch_utils import check_ubatch_thresholds, get_num_ubatches
 
 logger = init_logger(__name__)
@@ -170,7 +171,10 @@ def sync_cudagraph_and_dp_padding(
     if should_skip_dp_coordination():
         tensor[:] = tensor[:, dp_rank, None].clone()
     else:
-        get_dp_group().cpu_all_reduce_(tensor)
+        # VLLM_PP_STEP_PROFILE_INTERVAL: the host's wait and the stream's idle
+        # time during it, to tell a wait the GPU's queue covers from a stall.
+        with pp_step_span("dp_sync", host=True):
+            get_dp_group().cpu_all_reduce_(tensor)
 
     # Full width, dead slots included: returned in DPSyncState, whose
     # consumers index it by original dp_rank.
