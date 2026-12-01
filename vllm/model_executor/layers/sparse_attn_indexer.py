@@ -1510,7 +1510,7 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 None,
                 None,
-                top_k=topk_tokens,
+                # `top_k` and `candidate_block_size` come from `fused_kwargs`.
                 q_scale=padded_q_scale,
                 indices=topk_indices,
                 return_scores=False,
