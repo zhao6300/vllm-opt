@@ -3307,3 +3307,1110 @@ overlap。**这个窗口 2026-11-22 已经用掉**（§7）：prefill、decode�
 - 「坏答是上游 #62811 尾块 PIECEWISE graph 或 #62651 replay 行裁剪的复现」：两者的
   修复（#59941、#62652）都在本分支（`0eea5aca8` 是 HEAD 祖先），且现象不符——我们的
   prompt 不切块、错误不确定、只随 chat 模板出现（§5.10）。
+
+## 10. 2026-11-29 复测：两种负载、SM 上限、128K
+
+本轮在 2026-11-29 的两次重启上重做 §7 的测量。和 §7 的区别：nsys 用
+`--cuda-graph-trace=node`（`graph` 在这套驱动上不记录 replay 的 kernel，见 10.1），
+kernel 占比直接从 nsys 的 `cuda_gpu_trace` 导出后按 §7.3 的分类重算，不再依赖
+torch profiler；`broadcast` 仍按 §7.3 第 1 条剔除。
+
+### 10.1 采集口径（先看这条，能省一次重启）
+
+- **`--cuda-graph-trace=graph` 抓不到 graph replay 的 kernel。** 最小复现：2048²
+  matmul 捕获成 CUDA graph 后 replay 8 s，`graph` 模式只记到捕获前 3 个 warmup
+  kernel，`node` 模式记到 15,387 个；且 `node` 模式对"先捕获、后 `nsys start`"
+  同样有效（15,825 个），所以服务启动时捕获的图不影响。
+- **stop 的代价和抓取量成正比，会把在线服务拖死。** `--keep=3` 产出 30–40 MB
+  report，`nsys stop` 阻塞 59 s；同一窗口的压测出现 147 个 500（日志 84 条
+  `500 Internal Server Error`），随后 EngineCore 的 `mq.dequeue` 超时。
+  纪律：`--keep=1`、一次只跑一个负载、stop 前让压测退完。
+- 无 nsys 时 torch profiler 拿不到 CUDA 事件（CUPTI 被 nsys 占住），只剩
+  `python_function`；此时 worker 主线程基本都在
+  `shm_broadcast._wait_until_readable → sched_yield` 空转（≈58k 次/s），
+  `with_stack=True` 下 5 s 就是 320 万条事件、单 rank 48 MB，dump 时同样卡引擎。
+
+### 10.2 负载 A：decode 为主（in=1024 / out=512 / n=512 / c=128）
+
+指标：2,123 tok/s，TTFT 均值 1.73 s / 中位 0.66 s，TPOT 均值 52.0 ms /
+中位 49.4 / P99 90.6，接受率 40.8% / 3.04，0 失败。
+
+DCGM 30 s 均值（`172.18.0.1:9400`）：
+
+| GPU | SM active | DRAM | tensor | PCIe TX/RX | GPU util |
+| --- | --- | --- | --- | --- | --- |
+| 0–1 (DP0 PP0) | 0.86 | 0.19 | 0.07 | 70 / 67 MB/s | 0.99 |
+| 2–3 (DP1 PP0) | 0.83 | 0.19 | 0.07 | 70 / 66 MB/s | 0.92 |
+| 4–7 (PP1) | 0.86 | 0.24 | 0.08 | 76 / 77 MB/s | 0.66–0.99 |
+
+稳态步（ms/step）：DP0 PP0 `step 18.95, execute 18.94 (busy 88%), token_wait 2.28`；
+DP0 PP1 `step 18.90, execute 15.13 (busy 80%), sample 3.15, draft 2.43, gpu 97%`；
+DP1 两侧 16.2 / 82% 与 78%。
+
+kernel 占比（GPU0，2.7 s 窗口，剔除 broadcast）：
+
+| 类别 | 占比 | 备注 |
+| --- | --- | --- |
+| moe | 44.1% | grouped expert GEMM 1,113 ms |
+| ep_all2all | 17.0% | ReduceScatter 296 + AllGather 163 ms |
+| **pp_p2p** | **16.5%** | SendRecv 446 ms，payload 仅 60 KB |
+| gemm | 10.3% | |
+| attention | 5.9% | `sparse_mla_prefill_kernel` |
+| other / mhc / indexer | 3.3 / 2.2 / 0.4% | |
+
+GPU2（DP1 PP0）同向：moe 34.8%、pp_p2p 18.4%、ep 17.8%、gemm 12.4%、attention 7.5%。
+
+### 10.3 负载 B：混合（短 c=64 × 256 + 64K c=4 × 8）
+
+DCGM：SM 0.70–0.82，DRAM 0.15–0.20，tensor 0.06–0.07，**PCIe 185–200 MB/s**
+（A 的 2.6 倍）。prefill 段 `step 91.9, PP0 execute 91.8 (busy 97%), PP1 70.4
+(busy 77%), recv_wait 14.0, sample 7.5, draft 6.3`；短 prompt 段回落到
+`38.2 / 99% / 84%`。
+
+kernel 占比：GPU0 moe 67.5%、ep 15.5%、gemm 8.6%、pp_p2p 0.8%；GPU2 moe 55.7%、
+ep 16.2%、gemm 13.6%、other 7.0%。**prefill 是计算受限**（MoE 占 2/3，PP P2P 消失），
+和 decode 的"1/3 通信"是两个形态。
+
+### 10.4 DP LB 复核：没有系统性不均衡
+
+同一混合负载采样 20 s：engine0 running 14 / prompt 19,238 tok/s / gen 641 tok/s；
+engine1 running 15 / prompt 12,740 / gen 662。生成速率对半，prefill 1.5:1。
+3 s trace 里出现过的"GPU0 101% 墙钟 / GPU2 47%"是瞬时快照——64K prefill 一次占住
+一个 engine 十几秒，快照正好切在一边 prefill、另一边等 chunk 的时刻，不是路由问题。
+
+### 10.5 为什么 SM 到不了 100%
+
+**(a) kernel 之间的空隙已经没有了。** 对 A 的 trace 做区间并集（剔除 broadcast）：
+PP0 的 kernel 驻留 97.0%，PP1 99.2%；空隙总数 2.3–3.2 万，总时长 80 ms / 21 ms
+（2.7 s 窗口），p99 4.4 µs，最大 32.9 ms（PP0，一次）。所以 c=128 下不存在
+"CPU 发 kernel 慢"留下的洞，靠减少 launch 间隙最多再拿 3%。
+
+**(b) 86% 与 97% 的差是 kernel 在跑但在等。** `pp_p2p` 16.5%：单次 1.9 ms/步，
+60 KB 的 payload 传输本身约 10 µs，等于 stage 0 在等 stage 1——stage 1 的 `gpu`
+97%、stage 0 只有 88%，与 §5.1 的"PP1 多背 lm_head + draft + indexer"一致。
+再加 `ep_all2all` 17%，**约 1/3 的 GPU 时间是通信等待**。
+
+**(c) MoE 44% 但 DRAM 20%、tensor 8%。** 专家 GEMM 延迟受限：decode 一步的
+行数分到 384 个专家后每专家只有几行，既没吃满带宽也没吃满 tensor core。
+
+结论：把 SM 推上去不是"填洞"，而是把 (b) 的等待变成计算。切点 22/18 被
+`kv_source_layer_ids=[2,8,14,20]` 钉死（§5.1）；可动的只有压缩 stage 1
+（k=5→4）、`VLLM_PP_NUM_MICROBATCHES=3`（§5.1 判断会恶化）和加大每步行数
+（`--max-num-seqs 128`，压 c=256）。
+
+### 10.6 128K / 90% 前缀缓存
+
+场景 `--random-input-len 131072 --random-prefix-len 117964`（前缀 90%），seed 固定；
+先发 1 条灌前缀再压测。KV cache 7.47M token/engine，128K 请求占 1.75%，不是容量问题。
+
+| 场景 | TTFT | TPOT | 接受率 / 长度 | 输出 tok/s |
+| --- | --- | --- | --- | --- |
+| 128K 冷，单流 | 21.6 s（6.1k tok/s prefill） | — | — | — |
+| 128K 冷，c=4 | 31.8 s | 100.5 ms | 4.68% / 1.23 | 11 |
+| **128K，90% 命中，c=4** | **1.20 s**（中位 1.15、P99 1.61） | **21.65 ms** | 7.15% / 1.36 | 119 |
+| 128K，命中，out=512 | 1.11 s | 20.28 ms | 8.22% / 1.41 | 159 |
+| 64K，命中，c=4 | — | 52.9 ms | 30.95% / 2.55 | 41 |
+| 短上下文 c=64 | 0.55 s | 24.5 ms | 43.3% / 3.16 | 2,024 |
+
+三点：
+
+1. **TTFT 由前缀命中决定**：21.6 s → 1.2 s（18×）。90% 命中时只算 13K 新 token
+   （约 11k tok/s），冷启全量 6.1k tok/s。
+2. **128K 的 decode 每步和短上下文一样**：step 11.7–13.6 ms，PP0 execute 6.0–6.7
+   （busy 43–45%），PP1 4.9–5.6 + sample 1.5（gpu 52–55%）。稀疏 MLA + indexer
+   top-512 让上下文长度不进关键路径。
+3. **掉下去的是 DSpark 接受率**：43%/3.16（短）→ 31%/2.55（64K）→ 8.2%/1.41（128K）；
+   逐位 pos0 70.7% → 57.4% → 24.8%，pos1–4 只剩 3–5%。断点在 64K–128K 之间，
+   与 `rope_scaling = yarn(factor=16, original_max_position_embeddings=65536)` 的
+   原生边界重合；draft 与 target 共用同一套 fused RoPE kernel 和 positions，
+   不是简单的 rope 配置错位，根因待查（目标模型在 YaRN 区分布变平，还是 draft
+   自身外推退化）。
+
+128K 下 DSpark 只值 1.36 token/step（相对 1.0 是 +36%），却仍付 draft 的
+1.2 ms/step；若长上下文是主场景，值得 A/B `num_speculative_tokens=2–3` 或关闭。
+
+### 10.7 下一步 A/B（都需要重启）
+
+| 实验 | 变量 | 看什么 |
+| --- | --- | --- |
+| 每步行数 | `--max-num-seqs 128`（每 engine），压 c=256 | MoE 的 DRAM/tensor 是否上去，吞吐/TPOT 的拐点 |
+| stage1 关键路径 | `num_speculative_tokens` 5→4 | 接受率 3.04→约 2.6–2.8，pp_p2p 等待是否变短 |
+| microbatch | `VLLM_PP_NUM_MICROBATCHES=3` | §5.1 预测不均衡恶化，用 10.2 的口径复核 |
+
+### 10.8 128K 复测（2026-11-29 03:58，新实例）
+
+同一场景在 03:22 重启的实例上复测（`in=131072 / prefix=117964 / n=8 / c=4 /
+out=256`，seed 0，先灌 1 条）：
+
+| 指标 | 值 |
+| --- | --- |
+| TTFT | 均值 1.81 s / 中位 1.72 / P99 2.47 |
+| TPOT | 均值 23.58 ms / 中位 22.66 |
+| 接受率 / 长度 | 12.12% / 1.61（pos0 32.1%，pos1–4 9.9/7.3/6.1/5.1%） |
+| 输出 | 127 tok/s；总吞吐 123.9k tok/s（绝大多数是命中 token） |
+
+与 §10.6 的 1.20 s / 21.65 ms / 7.15% 同量级，接受率在 7–12% 之间抖动，断点结论不变。
+
+步拆分（稳态，ms/step）：DP0 `step 14.18, PP0 execute 13.88 (busy 77%), token_wait
+2.97`；`PP1 execute 10.92 (busy 77%), sample 2.95, draft 2.29, gpu 98%`；DP1 同向
+（14.27 / 77% / 98%）。和短上下文相比有两处变化：
+
+- **`draft` 从 1.18 ms 涨到 2.29 ms，`sample` 从 1.5 涨到 2.95 ms**，stage 1 的
+  `gpu` 到 98%，成为关键路径；stage 0 的 `token_wait` 从 0.8 ms 涨到 3.0 ms，
+  在等 stage 1 回传。
+- 128K 下 stage 0 的 `busy` 只有 77%，比负载 A 的 88% 低——长上下文时 PP 的
+  往返更贵，而 decode 的 GPU 计算量并没有增加（§10.6 第 2 点）。
+
+另外：重启后第一次 128K 请求的 TTFT 只有 1.65 s，说明 **LMCache 的外部缓存跨进程
+重启存活**（vLLM 进程内 APC 是冷的，前缀从 LMCache 装载）。做冷启动对比时要先确认
+LMCache 里也没有这条前缀。
+
+### 10.9 128K / 90% 命中的时间去向（2026-11-29 04:05）
+
+单请求、c=1、`out=32`，同一 seed 重复 8 次取中位：
+
+| 场景 | TTFT 中位 | 均值 / P99 | TPOT 中位 | 有效 prefill 速率 |
+| --- | --- | --- | --- | --- |
+| 128K 全冷（seed 1） | 10.3–12.0 s | — | — | 11–13k tok/s |
+| 128K / 90% 命中（seed 0） | **921 ms** | 1015 / 1313 ms | 18.6 ms | 14.2k tok/s（只算 13,108 个新 token） |
+| 13K 全冷（seed 9） | 1,402 ms | 1410 / 1440 ms | 18.8 ms | 9.35k tok/s |
+
+两点：
+
+1. **命中的 118K 前缀几乎不花时间**：90% 命中只算 13,108 个新 token，TTFT 921 ms；
+   全冷 128K 是 10.3–12 s，差 11–13 倍。缓存本身（APC 常驻或 LMCache 装载）不在
+   关键路径上。
+2. **90% 命中比"只重算后缀"还快**（921 vs 1,402 ms，同样的 13,108 token）。同样
+   2 个 chunk（8192 + 4916），命中路径反而快 1.5 倍，说明冷请求的额外时间不在
+   注意力上——更像是块分配/前缀查找/首次 chunk 的固定开销。这条待确认，但不影响
+   结论：前缀缓存对 128K 是净赚，且 TTFT 基本等于"新 token 的 prefill 时间"。
+
+decode 侧（c=4、每 engine 4 条，`out=256`）：step 14.18 ms，PP0 `busy 77%`
+（`token_wait 2.97`），PP1 `gpu 98%`（`draft 2.29`、`sample 2.95`）。和短上下文比：
+
+- `draft` 1.18 → 2.29 ms、`sample` 1.5 → 2.95 ms，stage 1 打满，stage 0 等 token 回传。
+- 接受率 12.12% / 1.61，即每个 verify step 只产出 1.61 个 token（短上下文 3.16）。
+  **每接受一个 token，decode 要算 6/1.61 ≈ 3.7 倍的 verify 行**（短上下文 1.9 倍）。
+- 粗算：关掉 spec decode 后 step 约 10–11 ms、每步 1 token，TPOT ≈ 2×10.5 = 21 ms，
+  比现在的 18.6 ms 略差；k=3 大约持平。也就是说 **128K 下 DSpark 只是勉强不亏**，
+  如果长上下文是主场景，值得实测 k=3 和 k=0，不要按短上下文的结论外推。
+
+### 10.10 128K / 90% 有意义上下文：接受率并没有塌
+
+§10.6/10.9 用的是 `--dataset-name random` 的随机 token 前缀，接受率在 128K 掉到
+7–12%。换成**真实文本**（把 `docs/**.md` 拼成 118,000 token 的共享前缀，每条请求
+再拼 13,001 token 的不同后缀，共 131,001 token，前缀占 90.1%；`--skip-chat-template`
+直接喂原始文本）后，结论反过来了：
+
+| 指标 | 随机前缀（§10.9） | 真实文本 |
+| --- | --- | --- |
+| TTFT 中位 | 921 ms | 1,831 ms（均值 1,939 / P99 3,588） |
+| TPOT 中位 | 18.6 ms | **8.74 ms**（均值 8.67 / P99 10.31） |
+| 接受率 / 长度 | 12.1% / 1.61 | **48.6% / 3.43** |
+| 输出 | 127 tok/s | 307 tok/s |
+
+**随机 token 对 draft 是分布外输入**：同样的 128K 长度，真实文本的接受率（48.6%/3.43）
+甚至高于短上下文的随机 prompt（43%/3.16）。所以"128K 下 DSpark 失效"是测量口径的
+问题，不是模型的问题；§10.6/10.9 里关于"k=3/k=0"的推论作废，长上下文不需要为此调 k。
+
+步拆分（c=4、每 engine 4 条、out=512，ms/step）：`DP1 PP0 step 14.00, execute 12.03
+(busy 75%), token_wait 1.53`；`PP1 execute 9.53 (busy 68%), sample 2.62, draft 2.03,
+gpu 87%`。和随机前缀的 128K 比，step 一样（14.0 vs 14.2 ms），差别全在
+`token_wait`（1.5 vs 3.0）和接受率上。
+
+TTFT 1.8 s 仍然等于 13K 新 token 的 prefill 时间；真实文本比随机 token 慢一些
+（1.83 vs 0.92 s），因为文本的 token 分布让 chunk 的有效计算更慢，但仍在同一量级。
+
+**采集教训（重要）**：2026-11-29 04:14 的 `nsys start/stop --keep=2`（node 模式）
+当场没有报错，但 17 分钟后 NCCL watchdog 以 `collective timeout` 杀掉了 rank0/rank2
+并拖垮整个服务（`ProcessGroupNCCP.cpp:1719`，栈里有 `libToolsInjection64.so`）。
+也就是说 **nsys 的 CUPTI 注入会挂住 NCCL 集合通信，延迟触发 watchdog**，node 模式
+也只是把"当场崩"变成"十几分钟后崩"。在线服务不要再挂 nsys 抓 kernel；要 kernel
+级拆分就**不带 nsys 重启**，用 `/start_profile`（torch profiler，CUPTI 空闲时能拿到
+CUDA 事件），`analyze_traces.py` 原样可用。
+
+### 10.11 128K / 90% 真实文本的算子与通信占比（2026-11-29 05:15）
+
+采集方式：启动参数去掉 `nccl`（`--trace=cuda,nvtx,osrt --cuda-graph-trace=node`），
+`nsys start` → 3 s → `nsys stop --keep=3`。**连续 4 次抓取服务都没有崩**，验证了
+§10.10 的判断：卡死 NCCL 的是 `--trace=nccl` 注入的 `libToolsInjectionNCCL64.so`，
+去掉之后 CUDA kernel（含 `ncclDevKernel_*`）照常记录。
+
+负载：`ctx128k_meaningful.jsonl`（118,000 共享前缀 + 13,001 后缀），n=64、c=16、
+out=512。指标：958 tok/s，TTFT 中位 433 ms，TPOT 中位 14.32 ms，接受率 45.98% / 3.30。
+
+步拆分（ms/step）：`DP0 PP0 step 17.54, execute 15.36 (busy 85%), token_wait 0.46`；
+`PP1 execute 12.47 (busy 71%), sample 2.62, draft 2.03, gpu 86%`；DP1 同向
+（16.99 / 83% / 85%）。
+
+kernel 占比（3 s 窗口，剔除 broadcast，kernel 驻留 93–98%）：
+
+| rank | moe | ep_all2all | gemm | pp_p2p | attention | indexer | mhc | other |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| DP0 PP0 (GPU0) | 62.4% | 16.2% | 11.5% | 0.2% | 2.5% | 1.8% | 2.7% | 2.7% |
+| DP0 PP1 (GPU4) | 63.6% | 14.7% | 11.6% | 0.1% | 2.6% | 1.9% | 2.7% | 2.8% |
+| DP1 PP0 (GPU2) | 45.7% | 14.1% | 17.3% | 9.5% | 2.7% | 3.4% | 2.7% | 4.6% |
+| DP1 PP1 (GPU6) | 45.4% | 14.1% | 17.5% | 9.5% | 2.7% | 3.5% | 2.7% | 4.7% |
+
+换算成每步绝对时间（GPU0，17.5 ms/步，kernel 17.1 ms/步）：moe **10.7 ms**、
+ep_all2all **2.8 ms**、gemm 2.0 ms、attention 0.43 ms、indexer 0.32 ms、mhc 0.46 ms、
+other 0.47 ms。GPU2（17.0 ms/步）：moe 8.1、gemm 3.1、ep 2.5、pp_p2p 1.7、
+indexer 0.61、attention 0.47、mhc 0.48、other 0.81 ms。
+
+和短上下文 decode（§10.2，c=128）对比：
+
+| 类别 | 短上下文 | 128K |
+| --- | --- | --- |
+| moe | 44.1% | 45–64% |
+| ep_all2all | 17.0% | 14–16% |
+| pp_p2p | 16.5% | 0.1–9.5% |
+| gemm | 10.3% | 11.5–17.5% |
+| attention | 5.9% | 2.5–2.7% |
+| **indexer** | **0.4%** | **1.8–3.5%** |
+
+三点：
+
+1. **128K 的 decode 仍然是 MoE 主导**（45–64%），专家 GEMM 每步 8–11 ms，是最大单项。
+2. **indexer 从 0.4% 涨到 2–3.5%**（每步 0.3–0.6 ms），这是长上下文唯一显著变贵的算子；
+   attention 本身反而略降（稀疏 MLA 的 top-512 让注意力与上下文长度解耦）。
+3. **两个 DP rank 的构成不同**：DP0 的 moe 62–64%、pp_p2p≈0；DP1 的 moe 45%、
+   gemm 17%、pp_p2p 9.5%。步时间几乎相同（17.5 vs 17.0 ms），说明是每步 token 数
+   或 padding 行的差异（DP 填充把两边对齐），不是负载倾斜；要定死需要在同一窗口里
+   对比两边的 `num_scheduled_tokens`（当前日志没有 iteration details）。
+
+### 10.12 128K / 90% 的 SM 利用率（DCGM，2026-11-29 05:25）
+
+先记一个口径问题：**`172.18.0.1:9400` 的 `DCGM_FI_PROF_*` 大约每 15 s 才更新一次**
+（实测 30 s 内只有 1 次变化），1 s 采样会读到重复值，并且和更新节拍混叠出
+"0.88 / 1.00" 这样的两态抖动。要测负载必须让负载持续 ≥ 60 s、采样 55 s 以上，
+只取发生变化的样本。
+
+按这个方法测同一台服务：
+
+| 负载 | SM active | DRAM | tensor | PCIe（按 15 s 更新折算） |
+| --- | --- | --- | --- | --- |
+| 128K / 90%，c=16（n=128，68.9 s） | **0.97** | **0.41–0.45** | **0.13–0.14** | ~110–140 MB/s |
+| 短上下文，c=128（in=1024，n=512） | 0.88–1.00 | 0.23–0.53 | 0.05–0.18 | ~65–78 MB/s |
+
+两种负载的 SM 都接近 1.0，差别在 DRAM/tensor 的相位上（同一负载内也会在
+0.23↔0.53 之间跳，是 prefill/decode 交替被 15 s 窗口平均的结果）。
+
+结合 §10.11 的 kernel 拆分（128K，c=16，每步 17.5 ms）：
+
+| 项 | 每步时间 | 占 step | 硬件侧 |
+| --- | --- | --- | --- |
+| MoE 专家 GEMM | 10.7 ms | 61% | DRAM 45%、tensor 14% → 带宽/延迟受限，不是算力受限 |
+| EP all2all | 2.8 ms | 16% | PCIe ~120 MB/s（远低于上限）→ 是同步等待 |
+| GEMM（投影/lm_head） | 2.0 ms | 11% | |
+| attention + indexer + mHC + other | 1.7 ms | 10% | indexer 随上下文涨到 0.3–0.6 ms |
+
+结论：**128K 下 SM 已经 97%，没有"空闲可回收"**。要变快只能让 kernel 本身更快：
+MoE 的 DRAM 只有 45%，说明专家 GEMM 的行数不够（每步 8 条请求 × 6 token），
+加大每步 batch 或改进 expert packing 是唯一方向；EP 的 2.8 ms 是同步等待，
+和 §10.5(b) 的 PP 等待同源。
+
+#### 10.11.1 关于"c=16 时 prefill 与 decode 混在一起"
+
+这个质疑是对的：n=64、c=16 的整段压测里，第一波 16 条先 prefill 再 decode，后续波次
+在别人 decode 时插入 prefill chunk，所以整段是混合的。但 §10.11 取的 3 s 窗口
+（05:14:46–05:15:13）本身是 decode 段，依据是同一时刻的步拆分：
+
+```
+05:14:42  DP0 PP0  step 269.80, execute 16.11 (busy 6%)     ← 一个 prefill 步
+05:14:47  DP0 PP0  step  23.05, execute 23.03 (busy 100%)   ← 窗口内
+05:14:47  DP0 PP1  step  23.04, execute 18.42 (busy 80%), sample 3.33, draft 2.57
+05:15:15  DP0 PP0  step  17.54, execute 15.36 (busy 85%)
+```
+
+prefill 步是 100–270 ms 量级，decode 步是 17–23 ms。窗口内 200 步的均值是
+23.05 ms，若其中混入 1 个 269 ms 的 prefill 步，均值会变成 (199×23+269)/200 ≈ 24.2 ms；
+实测 23.05 ms，说明窗口里最多 1 个 prefill 步，占比 <1%。所以 §10.11 的占比可以
+当作 decode 口径读。
+
+要拿到"保证纯 decode"的窗口，正确做法是让请求 100% 命中前缀**和后缀**（先跑一遍
+同样的 prompt 再跑第二遍，新 token 为 0，直接进 decode）。这条已经试过：负载本身
+正常（32 条、1301 tok/s、TPOT 19.26 ms），但 nsys agent 在多次 start/stop 之后
+不再产生 CUDA 事件（诊断只剩 `Number of CUPTI events produced: 4`），需要重启服务
+才能继续抓。混合窗口对占比的影响方向：prefill 段 MoE/EP 更高、attention/indexer
+更低（见 §10.3 的 67.5% / 15.5% / 2.1%），所以 §10.11 若混入 prefill，MoE 会偏高、
+indexer 会偏低，不会改变"MoE 主导"的结论。
+
+### 10.13 通算重合率（communication/compute overlap）
+
+方法：取 §10.11 的 3 s decode 窗口（128K / 90%，c=16，~130 步），对每个 GPU 把
+kernel 分成 compute 与 comm（EP=AllGather/ReduceScatter，PP=SendRecv，relay=Broadcast），
+各自取区间并集后求交集：`重合率 = (comm ∩ compute) / comm`。
+
+| GPU | compute | EP 总量 | EP 重合 | EP 重合率 | PP 总量 | PP 重合率 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DP0 PP0 (GPU0) | 2315 ms | 474 ms | 3 ms | **0.6%** | 5 ms | 40.8% |
+| DP1 PP0 (GPU2) | 2232 ms | 437 ms | 1 ms | **0.3%** | 296 ms | **0.0%** |
+| DP0 PP1 (GPU4) | 2357 ms | 431 ms | 3 ms | **0.7%** | 4 ms | 39.2% |
+| DP1 PP1 (GPU6) | 2230 ms | 439 ms | 1 ms | **0.3%** | 296 ms | **0.0%** |
+
+（窗口 3 s，compute 占 74–79%，comm 占 15–24%；relay broadcast 是后台等待，
+重合率 77%，不计入。）
+
+结论：**EP all2all 和 PP P2P 几乎完全不与计算重合**——0.3–0.7% 的 EP 重合率意味着
+每层 MoE 的 dispatch/combine 都是紧挨着专家 GEMM 串行执行的，没有任何隐藏。
+按 §10.11 的每步拆分，EP 2.8 ms + PP 0–1.7 ms 全部落在关键路径上，占 step 的
+16–26%。
+
+这条把 §10.5 的"1/3 GPU 时间是通信等待"推进了一步：不是"通信慢"，而是**通信没有
+被重叠**。要吃到这部分，只有让一个 microbatch 的集合通信覆盖另一个的计算——
+这正是 `VLLM_PP_NUM_MICROBATCHES=3` 的潜在收益来源（§5.1 只从"不均衡"角度否定了
+它，没有从重合率角度评估过）。如果 M=3 能把 EP 的重合率从 0.5% 提到 30–50%，
+即使每步 token 降到 2/3，净吞吐也可能为正，值得 A/B。
+
+注：1 分钟的抓取（`--keep=60`）这次没做成——nsys agent 在多次 start/stop 之后
+不再产生 CUDA 事件（诊断只剩 `Number of CUPTI events produced: 4`），需要重启服务
+恢复。3 s 窗口约 130 步，重合率这种统计量已经稳定。
+
+### 10.14 60 秒抓取：128K / 90% / 1K 输出的全量指标（2026-11-29 06:07）
+
+负载：`ctx128k_meaningful.jsonl`，out=1024，n=64，c=16。64 条全部成功，63.4 s，
+**1034 tok/s**，TTFT 中位 415 ms（P99 2.15 s），**TPOT 中位 14.38 ms**（P99 16.85），
+接受率 47.4% / 3.37。
+
+采集：`nsys start` → 60 s → `nsys stop --keep=60`（node 模式，report 864 MB、
+2350 万条 kernel），DCGM 同步采 60 s，步拆分常开。
+
+**DCGM（窗口内两次独立采样）**：
+
+| GPU | t=28 s | t=58 s |
+| --- | --- | --- |
+| DP0 PP0 | SM 0.96 / DRAM 0.41 / T 0.13 | SM 1.00 / DRAM 0.45 / T 0.15 |
+| DP1 PP0 | SM 0.97 / DRAM 0.42 / T 0.13 | SM 1.00 / DRAM 0.46 / T 0.15 |
+| DP0 PP1 | SM 0.96 / DRAM 0.46 / T 0.14 | SM 0.99 / DRAM 0.51 / T 0.16 |
+| DP1 PP1 | SM 0.96 / DRAM 0.45 / T 0.14 | SM 0.99 / DRAM 0.49 / T 0.16 |
+
+**步拆分（负载中段）**：`DP0 PP0 step 21.26, execute 21.25 (busy 98%), token_wait 0.33`；
+`PP1 execute 17.16 (busy 81%), sample 3.27, draft 2.53, gpu 96%`。step 21–24 ms。
+
+**算子占比（60 s，剔除 broadcast）**：
+
+| rank | kernel 总时长 | moe | ep_all2all | gemm | pp_p2p | attention | indexer | mhc | other |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| DP0 PP0 | 60.5 s | **63.0%** | 15.4% | 11.7% | 0.2% | 2.3% | 1.8% | 2.6% | 2.9% |
+| DP1 PP0 | 61.7 s | 48.1% | 13.6% | 18.4% | 6.4% | 2.6% | 3.4% | 2.8% | 4.8% |
+| DP0 PP1 | 60.5 s | **64.1%** | 14.5% | 11.8% | 0.1% | 2.3% | 1.9% | 2.7% | 2.6% |
+| DP1 PP1 | 61.8 s | 47.2% | 14.2% | 18.5% | 6.4% | 2.6% | 3.4% | 2.8% | 4.8% |
+
+按 22 ms/步折算（DP0 PP0）：moe **14.0 ms**、ep_all2all 3.4 ms、gemm 2.6 ms、
+other 0.65 ms、mhc 0.58 ms、attention 0.51 ms、indexer 0.40 ms、pp_p2p 0.04 ms。
+
+**通算重合率（60 s，区间并集求交）**：
+
+| rank | compute | EP | EP 重合率 | PP | PP 重合率 | broadcast 重合率 | compute 覆盖 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| DP0 PP0 | 51.1 s | 9.3 s | **0.6%** | 0.11 s | 44.3% | 80.3% | 80.3% |
+| DP1 PP0 | 49.4 s | 8.4 s | **0.3%** | 3.9 s | **0.0%** | 53.9% | 77.5% |
+| DP0 PP1 | 51.7 s | 8.8 s | **0.6%** | 0.08 s | 30.8% | 82.0% | 81.4% |
+| DP1 PP1 | 49.0 s | 8.8 s | **0.3%** | 4.0 s | **0.0%** | 53.9% | 76.9% |
+
+结论（60 s 口径，和 §10.13 的 3 s 口径一致）：
+
+1. **EP all2all 8.4–9.3 s / 60 s，重合率 0.3–0.6%**：每步 3.4 ms 的 EP 全部暴露在
+   关键路径上，占 step 的 15%。这是 128K decode 最大的可优化项。
+2. **PP P2P 在 DP1 是 3.9 s、重合率 0%**；DP0 只有 0.1 s 且重合 30–44%。DP0/DP1
+   的不对称（moe 63% vs 48%、gemm 11.7% vs 18.5%）在 60 s 口径下稳定存在，不是
+   窗口噪声。
+3. **SM 96–100%、DRAM 41–51%、tensor 13–16%**：GPU 没有空闲，但 1/6 的时间是在
+   等集合通信；DRAM 只有一半说明 MoE 仍是延迟受限。
+4. broadcast（token relay）重合 54–82%，说明采样回传已经被隐藏得很好，不是问题。
+
+### 10.15 DP0/DP1 不对称的根因：填充行只进投影、不进专家（2026-11-29）
+
+**代码证据**：`csrc/moe/topk_softplus_sqrt_kernels.cuh` 的 router 对填充行把 expert
+索引置为 `-1`：
+
+```c
+// 行 198 / 456
+indices[offset] = !is_pad_row ? static_cast<OutIndType>(expert)
+                              : static_cast<OutIndType>(-1);
+```
+
+`is_padding` 从 `InputBatch`（`vllm/v1/worker/gpu/input_batch.py:31`）经
+`forward_context` 传到 `topk_softmax`。所以 **dense 投影按填充后的行数算，专家 GEMM
+只算真实行**。
+
+**触发条件**：DP 填充把两侧补到 `max(tokens)`。同一负载按 engine 采样（10 s）：
+
+| engine | running | iters/s | tok/iter | prompt tok/s |
+| --- | --- | --- | --- | --- |
+| 0 | 7 | 60.6 | 8.7 | 91,572 |
+| 1 | 9 | 80.8 | 7.1 | 117,736 |
+
+engine1 每步约 1.6 行（18%）是填充。
+
+**trace 量化**（60 s，GPU0=DP0 PP0 vs GPU2=DP1 PP0）：
+
+| kernel | DP0 次数 / 总时长 / 均值 | DP1 次数 / 总时长 / 均值 |
+| --- | --- | --- |
+| MoE grouped GEMM (grid 1×110×1) | 100,251 / 32.0 s / **319 µs** | 115,242 / 23.1 s / **200 µs** |
+| matmul_kernel_persistent（投影） | 50,126 / 4.58 s | 57,621 / 5.30 s |
+| flashinfer dense_blockscaled（投影） | 95,983 / 2.37 s | 171,737 / 2.86 s |
+| ReduceScatter | 100,251 / 7.09 s | 115,242 / 5.14 s |
+| AllGather | 110,277 / 2.24 s | 140,295 / 3.23 s |
+
+DP1 的专家 GEMM **单次短 37%**（200 vs 319 µs，填充行被跳过、真实行也更少），
+投影次数和时长反而多 15–16%。这就是 §10.14 里 moe 63% vs 48%、gemm 11.7% vs 18.5%
+的来源。
+
+**结论**：不对称 = LB 把请求分得不均（7 vs 9 条、prefill 差 29%）+ DP 填充把少的一侧
+补到多的一侧（补出来的行白算投影）。两个方向可以分开处理：
+
+1. LB 侧：让两侧每步 token 数更接近（token-aware LB 已有，但长 prefill 的 pending
+   估计可能偏乐观）。
+2. 填充侧：`VLLM_DP_EAGER_PAD_TOKENS` 相关的 eager 回退只影响 PIECEWISE 步；decode
+   的 FULL graph 步是硬填充，除非两侧 token 数相等，否则补出来的投影计算无法避免。
+   如果确认投影占比高，可以考虑让填充行也走一个廉价专家（省掉投影）——需要改
+   router 的 `-1` 语义，属于模型侧改动，风险大，先不动。
+
+注：窗口内 DP0/DP1 的 MoE 启动次数折算步数分别是 2,506 / 2,881（40 层），说明两个
+engine 在 60 s 里跑的步数并不相同——EP 组跨 DP，理论上应锁步，这一点待查（可能是
+trace 窗口边界或 MTP/draft 层的额外启动）。
+
+### 10.16 步数差异与通信时长分布（2026-11-29，60 s 窗口）
+
+**先纠正 §10.15 的推论**：那里用"MoE 启动次数 ÷ 层数"反推步数，得到 2,506 vs 2,881。
+按 kernel 类型的完整计数看，这个推论不成立：
+
+| kernel | DP0 PP0 | DP1 PP0 | DP0 PP1 | DP1 PP1 |
+| --- | --- | --- | --- | --- |
+| broadcast（token relay，每步一次） | **7,516** | **7,515** | 7,516 | 7,515 |
+| MoE grouped GEMM | 100,251 | 115,242 | 100,251 | 115,242 |
+| AllGather | 110,277 | 140,295 | 110,276 | 140,295 |
+| ReduceScatter | 100,251 | 115,242 | 100,250 | 115,242 |
+| SendRecv | 5,012 | 5,012 | 5,012 | 5,012 |
+
+**broadcast 和 SendRecv 的计数两边完全一致**（差 1 是窗口边界），说明两个 engine 跑的
+**步数相同、确实锁步**。MoE 的差异是"每步启动的 MoE kernel 数不同"（DP1 多 15%），
+不是步数不同——具体原因待查（可能是 grouped GEMM 按活跃专家数拆分启动，或填充行
+改变了专家分组）。
+
+**时长分布**（µs）：
+
+| kernel | DP0 PP0 p50 / p90 / max | DP1 PP0 p50 / p90 / max |
+| --- | --- | --- |
+| MoE grouped GEMM | **295 / 458 / 1,119** | **177 / 330 / 1,085** |
+| EP AllGather | 17.7 / 27.2 / 21,156 | 17.6 / 30.4 / 2,965 |
+| EP ReduceScatter | 19.8 / 221 / 2,907 | 17.5 / 129 / 1,209 |
+| PP SendRecv | 10.5 / **31** / 24,361 | 10.9 / **1,745** / 130,554 |
+| broadcast | 2,550 / 19,633 / 180,214 | **4.0 / 4.7 / 8.7** |
+
+三点：
+
+1. **MoE 单次时长 DP0 295 µs vs DP1 177 µs（−40%）**，再次印证填充行不进专家：
+   DP1 的真实行更少。
+2. **EP AllGather 的 p50 两边完全一样（17.6–17.7 µs）**——集合通信本身的传输时间
+   相同，§10.14 里 EP 总量的差异来自调用次数和尾部，不是"DP1 的 EP 更慢"。
+3. **PP SendRecv 的差异是等待不是带宽**：DP1 的 p90 是 1.75 ms、max 130 ms，DP0 的
+   p90 只有 31 µs。同时 DP0 的 broadcast p50 是 2.55 ms、DP1 只有 4 µs——**同一份
+   等待在两个 rank 上落在不同的 kernel 里**（DP0 等在 token 回传，DP1 等在 PP 发送）。
+   所以 §10.14 的"DP1 PP P2P 3.9 s"不能读成 PP 链路问题，它是锁步等待的 trace 落点
+   差异；广播那 55.9 s 同理（80% 与计算重合，是后台等待）。
+
+结论：DP0/DP1 的不对称可以拆成两部分——**真实的计算不对称**（填充行导致 DP1 专家
+少、投影多，MoE 单次 −40%）和**等待落点不对称**（同一份锁步等待在 trace 里记到不同
+kernel 上，不能按类别直接比较）。前者是 §10.15 的 LB+填充问题，后者是测量口径问题。
+
+### 10.17 LB 侧复核：计数是平的，每步 token 不平（2026-11-29）
+
+按 4 s 粒度采样两个 engine 的 running / prompt / generation：
+
+```
+ t  run0 run1    pre0    pre1  gen0 gen1
+ 8     8    8  262002  229252   276  288
+16    10    6  327502  163751   414  432
+20     9    6       0   32750   705  384
+24     8    8  229252  196502   471  492
+28     8    7   32750   98251   584  516
+32     8    7  262002  131001   477  509
+36     8    4   32750   32750   606  389
+```
+
+- **running 基本是 8/8**，偶尔 10/6、9/6、8/4——LB 在"请求数"这一维是有效的。
+- **每 4 s 的 prefill token 在两边的比例在 2:1 到 1:2 之间摆动**，40 s 累计 engine0
+  多约 21%。摆动来自请求完成时刻不同步 + 突发到达，不是路由算法失效。
+- 命中率采样（40 s）：两边都是 **100.0%**（同一批 prompt 已被缓存），所以
+  `prompt_tokens_total` 这一维的差异主要是"处理了多少 token"的记账，不是真实 prefill
+  计算量。
+
+**结论**：LB 不背锅。每步 token 数的不平等来自两件事——请求完成时刻不同步（running
+7 vs 9），以及 CUDA graph 下**强制填充**（`should_dp_pad = cudagraph_mode != 0`，
+`dp_utils.py`）。填充行只做投影不做专家（§10.15），所以少 token 的一侧投影变多、
+专家变少。
+
+**代价评估**：填充行只影响投影，投影占 GPU 时间 12–18%，18% 的填充行约等于该侧
+2–3% 的 GPU 时间；MoE 占比 63% vs 48% 主要是"分母不同"造成的份额变化，不是绝对
+专家工作量差了一倍。真正贵的是 EP 的锁步等待（§10.16：ReduceScatter 的 mean 是
+p50 的 3.6 倍），而那要靠均衡每步 token 或重叠来解决，不是改 LB。
+
+**可以试的方向**（按代价）：
+1. 让两侧每步 decode token 数对齐（现在只有 engine 内的
+   `_balance_decode_microbatches`，没有跨 DP 的对齐）——需要调度器改动。
+2. 减少填充：`VLLM_DP_EAGER_PAD_TOKENS` 的 eager 回退只覆盖 PIECEWISE 步，decode
+   的 FULL graph 必须等形状，改不了。
+3. 接受现状：2–3% 的投影浪费，优先级低于 EP 等待。
+
+### 10.18 补齐证据：填充路径、EP 等待口径、decode 随 prefill 变慢（2026-11-29）
+
+**(a) 填充行 `-1` 的落地路径（SM120 也走这条）**
+
+1. `VLLM_MOE_SKIP_PADDING` 默认 **True**（`vllm/envs.py:270`），部署环境没有覆盖。
+2. DSv4.1 用的 `FusedTopKBiasRouter` 在 4 处把 `get_moe_padding_mask(...)` 传给 router
+   kernel（`router/fused_topk_bias_router.py:48,71,100,189`）。
+3. `get_moe_padding_mask`（`router/base_router.py:132`）在 mask 覆盖当前行数时返回
+   `is_padding[:num_tokens]`，否则 None。
+4. CUDA router 对 pad 行写 `indices = -1`（`csrc/moe/topk_softplus_sqrt_kernels.cuh:198,456`）。
+5. 实测佐证：DP1 的 MoE kernel 单次 177 µs vs DP0 295 µs（−40%），而两侧 token 数
+   只差 18%——如果填充行也进专家，两侧应几乎相等。所以跳过是生效的。
+   注意 `naive_dp_ep.py` 的 `prepare()` 走 `dispatch_router_logits`（先 all-gather
+   logits 再路由）时 mask 会失效；本部署走的是 `supports_precomputed_routing()` 的
+   先路由后分发路径，mask 覆盖本地行，这一点由上面的时长差反证。
+
+**(b) EP 等待口径：AG 和 RS 要分开**
+
+| rank | AG 总量 | AG mean/p50 | AG 等待占比 | RS 总量 | RS mean/p50 | RS 等待占比 | **AG+RS 加权等待** |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| DP0 PP0 | 2.24 s | 20.3/17.7 µs | 12.8% | 7.09 s | 70.7/19.8 µs | 72.0% | **57.8%** |
+| DP1 PP0 | 3.23 s | 23.1/17.6 µs | 23.8% | 5.14 s | 44.6/17.5 µs | 60.8% | **46.5%** |
+
+（等待占比 = (mean − p50) / mean；加权 = Σ(总量 × 占比) / Σ总量。）所以 §10.16 里
+"约 70%" 只是 RS 一项，**AG+RS 合计是 58% / 47%**，文档按这个口径读。
+
+**(c) 单请求 decode 速度随 prefill 量下降（4 s 窗口，gen/4/running）**
+
+| 该 engine 4 s 内 prefill token | 单请求 decode 速度 |
+| --- | --- |
+| ≥196K（6 个样本） | 8.6–15.4 tok/s |
+| 98–164K（3 个） | 16.0–18.4 tok/s |
+| ≤33K 或 0（6 个） | 15.9–24.3 tok/s |
+
+重 prefill 时单请求 decode 慢约 1/3，比填充的 2–3% 大一个量级。**机制待定**：
+- 首选解释是 **chunked prefill 抢步**：prefill 步 100–270 ms，decode 步 22 ms，8 条
+  请求各 2 个 chunk 就能占掉 4 s 窗口的一半以上，decode 的步数自然变少。
+- 备选是 128K KV 从 LMCache/CPU 装载占 PCIe，与 RS/SendRecv 争用——但同一批 prompt
+  的命中率实测 100%，真实装载很少，这条需要 trace 里 HtoD memcpy 与 RS/SendRecv
+  长尾的区间求交来确认。
+
+### 10.19 128K / 90% 并发扫描（2026-11-29 13:23–13:27）
+
+同一负载（`ctx128k_meaningful.jsonl`，out=256），只改并发：
+
+| c | n | 时长 | TTFT 均值 | TPOT 均值 | 输出 tok/s | 单请求 tok/s | 接受率 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | 64 | 23.0 s | 936 ms | 17.41 ms | 714 | 44.6 | 44.9% |
+| 32 | 128 | 27.2 s | 846 ms | 21.44 ms | 1,205 | 37.7 | 44.8% |
+| 64 | 256 | 37.1 s | 986 ms | 30.28 ms | 1,765 | 27.6 | 45.6% |
+| **128** | 512 | 54.6 s | 2,190 ms | **39.54 ms** | **2,400** | 18.8 | 45.5% |
+| 256 | 512 | 55.7 s | **11,886 ms** | 46.78 ms | 2,354 | 9.2 | 45.4% |
+
+（`max_num_seqs=64`/engine，总接纳上限 128；c=256 时一半请求在排队，所以 TTFT 爆到 11.9 s
+而吞吐不再涨。）
+
+按 TPOT × 接受长度 / M 反推步时间与每步 token：
+
+| c | 步时间（估） | 每步 token（估） |
+| --- | --- | --- |
+| 16 | ~29 ms | ~21 |
+| 32 | ~35 ms | ~42 |
+| 64 | ~50 ms | ~88 |
+| 128 | ~65 ms | ~156 |
+
+**判据结论**：步时间**不是**"几乎不变"——从 c=16 到 c=128 涨了 2.2 倍，但每步 token
+涨了 7.5 倍，所以**大 batch 的效率明显更高**，提高并发是真杠杆，直到接纳上限 128。
+c=128 是吞吐拐点（2,400 tok/s、TPOT 39.5 ms，仍在 50 ms SLO 内）；c=256 只增加排队。
+
+**和 §10.4 短上下文的不同**：短上下文 c=32→64 步时间完全不变（11.6 ms），因为
+decode 的成本由专家权重流（与 batch 无关）主导；128K 下每步的 attention/indexer
+随 batch 线性增长，所以步时间随并发上升。这也说明 128K 的优化重点不是"提高并发
+到很高"，而是把 c=128 这个点上的每步成本压下来。
+
+### 10.20 口径核对与待办（2026-11-29 13:45）
+
+**实际环境值**（当前实例，`/proc/<worker>/environ`）：
+
+| 变量 | 实际值 | 说明 |
+| --- | --- | --- |
+| `VLLM_PREFILL_TPOT_TARGET_MS` | **700**（不是 300） | decode 相邻两次执行的间隔上限 |
+| `VLLM_PREFILL_STEP_BUDGET_MS` | 700 | |
+| `VLLM_PREFILL_TARGET_DECODE_MS` | 250 | |
+| `VLLM_PREFILL_FILL_TARGET` | 1 | |
+| `VLLM_PREFILL_FILL_MIN_TOKENS` | 未设（默认 0） | |
+| `VLLM_PREFILL_COST_MS_PER_TOKEN` | 0.08 | |
+| `--max-num-seqs` / `--max-num-batched-tokens` | 64 / 8192 | 总接纳上限 = 64 × 2 engine = **128** |
+
+**三处口径更正**：
+
+1. **§10.14/10.16 的 trace 确实是 128K 工况**（06:07 录制，负载是 `ctx128k_meaningful`
+   out=1024）。broadcast 7,516 次/60 s 不能直接除以步数：那次步时间 21–24 ms，
+   约 2,700 步，即**每步约 2.8 次 broadcast**（M=2 的两个 microbatch + DSpark 的 relay）。
+   所以"8 ms/步 ⇒ 短上下文"的推断不成立。
+2. **c=128 的拐点是 DP2 拓扑决定的**：上限 = 64 × 2。线上若是 DP4，上限 256，拐点
+   会跟着移。
+3. **4 s 采样那轮（lb_probe，c=16）与扫描的 c=16 不可比**：那轮是重启后的第一批
+   请求（缓存冷），总生成速度约 70–176 tok/s；扫描是热缓存，714 tok/s。
+
+**线性模型复核**（step ≈ 23 ms + 0.27 ms × 每步 token）：
+
+| c | 每步 token | 模型预测 | 实测（TPOT×1.65） |
+| --- | --- | --- | --- |
+| 16 | ~21 | 28.7 ms | ~29 |
+| 32 | ~42 | 34.3 ms | ~35 |
+| 64 | ~88 | 46.8 ms | ~50 |
+| 128 | ~156 | 65.1 ms | ~65 |
+
+拟合成立。c=128 时变动部分 42 ms 占 64%，主要是 128K 下 attention/indexer 随 token
+数增长的成本；EP 即使全藏住也只能动到其中一小部分。
+
+**c=128 的 128K trace 重录失败**：`nsys stop --keep=3` 产出 9.9 MB report，诊断是
+`Number of incomplete CUPTI events dropped: 12,884`（GPU 时间戳关联失败），没有
+CUDA kernel 数据。多次 start/stop 后 nsys agent 会进入这个状态，需要重启服务恢复。
+所以"把 65 ms 的步拆开"这条待办**被阻塞**，等下次重启后做。
+
+**TPOT target 扫描（150/200/300）需要 3 次重启**：`VLLM_PREFILL_TPOT_TARGET_MS` 只在
+启动时读取，无法在线改。
+
+### 10.21 c=128 的 128K 步拆分（2026-11-29 13:53，重启后重录）
+
+负载：`ctx128k_meaningful`，out=256，n=512，c=128（= 接纳上限）。3 s 窗口、约 46 步。
+
+| 类别 | DP0 PP0 | DP1 PP0 | 每步（DP0，65 ms 步） |
+| --- | --- | --- | --- |
+| moe | **62.7%** | **45.5%** | 40.8 ms |
+| ep_all2all | 14.5% | 16.7% | 9.4 ms |
+| gemm | 8.6% | 12.4% | 5.6 ms |
+| indexer | 4.4% | 8.4% | 2.8 ms |
+| attention | 2.8% | 3.2% | 1.8 ms |
+| mhc | 2.2% | 2.0% | 1.4 ms |
+| pp_p2p | 1.8% | 2.8% | 1.2 ms |
+| other | 2.9% | 9.0% | 1.8 ms |
+| comm 重合率 | 2.5% | 0.1% | |
+
+**和 §10.19 的线性模型对照**：c=16 时 indexer 1.8–3.4%、attention 2.5–2.7%；c=128 时
+indexer 涨到 4.4–8.4%、attention 2.8–3.2%。indexer 确实随 token 数增长，但**绝对占比
+仍然小**——MoE 在 c=128 依然是最大项（45–63%），attention+indexer 合计只有 7–12%。
+
+所以"c=128 时变动部分主要是 attention/indexer"这个推断**不成立**：变动的 42 ms 里
+最大的仍是 MoE（专家 GEMM 的行数随 batch 增长）。128K 的优化重点仍然是专家 GEMM，
+不是 CAKE/indexer。
+
+EP 的绝对值随并发上升（每步 9.4 ms vs c=16 的 ~3 ms），重合率仍然接近 0（0.1–2.5%）。
+
+### 10.22 c=128 的 30 秒窗口（2026-11-29 13:56）
+
+负载：`ctx128k_meaningful`，out=256，n=1024，c=128（1024 条全部成功，105.8 s，
+**2,478 tok/s**，TTFT 中位 2.24 s，TPOT 均值 39.97 ms）。`nsys start` → 30 s →
+`nsys stop --keep=30`，report 185 MB。
+
+| 类别 | DP0 PP0 | DP1 PP0 | 每步（DP0，~65 ms） |
+| --- | --- | --- | --- |
+| moe | **53.4%** | **36.2%** | 31.1 ms |
+| ep_all2all | 16.9% | 17.8% | 9.9 ms |
+| gemm | 9.6% | 11.6% | 5.6 ms |
+| pp_p2p | 6.9% | 13.5% | 4.0 ms |
+| attention | 4.2% | 4.2% | 2.4 ms |
+| indexer | 4.0% | 8.2% | 2.3 ms |
+| other / mhc | 2.8 / 2.1% | 6.7 / 1.8% | 1.6 / 1.2 ms |
+| comm 重合率 | **0.0%** | **0.0%** | |
+
+kernel 时长分布（µs）：
+
+| kernel | DP0 n / p50 / p90 / mean | DP1 n / p50 / p90 / mean |
+| --- | --- | --- |
+| moe | 121,599 / 1.9 / 544 / 118 | 143,352 / 1.9 / 341 / 77 |
+| ep_all2all | 38,332 / 61.7 / 279 / 119 | 46,568 / 59.9 / 238 / 116 |
+| pp_p2p | 912 / 71.3 / 1,300 / 2,044 | 912 / 90.7 / **23,686** / **4,501** |
+
+和 3 s 窗口（§10.21）比：**pp_p2p 从 1.8%/2.8% 升到 6.9%/13.5%**——30 s 窗口覆盖了
+更多波次切换，PP 发送的等待暴露得更多。EP 的 p50 61.7 µs、mean 118.6 µs，等待占比
+约 48%（c=16 时是 58%）。重合率仍然是 0。
+
+**ncu 的可行性**：ncu 2026.1.0 的 attach 模式是 socket 式（`ncu --mode=launch` 启动
+应用，再 `ncu --mode=attach --hostname`），**不能 attach 到任意已运行进程**；而且
+服务现在挂在 nsys 下，CUPTI 已被占用。要跑 ncu 必须**不带 nsys、用 ncu 启动**服务。
+
+### 10.23 补齐证据（二）：样本外验证、变动部分归因、填充解释的更正
+
+**(a) 线性模型的样本外验证**
+
+拟合用的是 c=16/32/64/128 四个点。补一个没参与拟合的 c=48（n=192，out=256）：
+1,524.7 tok/s，TPOT 均值 24.44 ms → 步时间 ≈ 24.44 × 1.65 = **40.3 ms**；
+每步 token = 1,524.7 × 0.0403 = **61.4**；模型预测 23 + 0.27 × 61.4 = **39.6 ms**。
+误差 1.7%，样本外成立。
+
+**(b) 变动部分的归因（c=16 vs c=128，同口径绝对 ms/步）**
+
+| 类别 | c=16（~29 ms 步） | c=128（~65 ms 步） | 增量 | 占增量 |
+| --- | --- | --- | --- | --- |
+| moe | 18.4 | 31.1 | **+12.7** | **46%** |
+| ep_all2all | 4.5 | 9.9 | +5.4 | 19% |
+| pp_p2p | 0.05 | 4.0 | +4.0 | 14% |
+| gemm | 3.4 | 5.6 | +2.2 | 8% |
+| indexer | 0.53 | 2.3 | +1.8 | 6% |
+| attention | 0.67 | 2.4 | +1.7 | 6% |
+| other / mhc | 1.6 | 2.8 | +1.2 | 4% |
+| 合计 | 29.2 | 65.0 | +27.8 | 100% |
+
+所以"变动部分最大的是 MoE"现在有证据了：MoE 占 46%，但 **EP+PP 合计 33%**，不是可以
+忽略的量。c=16 的数据取自 §10.14 的 60 s 窗口（out=1024、n=64），c=128 取自 §10.22
+的 30 s 窗口（out=256、n=1024），两次负载不同，步时间按各自窗口换算。
+
+**(c) 更正：填充行不能解释 DP0/DP1 的专家差**
+
+之前的解释（"DP1 填充多 → 专家少"）不成立：EP all-gather 之后各 rank 拿到的是同一批
+行，被屏蔽的行在每个 rank 上都被跳过，所以填充不会造成两个 rank 的专家工作量不同。
+更可能的原因是**路由分布**（热点专家落在不同 rank）或 **moe 桶里混入了共享专家/
+量化 kernel**（共享专家按本地 token 算，随各 rank 的本地 token 数变化）。这一点待
+§10.24 的 moe 拆分确认。
+
+### 10.24 尾部延迟、cost fit 实际值、多样化 prompt（2026-11-29 14:16）
+
+**(a) 扫描的尾部（同一批 JSON）**
+
+| c | TPOT p50 | TPOT p99 | ITL p50 | ITL p99 | TTFT p99 |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 17.30 | 22.74 | 48.11 | 172.07 | 2,931 |
+| 32 | 21.72 | 28.56 | 62.35 | 175.05 | 3,157 |
+| 64 | 30.40 | 41.29 | 78.82 | 292.53 | 3,003 |
+| 128 | 39.96 | **55.93** | 102.03 | **456.53** | 5,257 |
+| 256 | 46.89 | 66.74 | 141.98 | 377.04 | 21,060 |
+
+**c=128 的 TPOT p99 已经超过 50 ms SLO（55.9 ms），均值 40 ms 掩盖了尾部**；c=64 的
+p99 是 41.3 ms，仍在 SLO 内。ITL p99 在 c=128 达到 457 ms，是 prefill 步插进来的。
+
+**(b) cost fit 的实际值**
+
+`VLLM_PREFILL_COST_MS_PER_TOKEN=0.08`（部署设置），日志里最新一行仍是
+`fixed 0.00 ms, 0.08 ms/token, 0 ms/token/context`——拟合结果与初值相同，说明这个
+窗口里拟合没有偏离先验（更早的窗口曾出现 0.195/0.046 等值）。
+
+**(c) 多样化 prompt（64 条不同后缀，同一 118K 前缀）**
+
+先用 out=8 灌一遍（64 条、53.1 s、TTFT 均值 28.8 s），再用 out=1024 压 c=64：
+**2,164 tok/s、TTFT 1.94 s、TPOT 23.67 ms、接受率 50.8%**（重复 prompt 时是 45%）。
+
+这次想抓 trace 对比 DP0/DP1 的 MoE 差，但**抓取失败**（report 4.6 MB，无 CUDA 数据，
+又是 incomplete CUPTI events）。c=16/c=64 的抓取都失败，只有 c=128（重载）和 60 s 的
+c=16 成功——CUPTI 时间戳问题与负载相关，轻载更容易失败。所以"多样化 prompt 下
+专家差是否消失"这条**还没验证**，需要下次在 c=128 下重试。
+
+### 10.25 moe 桶拆分：不对称来自专家 GEMM，不是共享专家（2026-11-29）
+
+对 §10.22 的 30 s c=128 报告按 kernel 名拆开（dev0 = DP0 PP0，dev2 = DP1 PP0）：
+
+| kernel | DP0 时长 / 次数 | DP1 时长 / 次数 | 单次 |
+| --- | --- | --- | --- |
+| 路由专家 GEMM 变体 1（`GroupProblemShape` + `BlockScaled<4>`） | 8,378.6 ms / 8,907 | 6,358.1 ms / 10,295 | 941 vs 618 µs |
+| 路由专家 GEMM 变体 2（`BlockScaled<3>`） | 4,487.7 ms / 8,827 | 3,191.2 ms / 10,188 | 508 vs 313 µs |
+| **dense blockscaled GEMM（共享专家）** | **846.5 ms / 30,781** | **905.7 ms / 37,239** | 27.5 vs 24.3 µs |
+| mxfp8 量化 | 56.2 + 19.5 ms | 38.5 + 21.4 ms | |
+| broadcast（对照，每步一次） | 1,366 次 | 1,365 次 | |
+
+结论：
+
+1. **共享专家两边几乎相等**（846 vs 906 ms，差 7%），所以 §10.23(c) 里"moe 桶混入
+   共享专家导致不对称"的猜测**不成立**——桶里确实有共享专家（占 moe 的 6–8%），
+   但它在两侧一样。
+2. **不对称来自路由专家 GEMM**：DP0 12,866 ms vs DP1 9,549 ms（+35%），而且 DP0 的
+   调用次数更少（17,734 vs 20,483），单次时长是 DP1 的 1.5 倍。两侧 broadcast 次数
+   相同（1,366 vs 1,365），说明步数一致——**是专家负载不均（热点专家落在 DP0 侧），
+   不是步数或填充**。
+3. 这与 EP 等待的算术吻合：DP0 专家多约 11 ms/步，DP1 在 RS 上多等约 5–6 ms/步
+   （§10.23 的估算）。
+
+所以下一步应该验证"热点专家是不是 benchmark 的重复 prompt 造成的"：用多样化 prompt
+在 c=128 下重抓，看 DP0/DP1 的专家 GEMM 差是否还在。在的话才考虑 EPLB。
+
+### 10.26 空闲项的归因与 cost fit 的实际行为（2026-11-29 14:45）
+
+**(a) "58.1 对 65" 的答案：7 ms 是 token_wait + 步间空隙**
+
+30 s 窗口（13:56:47–13:57:17）的步拆分（13:57:34–48）：
+
+```
+DP1 PP0  step 66.41, execute 62.41 (busy 88%), token_wait 4.21
+DP0 PP1  step 63.21, execute 45.60 (busy 72%), recv_wait 10.74, sample 6.27, draft 4.54
+DP0 PP0  step 68.21, execute 64.52 (busy 89%), token_wait 3.76
+DP0 PP1  step 68.36, execute 50.32 (busy 74%), recv_wait 9.75
+```
+
+kernel 覆盖 26,881/29,940 = 90%，步 65 ms → **每步约 6.8 ms 没有 kernel**，拆开是：
+`token_wait 3.8 ms`（等 stage 1 回传采样）+ `步间 3.7 ms`（execute 之外的 host 调度）。
+c=16 时这两项合计只有约 1.5 ms，所以**空闲随并发增长**。
+
+按 36 ms 的增量重算（修正 §10.23 的 29 ms 口径）：
+
+| 项 | 增量 | 占比 |
+| --- | --- | --- |
+| moe | 12.7 ms | 35% |
+| ep_all2all | 5.4 ms | 15% |
+| pp_p2p | 4.0 ms | 11% |
+| **空闲（token_wait 3.0 + 步间 3.0）** | **6.0 ms** | **17%** |
+| gemm | 2.2 ms | 6% |
+| indexer | 1.8 ms | 5% |
+| attention | 1.7 ms | 5% |
+| other / mhc | 1.2 ms | 3% |
+
+**空闲项比 EP 还大**，这是之前漏掉的。
+
+**(b) cost fit 实际没在拟合**
+
+`VLLM_PREFILL_COST_FIT=1` 确实开着，但 `cost_fit.py` 的 `min_samples=16`：日志里最近一次
+窗口只有 **9 个带 prefill 的步**，不足 16 个，函数直接返回先验。所以日志里的
+`0.08 / 0 / 0` 就是 `VLLM_PREFILL_COST_MS_PER_TOKEN` 的先验，不是拟合结果。
+
+**(c) 多样化 prompt 的 c=128 不能当对照**
+
+128 条互不重复后缀、冷启动：109 s、**300 tok/s**、TTFT 均值 **55.3 s**、TPOT 164 ms——
+整段是 prefill 主导（128 × 13K = 1.66M token 排队），和重复 prompt 的 c=128
+（2,478 tok/s、TTFT 2.2 s）不可比。要做对照必须先灌一遍后缀再测 decode。
+
+**(d) 抓取连续失败**
+
+重启后的第一次抓取（c=128、unique prompt、3 s）仍然没有 CUDA 数据（`No CUDA events
+collected`，15 个进程全无）。加上之前 c=16/c=64 的失败，**这台机器上 nsys 的 CUDA
+采集已经不可靠**，与负载无关。后续改用不依赖 CUPTI 的 `VLLM_PP_STEP_PROFILE_INTERVAL`
+（CUDA event）来回答空闲随并发的变化。
+
+### 10.27 30 s 窗口的步数、AG/RS 拆分、kernel 次数对照（2026-11-29 14:50）
+
+**(a) 窗口步数 N 与空闲**
+
+SendRecv 912 次（每步 2 次，M=2 的两个 microbatch），broadcast 1,366 次（每步 3 次：
+2 个 microbatch + 1 次 DSpark relay）。两者都指向 **N ≈ 455 步**：
+
+- 步时间 = 30,000 / 455 = **65.9 ms**（与步拆分里的 63–69 ms 一致）
+- kernel 每步 = 26,881 / 455 = **59.1 ms**
+- 空闲 = **6.8 ms/步**（token_wait 3.8 + 步间 3.7）
+- 增量占比：moe 12.7/36 = 35%、ep 15%、pp 11%、空闲 17%（按 36 ms 口径）
+
+**(b) ep_all2all 拆成 AG / RS（30 s 窗口）**
+
+| rank | AllGather | ReduceScatter |
+| --- | --- | --- |
+| DP0 PP0 | 1,870.5 ms / 20,079 次 | 2,676.0 ms / 18,253 次 |
+| DP1 PP0 | **3,014.3 ms** / 25,565 次 | 2,382.9 ms / 21,003 次 |
+
+**DP1 的 AG 长 61%，DP0 的 RS 长 12%**——方向和"DP0 专家重、DP1 本地部分重"的假设
+一致：DP1 在 AG（dispatch）前等本地较慢的部分，DP0 在 RS（combine）前等专家。
+但要注意两者的绝对差都不大（AG +1.1 s、RS +0.3 s / 30 s），单靠这一项解释不了
+全部不对称。
+
+**(c) 两个 rank 的 kernel 次数对照（≥1%）**
+
+| kernel | DP0 次数 / 时长 | DP1 次数 / 时长 |
+| --- | --- | --- |
+| broadcast（伪影） | 1,366 / 25,874 ms | 1,365 / 5.5 ms |
+| 路由专家 GEMM v1 | 8,907 / 8,378.6 ms | 10,295 / 6,358.1 ms |
+| 路由专家 GEMM v2 | 8,827 / 4,487.7 ms | 10,188 / 3,191.2 ms |
+| ReduceScatter | 18,253 / 2,676.0 ms | 21,003 / 2,382.9 ms |
+| AllGather | 20,079 / 1,870.5 ms | 25,565 / 3,014.3 ms |
+| SendRecv | 912 / 1,863.7 ms | 912 / 4,104.9 ms |
+| dense blockscaled（共享专家） | 30,781 / 846.5 ms | 37,239 / 905.7 ms |
+| matmul_kernel_persistent | 9,126 / 808.6 ms | 10,501 / 937.4 ms |
+
+**次数差 15% 仍未解释**：步数相同（912 SendRecv），但 DP1 的专家 GEMM 多 2,749 次、
+AG 多 5,486 次。同一 EP 组的两个 rank 处理同一批 gather 后的行，每层每步的启动次数
+理论上应该一样。可能是 grouped GEMM 按活跃专家数/分块拆分启动（DP1 的分块更多），
+也可能是不同变体被归到别的桶。需要按层对齐的逐层对比才能定死。
+
+### 10.28 EPLB 在这套配置上的可行性（代码核对）
+
+- 检查点的量化配置是 `quant_method: fp8` + `expert_dtype: fp4`（不是 compressed-tensors
+  的 NVFP4），所以 §10.27 里提到的 `compressed_tensors_moe_w4a4_nvfp4.py` 那条限制
+  不适用。
+- 但 `supports_eplb` 只有 `UnquantizedFusedMoEMethod` 返回 True
+  （`unquantized_fused_moe_method.py:65`），基类
+  （`fused_moe_method_base.py:129`）返回 False，**没有任何 FP8/FP4 的 MoE method
+  覆盖它**。
+- `routed_experts.py:207` 在 `enable_eplb and not supports_eplb` 时直接报错。
+
+所以 **`--enable-eplb` 在这个 FP8+FP4 检查点上会在启动时报错**，EPLB 不可用，除非
+给对应的 quant method 补 `supports_eplb` 和专家重排的实现。这也意味着"专家均衡"这条
+优化路线在当前代码基础上走不通，除非换未量化的 MoE 方法（性能要重测）或改代码。
+
+### 10.29 空闲随并发的曲线（step profile，CUDA event，不依赖 CUPTI）
+
+三次独立压测（128K / 90% / out=256），取窗口内稳定段的均值（ms/step）：
+
+| c | rank | step | execute | token_wait | recv_wait | sample | busy |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 16 | DP0 PP0 | 26.17 | 19.65 | 1.84 | 0.00 | 0.00 | 67% |
+| 16 | DP0 PP1 | 26.17 | 15.32 | 0.00 | 2.19 | 2.75 | 58% |
+| 64 | DP0 PP0 | 46.71 | 33.92 | 1.91 | 0.00 | 0.01 | 71% |
+| 64 | DP0 PP1 | 46.71 | 25.87 | 0.00 | 5.05 | 3.90 | 58% |
+| 128 | DP0 PP0 | 77.86 | 61.06 | 3.83 | 0.00 | 0.00 | 80% |
+| 128 | DP0 PP1 | 77.89 | 46.63 | 0.00 | 9.77 | 6.45 | 65% |
+| 128 | DP1 PP0 | 67.66 | 50.28 | 3.21 | 0.00 | 0.00 | 70% |
+| 128 | DP1 PP1 | 67.67 | 38.64 | 0.00 | 8.10 | 5.52 | 57% |
+
+三点：
+
+1. **`token_wait` 随并发增长**：1.84 → 1.91 → 3.83 ms；PP1 的 `recv_wait` 2.19 →
+   5.05 → 9.77 ms。PP 往返在 c=128 变成 10 ms 量级，这是 §10.26 里空闲项的主要来源。
+2. **`execute` 之外的步间空隙比例大致恒定**（1 − execute/step ≈ 22–27%），不随并发
+   恶化；恶化的是 execute 内部的等待（token_wait/recv_wait）。
+3. **busy 随并发上升**（PP0 67% → 80%），因为 GPU 工作本身在增长（§10.19 的每步
+   token 数），不是空闲减少。
+
+所以"空闲 17% 的增量"主要来自 **PP 往返（token_wait + recv_wait）**，而不是 host
+调度。如果要把这部分拿回来，`VLLM_PP_NUM_MICROBATCHES=3` 是唯一直接对应的旋钮
+（缩短往返的暴露），值得 A/B。
+
+### 10.30 口径修正与下一步计划（2026-11-29 15:00）
+
+**口径修正（已核对代码）**
+
+- `recv_wait` 在 `execute` 之外（`gpu_worker.py:1667` 先单独计时 recv，再进 execute），
+  `sample` 也在外面（`gpu_worker.py:1615`）。按这个口径重排 30 s 窗口：
+
+  | | stage 0 | stage 1 |
+  | --- | --- | --- |
+  | 步 | 68.2 ms | 68.4 ms |
+  | 干活 | 60.8 ms（execute 64.5 − token_wait 3.8） | 57.3 ms（execute 50.3 + sample 6.9，draft 5.2） |
+  | 空隙 | token_wait 3.8 + 步间 3.7 | recv_wait 9.8 + 其他 1.4 |
+
+- 两个 stage 的工作量只差 3.5 ms（6%），`(20,20)` 切分基本均衡；重切层最多省 2 ms，
+  而且切点被 KV 来源边界钉死（§5.1），不值得动。stage 1 的 recv_wait 是 stage 0 拖出来的。
+- 能动的是 **stage 0 的 7.5 ms**（token_wait 3.8 + 步间 3.7，约占步的 11%）。
+- 步时间用 68.2 ms（profiler 口径），§10.19 的 65 ms 是 decode 平台期。
+- `token_wait` 很可能集中在 prefill 突发：一个微批往返约 120 ms，M=2 时 token 两步后
+  才用到（约 136 ms），稳态本应有 16 ms 余量，所以 3.8 ms 的均值多半来自每波开头的
+  长 prefill 步。
+- `VLLM_PP_NUM_MICROBATCHES=3` 不适合这个点：微批更小，约 23 ms 固定开销摊到更少
+  token 上，按线性模型粗估 c=128 的 TPOT 会升到约 46 ms。
+
+**下一步计划**
+
+| 优先级 | 事项 | 是否重启 | 目的 |
+| --- | --- | --- | --- |
+| P0 | CPU-only torch profile（`{"activities":["CPU"]}`，c=128 decode 平台期 10 s） | 否 | 定位 stage 0 步间 3.7 ms 的去向（调度器/输入准备/DP CPU all-reduce/输出处理） |
+| P0 | 用现有 30 s trace 按步时长区分 prefill 突发与 decode 平台，分别统计 | 否 | 验证 token_wait 是否集中在突发 |
+| P1 | `VLLM_PP_STEP_PROFILE_INTERVAL=50` + 暂停 DCGM（`dcgmi profile --pause`） | 是 | 每 3.4 s 一行，看 prefill/decode 段的 token_wait/recv_wait |
+| P1 | TPOT target 扫描（150/200/300） | 是 ×3 | ITL p99 457 ms < 700 ms target，压 target 直接压尾部 |
+| P1 | `VLLM_MOE_AG_RS_PACKED_DISPATCH=0` 对比 | 是 | EP 的 AG/RS 调用次数与时长 |
+| P2 | EPLB | — | **不可用**：FP8/FP4 的 MoE method 没有 `supports_eplb`（§10.28） |
+| P2 | 专家不均 | — | EPLB 不可用，除非改代码；先接受 |
+
+**抓取问题的建议**：DCGM 的 `PROF_*` 指标用 GPU 性能计数器，NVIDIA 建议用 CUPTI 类
+profiler 前先 `dcgmi profile --pause`。下次抓 nsys 前在宿主机执行 pause，抓完 resume。
+
+### 10.31 CPU-only profile：步间空隙在 DP 锁步同步上（2026-11-29 15:28）
+
+`/start_profile` 传 `{"activities":["CPU"],"with_stack":true,"max_iterations":60}`（不碰
+CUPTI），c=128、128K/90%、out=256，抓 DP0 PP0 TP0 的 worker。trace 113 MB、16.2 s、
+740 万条事件（with_stack 有明显扰动，绝对时间不可读，只看相对占比）。
+
+主线程 self time 排名：
+
+| 函数 | self | 说明 |
+| --- | --- | --- |
+| `gloo:send` | 55.3 s（75 次） | DP 同步的 gloo 发送，阻塞等对端 |
+| `worker_busy_loop` | 7.49 s | RPC 循环本身 |
+| `gpu_worker.execute_model` | 5.69 s（34 次） | |
+| `dp_utils.dispatch_cg_and_sync_dp` | 5.40 s（47 次） | **DP 锁步同步** |
+| `cpu_all_reduce_` → `gloo:recv` | 5.39 s（47 次） | 同上，CPU all-reduce |
+
+`execute_model` 的 5.7 s 里有 5.4 s 在 `dispatch_cg_and_sync_dp` → `sync_cudagraph_and_dp_padding`
+→ `cpu_all_reduce_` → gloo send/recv。**也就是说 stage 0 的 worker 大部分 CPU 时间是在
+等另一个 DP rank 到达同步点**，不是调度器、输入准备或输出处理。
+
+这条把 §10.30 的"步间 3.7 ms"定位到了 **DP 锁步的 gloo 同步**（`dp_utils.py:142`，
+`disable_nccl_for_dp_synchronization` 时走 CPU group）。要压这部分只有两条路：
+让两侧每步 token 数更接近（减少等待），或改回 NCCL/device 侧同步（
+`disable_nccl_for_dp_synchronization=False`，需要重启验证）。
+
+### 10.32 按步时长分段：prefill 步占 69% 的窗口时间（2026-11-29 15:47）
+
+对 §10.22 的 30 s c=128 报告（DP0 PP0）按 kernel 间隙（>1.5 ms 视为新步）分段：
+
+- 共 188 段：**54 段 prefill-like（>120 ms）**、134 段 decode-like（≤120 ms）。
+- **prefill-like 占 17.3 s / 30 s = 69% 的窗口时间**，但只占 29% 的步数。
+
+| 类别 | prefill 步（均值 320.4 ms） | decode 步（均值 59.0 ms） |
+| --- | --- | --- |
+| moe | 182.6 ms（57.0%） | 33.5 ms（56.8%） |
+| ep_all2all | 56.9 ms（17.8%） | 11.0 ms（18.7%） |
+| gemm | 31.6 ms（9.9%） | 6.6 ms（11.1%） |
+| pp_p2p | 19.6 ms（6.1%） | 6.0 ms（10.2%） |
+| attention | 13.8 ms（4.3%） | 2.8 ms（4.7%） |
+| indexer | 13.7 ms（4.3%） | 2.5 ms（4.2%） |
+| other / mhc | 9.4 / 7.3 ms | 1.9 / 1.4 ms |
+
+两类步的**构成比例几乎一样**，差别只在长度（5.4 倍）。所以：
+
+1. **"平均步 68 ms"是 59 ms 的 decode 步和 320 ms 的 prefill 步的混合**；`token_wait`
+   3.8 ms 的均值也主要由 prefill 步贡献（§10.30 的推测成立）。
+2. **c=128 / 90% 命中的负载是 prefill 主导的**：69% 的墙钟在 prefill 步里。之前所有
+   关于 decode 的优化（EP 重叠、PP 往返）只作用于 31% 的时间。
+3. 步间间隙 p50 17.4 ms、p90 50.7 ms、max 200.7 ms——比步拆分里的 3.7 ms 大，说明
+   分段把部分长步切开了，或者 prefill 步之间的间隙更长；这个口径需要和 profiler 的
+   `step` 对齐后再用。
+
+**优先级修正**：prefill 才是 c=128 的主要成本（69%）。prefill 步里 MoE 57%、EP 18%，
+和 decode 同构；所以优化方向不变（MoE 效率、EP），但**收益要按 69% 的权重算**。
+
+### 10.33 重新分段（按专家 GEMM 对齐）：prefill 只占 11%，§10.32 的 69% 作废
+
+§10.32 按"kernel 间隙 >1.5 ms"分段是错的：broadcast/SendRecv 在等待时也是常驻 kernel，
+会把相邻的 decode 步连成一段。改用**每 20 次路由专家 GEMM 变体 1 = 一步**（stage 0 的
+20 层，8,907 次 / 20 = 446 步）：
+
+| | prefill-like | decode-like |
+| --- | --- | --- |
+| 步数 | 11（2.5%） | 434（97.5%） |
+| 占分段总时间 | 3.4 s（**11%**） | 26.5 s（**89%**） |
+| 平均步 | 309.7 ms | 61.1 ms |
+| moe | 76.0 ms | 31.1 ms |
+| ep_all2all | 57.2 ms | 9.0 ms |
+| gemm | 28.9 ms | 5.2 ms |
+| pp_p2p | 12.9 ms | 4.0 ms |
+| attention | 21.4 ms | 2.0 ms |
+| indexer | 9.7 ms | 2.2 ms |
+
+（表中含 broadcast 伪影，未计入占比；分类依据是每步 attention+indexer 时间 > 3× 中位数。）
+
+**结论修正**：
+
+1. **c=128 / 90% 命中下 prefill 只占 11% 的时间，decode 占 89%**。§10.32 的"69% 在
+   prefill"是分段错误造成的，优先级不要按那个调整。
+2. **真正需要重算的 prefill token 很少**（命中率 100% 的那批 prompt），和这个 11% 吻合。
+3. **GPU 没有 >5 ms 的空白**：全 kernel 口径下只有 1 个 >5 ms 的空隙（11 ms）。所谓
+   "空闲"是 broadcast/token relay 这个常驻 kernel 在自旋等待，不是整卡空转。
+4. 步间 cadence 中位 49.8 ms（p10 45.8、p90 90.5），和 profiler 的 68.2 ms 有差异——
+   两者窗口不同，绝对时间以 profiler 为准，占比以本节为准。
+
+**对 §10.31 的修正**：CPU 侧的 gloo 等待（95% 的 self time）**不等于 GPU 空闲**——
+GPU 在同期有 88% 的时间有 kernel 在跑。所以"DP 锁步同步是步间空隙的原因"这个因果
+链不成立；它可能只是异步调度下 CPU 跑在 GPU 前面、等待被第一个阻塞调用吸收。
+
+**iteration details 这条路**：`vllm/config/vllm.py:667` 的 `frontend_logs` 要求
+`_api_process_count == 1`，而本部署 `api_server_count = data_parallel_size = 2`，
+所以 `--enable-logging-iteration-details` 目前不输出。要用它做精确分段，需要
+`--api-server-count 1` 重启。
+
+### 10.34 ncu 不可用；torch profiler 在无 nsys 时能抓到 CUDA（但同样会退化）
+
+**ncu**：2026.1.0 的 attach 是 socket 式（`ncu --mode=launch` 启动应用，再
+`ncu --mode=attach --hostname`），不能 attach 到已运行的进程。服务当前是直接
+`vllm serve` 起的（11-29 16:01 重启，无 nsys），要跑 ncu 必须再用 ncu 启动一次。
+
+**torch profiler（无 nsys，CUPTI 空闲）**：第一次抓取成功，trace 里有 CUDA kernel：
+
+```
+nonsys_dp0_pp0: 21,543 kernels, 229.8 ms GPU, busy 61%
+  moe 26.6% / gemm 25.7% / broadcast 20.7% / ep 11.7% / other 5.7% / mhc 4.2% / attention 3.3% / indexer 1.9%
+```
+
+注意这个窗口只有约 0.4 s（20 次迭代），含 profiler 启动的 arange/fill 等 kernel，
+gemm 占比（25.7%）明显高于 nsys 口径（9–12%），**不能和 §10.22 直接比**。
+
+**第二次抓取（多样化 prompt）就丢了 CUDA 事件**：trace 里有 336 万条
+`python_function`、没有 kernel——和 nsys 一样，CUPTI 在几次 start/stop 之后退化。
+所以"无 nsys 就能稳定抓 CUDA"不成立，只是把失败推迟了一两次。
+
+**结论**：这台机器上任何 CUPTI 路径（nsys、torch profiler、ncu attach）都不可靠。
+要做 kernel 级分析，只能每次重启后抓一次，或者换 ncu 启动方式。
