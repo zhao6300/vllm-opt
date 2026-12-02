@@ -15,6 +15,7 @@ Without the switch nothing here changes: EP configs are rejected as before.
 import importlib
 from collections.abc import Iterable
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -115,10 +116,21 @@ def _ep_bucket(tokens: int) -> int:
     raise AssertionError("token chunk exceeds the b12x EP MoE cap")
 
 
-# b12x 0.7.6 `moe.ep_moe` re-plans the weights from `plan.w4a16_weight_layout`,
-# a kernel layout name ("packed", ...), but passes it as `w4a16_layout`, which
-# takes a `PreparedWeightLayout` value ("mma_packed", ...), so every W4A16
-# preparation fails with "'packed' is not a valid PreparedWeightLayout".
+# b12x 0.7.6 `moe.ep_moe` builds its W4A16 launcher from metadata that its
+# `_prepared_metadata` re-derives, and gets two things wrong (it is a port the
+# TP path does not exercise):
+# - it passes `plan.w4a16_weight_layout`, a kernel layout name ("packed", ...),
+#   as `w4a16_layout`, which takes a `PreparedWeightLayout` value
+#   ("mma_packed", ...): "'packed' is not a valid PreparedWeightLayout";
+# - `_compile_arguments` then reads `weight_layout`, `scale_format`,
+#   `w13_layout` and `trellis_bits` off the returned weight plan, which has
+#   none of the first two (so MXFP4 would compile with the NVFP4 default
+#   "e4m3_k16" scales), the checkpoint's "w31" instead of the packed FC1
+#   order, and `trellis_bits=None` (`int(None)` fails).
+# `_fix_b12x_ep_moe_metadata` maps the layout name and hands
+# `_compile_arguments` the values the TP path compiles with
+# (`b12x/moe/fused_moe/_preparation.py`: weight layout, its scale format, and
+# "packed" FC1 order unless the layout is "modelopt").
 _EP_KERNEL_TO_PREPARED_LAYOUT = {
     "packed": "mma_packed",
     "modelopt": "source_native",
@@ -129,33 +141,48 @@ _EP_KERNEL_TO_PREPARED_LAYOUT = {
 }
 
 
-def _fix_b12x_ep_moe_layout() -> None:
-    """Translate the layout name for b12x builds that have that bug; a b12x
-    that accepts the kernel name as is stays untouched."""
+def _fix_b12x_ep_moe_metadata() -> None:
+    """Install the metadata fix once; a b12x whose layout enum takes the
+    kernel name and whose weight plan carries the compile fields is left
+    untouched."""
     preparation = importlib.import_module("b12x.moe.ep_moe._preparation")
     original = preparation._prepared_metadata
-    if getattr(original, "_vllm_layout_fix", False):
+    if getattr(original, "_vllm_metadata_fix", False):
         return
     from b12x.moe._shared.execution import PreparedWeightLayout
 
     try:
         PreparedWeightLayout("packed")
-        return
+        map_layout = False
     except ValueError:
-        pass
+        map_layout = True
 
     def prepared_metadata(weight_payload):
         args = dict(weight_payload)
         layout = args.get("w4a16_layout")
-        if isinstance(layout, str):
+        if map_layout and isinstance(layout, str):
             args["w4a16_layout"] = _EP_KERNEL_TO_PREPARED_LAYOUT.get(layout, layout)
-        return original(args)
+        plan = original(args)
+        if hasattr(plan, "scale_format") and hasattr(plan, "weight_layout"):
+            return plan
+        weight_layout = plan.w4a16_weight_layout or "packed"
+        fields: dict[str, Any] = {
+            "weight_layout": weight_layout,
+            "scale_format": plan.w4a16_scale_format or "e4m3_k16",
+            "w13_layout": plan.w13_layout if weight_layout == "modelopt" else "packed",
+        }
+        # Absent fields keep _compile_arguments' own defaults.
+        for name in ("trellis_bits", "trellis_codebook"):
+            value = getattr(plan, name, None)
+            if value is not None:
+                fields[name] = value
+        return SimpleNamespace(**fields)
 
-    prepared_metadata._vllm_layout_fix = True  # type: ignore[attr-defined]
+    prepared_metadata._vllm_metadata_fix = True  # type: ignore[attr-defined]
     preparation._prepared_metadata = prepared_metadata
     logger.info_once(
-        "b12x EP MoE: translating moe.ep_moe W4A16 weight layout names "
-        "(b12x passes kernel layout names as PreparedWeightLayout)."
+        "b12x EP MoE: fixing moe.ep_moe W4A16 launcher metadata (layout name, "
+        "scale format, FC1 order) as the b12x TP path compiles it."
     )
 
 
@@ -885,7 +912,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 "b12x EP MoE plans must be prepared before CUDA graph capture"
             )
         ep_moe = importlib.import_module("b12x.moe.ep_moe")
-        _fix_b12x_ep_moe_layout()
+        _fix_b12x_ep_moe_metadata()
         from b12x.preparation import FrozenMapping, require_prepared
 
         prepared = self._prepared()
