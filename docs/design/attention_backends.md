@@ -329,5 +329,17 @@ safe to A/B against the default:
   everything else keeps the stock path. Its packing keeps one extra FP8 copy
   of WO-A and WO-B per layer (memory the KV cache loses). Plans (exact 1..8
   tokens, then power-of-two buckets) are prepared on the first eager call.
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS=fp8|bf16` replaces the MoE
+  combine of `--all2all-backend allgather_reducescatter` (NCCL
+  `reduce_scatterv`) with FlashInfer's b12x PCIe two-shot reduce-scatter over
+  CUDA-IPC peer buffers, for SM12x boxes without NVLink. `fp8` sends each
+  partial as per-token FP8 e4m3 (lossy: one FP8 rounding per partial) with
+  FP32 accumulation; `bf16` sends BF16 and accumulates in FP32 in a fixed rank
+  order. It needs equal shards, so it only serves steps where every DP rank
+  carries the same token count (CUDA-graph-padded steps) of at most
+  `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS` tokens per rank
+  (default 1024, sizes the IPC staging); uneven eager steps keep NCCL. It is
+  ignored when `VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE` is set. The channel is set
+  up on the first eligible eager step (2, 4 or 8 ranks).
 
 --8<-- "gen:table-mla-v4-decode"

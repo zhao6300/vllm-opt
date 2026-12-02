@@ -30,6 +30,7 @@ from vllm.utils.import_utils import (
 )
 from vllm.utils.math_utils import round_up
 
+from .b12x_pcie_rs import b12x_pcie_reduce_scatter
 from .base_device_communicator import All2AllManagerBase, Cache
 
 if TYPE_CHECKING:
@@ -274,6 +275,11 @@ class AgRsAll2AllManager(All2AllManagerBase):
         )
         if envs.VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE:
             return _reduce_scatterv_fixed_order(dist_group, hidden_states, sizes)
+        # SM12x opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS); equal
+        # shards only, None keeps NCCL.
+        reduced = b12x_pcie_reduce_scatter(dist_group, hidden_states, sizes)
+        if reduced is not None:
+            return reduced
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -313,6 +319,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
             return output.copy_(
                 _reduce_scatterv_fixed_order(dist_group, hidden_states, sizes)
             )
+        reduced = b12x_pcie_reduce_scatter(dist_group, hidden_states, sizes, output)
+        if reduced is not None:
+            return reduced
         return dist_group.reduce_scatterv_into_output(
             hidden_states,
             output,

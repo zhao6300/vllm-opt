@@ -75,6 +75,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
@@ -1353,6 +1355,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dynamic power-of-two buckets up to it, all prepared on first use).
     "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "512")
+    ),
+    # Opt-in SM12x MoE combine over PCIe: `fp8` or `bf16` replaces the
+    # allgather_reducescatter backend's reduce-scatter with FlashInfer's b12x
+    # two-shot reduce-scatter (FP8 per-token transport, lossy; or BF16
+    # transport with FP32 accumulation) when every rank holds the same token
+    # count. Empty (default) keeps NCCL.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS", ""
+    ),
+    # Largest per-rank token count the b12x PCIe reduce-scatter takes; sizes
+    # its IPC staging buffers.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
     ),
     # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
     # short-context top-k fast path in steps that carry decode rows (default
