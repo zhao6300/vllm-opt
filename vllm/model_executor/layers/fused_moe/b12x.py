@@ -1011,7 +1011,8 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         logger.info_once(
             "b12x EP MoE: prepared moe.ep_moe plans for token counts %s "
             "(%d local of %d experts).",
-            list(plans),
+            # *_once loggers key on their arguments, which must be hashable.
+            str(list(plans)),
             int(prepared.num_experts),
             global_num_experts,
         )
