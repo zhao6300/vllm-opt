@@ -141,6 +141,35 @@ _EP_KERNEL_TO_PREPARED_LAYOUT = {
 }
 
 
+# id(fused launch) -> (launch, its route-pack programs); the launch is held so
+# its id cannot be reused.
+_EP_ROUTE_PACKS: dict[int, tuple[Any, Any]] = {}
+
+
+def _register_ep_route_pack(state: Any, device: torch.device) -> None:
+    """Compile the route packer a prepared packed ep_moe launch needs, with
+    the geometry run_w4a16_moe packs with (launch block size, global experts,
+    the plan's token capacity)."""
+    launch = getattr(state, "launch", None)
+    query = getattr(state, "query", None)
+    if launch is None or query is None or launch.direct_topk_routes:
+        return
+    if id(launch) in _EP_ROUTE_PACKS:
+        return
+    from b12x.moe._shared.kernels.w4a16.route_pack import (
+        compile_w4a16_route_pack_launches,
+    )
+
+    packs = compile_w4a16_route_pack_launches(
+        tokens=int(query.num_tokens),
+        topk=int(query.top_k),
+        block_size=int(launch.moe_block_size),
+        num_experts=int(query.num_experts),
+        ordinal=int(device.index if device.index is not None else 0),
+    )
+    _EP_ROUTE_PACKS[id(launch)] = (launch, packs)
+
+
 def _fix_b12x_ep_moe_metadata() -> None:
     """Install the metadata fix once; a b12x whose layout enum takes the
     kernel name and whose weight plan carries the compile fields is left
@@ -180,6 +209,25 @@ def _fix_b12x_ep_moe_metadata() -> None:
 
     prepared_metadata._vllm_metadata_fix = True  # type: ignore[attr-defined]
     preparation._prepared_metadata = prepared_metadata
+
+    # ep_moe's runner never passes route-pack programs, which every packed
+    # (more than 8 tokens) prepared W4A16 launch requires: "prepared W4A16
+    # packed route execution is missing route-pack programs". Supply the ones
+    # `_register_ep_route_pack` compiled for that launch; any other caller of
+    # run_w4a16_moe (the TP path) is passed through unchanged.
+    kernel = importlib.import_module("b12x.moe._shared.kernels.w4a16.kernel")
+    run_w4a16_moe = kernel.run_w4a16_moe
+    if not getattr(run_w4a16_moe, "_vllm_route_pack_fix", False):
+
+        def run_with_route_pack(*args, **kwargs):
+            if kwargs.get("route_pack_launches") is None:
+                entry = _EP_ROUTE_PACKS.get(id(kwargs.get("fused_launch")))
+                if entry is not None and entry[0] is kwargs.get("fused_launch"):
+                    kwargs["route_pack_launches"] = entry[1]
+            return run_w4a16_moe(*args, **kwargs)
+
+        run_with_route_pack._vllm_route_pack_fix = True  # type: ignore[attr-defined]
+        kernel.run_w4a16_moe = run_with_route_pack
     logger.info_once(
         "b12x EP MoE: fixing moe.ep_moe W4A16 launcher metadata (layout name, "
         "scale format, FC1 order) as the b12x TP path compiles it."
@@ -948,7 +996,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 expert_map=ep_map,
                 invocation=FrozenMapping({"route_ids_dtype": "int32"}),
             )
-            require_prepared(plan, "moe.ep_moe")
+            _register_ep_route_pack(require_prepared(plan, "moe.ep_moe"), device)
             plans[bucket] = plan
             scratch_nbytes[bucket] = max(
                 1, sum(int(spec.nbytes) for spec in plan.scratch_specs())
