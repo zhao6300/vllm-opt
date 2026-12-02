@@ -308,5 +308,17 @@ safe to A/B against the default:
   records can differ from the Triton writer's by one `float8_e4m3fn` ULP in
   the RoPE dims, because the shared rotation kernel rounds them to `bfloat16`
   before quantizing; the group scales are identical.
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` runs the DeepSeek-V4.1 lagged mHC
+  pre and the shifted post+pre (post mix-back, RMS-scaled projection,
+  Sinkhorn, collapse with the previous sublayer's pre-mix and RMSNorm) on
+  FlashInfer's b12x `norm.mhc` kernels instead of TileLang. It takes the
+  production recipe only (4 streams, hidden 4096/5120/7168, `hc_eps=1e-6`,
+  20 Sinkhorn iterations, `rms_eps` 1e-20/1e-6/1e-5, post multiplier 2) and
+  up to `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS` tokens (default
+  8192); the first layer and anything else keep TileLang. Plans are prepared
+  per power-of-two token bucket on the first eager call of each recipe (a
+  JIT compile at startup), because b12x cannot prepare under CUDA graph
+  capture. Its projections are TF32, so results can differ from TileLang's
+  in the last bits.
 
 --8<-- "gen:table-mla-v4-decode"

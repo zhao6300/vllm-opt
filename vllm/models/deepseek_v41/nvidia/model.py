@@ -117,6 +117,7 @@ from ..common.pipeline import (
     validate_local_sharing,
 )
 from ..common.pipeline_sharing import PipelineSharing
+from .ops.b12x_mhc import b12x_mhc_enabled, b12x_mhc_pre_delayed
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     ampere_mhc_max_tokens,
@@ -636,7 +637,11 @@ class DeepseekV4DecoderLayer(nn.Module):
             mhc_pre = (
                 partial(mhc_pre_delayed_overlap, stream=mhc_stream)
                 if mhc_stream is not None
-                else mhc_pre_delayed_tilelang
+                else (
+                    b12x_mhc_pre_delayed
+                    if b12x_mhc_enabled()
+                    else mhc_pre_delayed_tilelang
+                )
             )
         # The reference collapses each sublayer's input with the *previous*
         # sublayer's pre-mix: attention uses the pre-mix carried in (identity

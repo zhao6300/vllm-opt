@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT: int = 0
     VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
     VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
+    VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
@@ -1323,6 +1325,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-row result does not depend on the row count. Padded rows read no KV.
     "VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS", "0")
+    ),
+    # Opt-in SM12x mHC: run the DeepSeek-V4.1 lagged mHC pre and shifted
+    # post+pre on FlashInfer's b12x `norm.mhc` kernels instead of TileLang.
+    # Calls outside b12x's contract (first layer, hidden sizes other than
+    # 4096/5120/7168, non-production eps/Sinkhorn recipe, more than
+    # ..._B12X_MHC_MAX_TOKENS tokens) keep TileLang.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_MHC": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_MHC", "0"))
+    ),
+    # Largest token count the b12x mHC kernels take (power-of-two plan
+    # buckets from 16 up to it, all prepared on first use).
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS", "8192")
     ),
     # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
     # short-context top-k fast path in steps that carry decode rows (default
