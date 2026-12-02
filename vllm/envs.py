@@ -353,6 +353,8 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_B12X_PCIE: bool = False
+    VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 1048576
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2602,6 +2604,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Opt-in SM12x TP all-reduce over PCIe: FlashInfer's b12x
+    # `comm.pcie.AllReduce` oneshot runtime (TP2/4/6/8, one node) for
+    # all-reduces whose row count is a CUDA graph capture size and whose size
+    # is at most VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES; others keep NCCL. Takes
+    # precedence over VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC when both are set.
+    "VLLM_ALLREDUCE_USE_B12X_PCIE": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE", "0"))
+    ),
+    # Largest all-reduce (bytes) the b12x PCIe all-reduce takes; also sizes its
+    # IPC staging buffers.
+    "VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "1048576")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

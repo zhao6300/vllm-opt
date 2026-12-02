@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
@@ -29,6 +31,11 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
+        B12xPcieAllReduce,
+    )
 
 logger = init_logger(__name__)
 
@@ -85,6 +92,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_b12x_pcie_allreduce = False
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -98,6 +106,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
+            )
+            # b12x's oneshot all-reduce has no fixed reduction order either.
+            use_b12x_pcie_allreduce = (
+                envs.VLLM_ALLREDUCE_USE_B12X_PCIE and not envs.VLLM_BATCH_INVARIANT
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
@@ -142,6 +154,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE); stays None otherwise.
+        self.b12x_pcie_ar_comm: B12xPcieAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
@@ -169,6 +183,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+            )
+
+        if use_b12x_pcie_allreduce and self.world_size > 1:
+            from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
+                B12xPcieAllReduce as _B12xPcieAllReduce,
+            )
+
+            self.b12x_pcie_ar_comm = _B12xPcieAllReduce(
+                group=self.cpu_group, device=self.device
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -446,6 +469,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        b12x_pcie_ar_comm = self.b12x_pcie_ar_comm
+        if b12x_pcie_ar_comm is not None and b12x_pcie_ar_comm.should_use(input_):
+            out = b12x_pcie_ar_comm.all_reduce(input_)
+            if out is not None:
+                return out
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
@@ -909,6 +937,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        if self.b12x_pcie_ar_comm is not None:
+            self.b12x_pcie_ar_comm.destroy()
+            self.b12x_pcie_ar_comm = None
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None

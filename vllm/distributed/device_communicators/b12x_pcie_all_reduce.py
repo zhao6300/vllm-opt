@@ -1,0 +1,246 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Opt-in b12x PCIe all-reduce for tensor parallelism on SM12x boxes.
+
+`VLLM_ALLREDUCE_USE_B12X_PCIE=1` routes small TP all-reduces through
+FlashInfer's embedded b12x `comm.pcie.AllReduce` (the all-peer oneshot
+runtime for TP2/4/6/8) over CUDA-IPC peer buffers, for PCIe-only boxes where
+vLLM's custom all-reduce is unavailable and NCCL pays its latency floor.
+
+b12x compiles one launcher per input shape and channel, so only shapes whose
+row count is a CUDA graph capture size and whose size is at most
+`VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES` take it; everything else keeps the next
+backend (NCCL). Eager calls use one logical channel bound to the first eager
+stream; each `graph_capture()` scope owns its own graph channel, as b12x
+requires one per independently replayable graph set. A shape's plan is
+prepared on its first eager call (graph capture warmups run eagerly inside
+the capture scope); a capture that meets an unprepared shape keeps NCCL.
+Every decision depends only on values all ranks share (shape, dtype, the
+order of capture scopes, agreed preparation results), because a rank that
+takes a different collective than its peers would hang them.
+"""
+
+from contextlib import contextmanager
+from typing import Any
+
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+import vllm.envs as envs
+from vllm.logger import init_logger
+from vllm.platforms import current_platform
+
+logger = init_logger(__name__)
+
+_SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+_EAGER_CHANNEL = "vllm_eager"
+
+
+def _agree(group: ProcessGroup, ok: bool) -> bool:
+    """Whether every rank of `group` reports success."""
+    flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
+    dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
+    return int(flag.item()) == 1
+
+
+class B12xPcieAllReduce:
+    """vLLM lifecycle wrapper for b12x's PCIe oneshot all-reduce."""
+
+    def __init__(self, group: ProcessGroup, device: int | str | torch.device):
+        self.disabled = True
+        self.group = group
+        self.device = torch.device(device)
+        self.world_size = dist.get_world_size(group)
+        self.max_bytes = max(16, envs.VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES)
+        self._runtime: Any = None
+        self._require_prepared: Any = None
+        # (channel key, shape, dtype) -> prepared plan
+        self._plans: dict[tuple, Any] = {}
+        self._failed: set[tuple] = set()
+        self._capture_index = 0
+        self._capture_key: str | None = None
+        self._eager_stream: torch.cuda.Stream | None = None
+        self._allowed_rows: frozenset[int] | None = None
+
+        if not current_platform.is_cuda() or not (
+            current_platform.is_device_capability_family(120)
+        ):
+            logger.warning_once(
+                "VLLM_ALLREDUCE_USE_B12X_PCIE is set but the device is not SM12x; "
+                "keeping the other all-reduce backends."
+            )
+            return
+        if self.world_size not in _SUPPORTED_WORLD_SIZES:
+            logger.warning_once(
+                "b12x PCIe all-reduce does not support world_size=%d (supported "
+                "%s); keeping the other all-reduce backends.",
+                self.world_size,
+                _SUPPORTED_WORLD_SIZES,
+            )
+            return
+        from vllm.distributed.parallel_state import in_the_same_node_as
+
+        if not all(in_the_same_node_as(group, source_rank=0)):
+            logger.warning_once(
+                "b12x PCIe all-reduce needs every rank on one node; keeping the "
+                "other all-reduce backends."
+            )
+            return
+
+        runtime = None
+        error: Exception | None = None
+        try:
+            from b12x.comm import pcie
+            from b12x.preparation import require_prepared
+
+            if not pcie.is_supported(self.device):
+                raise RuntimeError("b12x comm.pcie reports unsupported")
+            runtime = pcie.AllReduce.from_exchange_group(
+                exchange_group=group,
+                device=self.device,
+                eager_buffer_bytes=self.max_bytes,
+                max_size=self.max_bytes,
+            )
+            if runtime.algorithm != "oneshot":
+                raise RuntimeError(f"unexpected b12x algorithm {runtime.algorithm}")
+            runtime.prepare_channels((_EAGER_CHANNEL,))
+            self._require_prepared = require_prepared
+        except Exception as e:  # noqa: BLE001 - agree below, then fall back
+            error = e
+        if not _agree(group, error is None):
+            logger.warning(
+                "b12x PCIe all-reduce setup failed on %s; keeping the other "
+                "all-reduce backends: %s",
+                "this rank" if error is not None else "a peer rank",
+                error,
+            )
+            if runtime is not None:
+                try:
+                    runtime.close()
+                except Exception:  # noqa: BLE001
+                    logger.debug("b12x PCIe all-reduce close failed", exc_info=True)
+            return
+        self._runtime = runtime
+        self.disabled = False
+        logger.info_once(
+            "Initialized b12x PCIe all-reduce for TP%d (up to %d bytes per call).",
+            self.world_size,
+            self.max_bytes,
+        )
+
+    def _rows_allowed(self, rows: int) -> bool:
+        if self._allowed_rows is None:
+            from vllm.config import get_current_vllm_config_or_none
+
+            config = get_current_vllm_config_or_none()
+            sizes = (
+                getattr(config.compilation_config, "cudagraph_capture_sizes", None)
+                if config is not None
+                else None
+            ) or ()
+            self._allowed_rows = frozenset(int(size) for size in sizes if size > 0)
+        return rows in self._allowed_rows
+
+    def _channel_key(self) -> str:
+        return self._capture_key if self._capture_key is not None else _EAGER_CHANNEL
+
+    def should_use(self, inp: torch.Tensor) -> bool:
+        if self.disabled or not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
+            return False
+        if inp.dim() == 0 or not inp.is_contiguous():
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        if nbytes == 0 or nbytes > self.max_bytes or nbytes % 16:
+            return False
+        if not self._rows_allowed(inp.numel() // int(inp.shape[-1])):
+            return False
+        key = (self._channel_key(), tuple(inp.shape), inp.dtype)
+        if key in self._failed:
+            return False
+        capturing = torch.cuda.is_current_stream_capturing()
+        if self._capture_key is None and not capturing:
+            # The eager channel is stream-affine; other streams keep NCCL.
+            stream = torch.cuda.current_stream(self.device)
+            if self._eager_stream is not None and stream != self._eager_stream:
+                return False
+        if key in self._plans:
+            return True
+        if capturing:
+            logger.warning_once(
+                "b12x PCIe all-reduce met a shape without a prepared plan during "
+                "CUDA graph capture; that all-reduce keeps NCCL."
+            )
+            return False
+        return True
+
+    def _plan(self, inp: torch.Tensor, key: tuple) -> Any | None:
+        plan = self._plans.get(key)
+        if plan is not None:
+            return plan
+        channel_id = None if self._capture_key is not None else _EAGER_CHANNEL
+        error: Exception | None = None
+        try:
+            plan = self._runtime.plan(inp, channel_id=channel_id)
+            self._require_prepared(plan, "comm.pcie", inp.device)
+        except Exception as e:  # noqa: BLE001 - agree below, then fall back
+            error = e
+        if not _agree(self.group, error is None):
+            logger.warning_once(
+                "b12x PCIe all-reduce could not prepare shape %s (%s); it keeps "
+                "NCCL: %s",
+                tuple(inp.shape),
+                "this rank" if error is not None else "a peer rank",
+                error,
+            )
+            self._failed.add(key)
+            return None
+        self._plans[key] = plan
+        return plan
+
+    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
+        """The reduced tensor, or None to fall through to the next backend."""
+        key = (self._channel_key(), tuple(inp.shape), inp.dtype)
+        plan = self._plan(inp, key)
+        if plan is None:
+            return None
+        if (
+            self._capture_key is None
+            and self._eager_stream is None
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._eager_stream = torch.cuda.current_stream(self.device)
+        return self._runtime.all_reduce(
+            inp,
+            plan=plan,
+            channel_id=_EAGER_CHANNEL if self._capture_key is None else None,
+        )
+
+    @contextmanager
+    def capture(self):
+        """Own one b12x graph channel for this graph-capture scope.
+
+        Entered by `GroupCoordinator.graph_capture` before CUDA capture
+        starts; every rank enters its scopes in the same order, so the
+        counter gives every rank the same channel id.
+        """
+        if self.disabled:
+            yield
+            return
+        self._capture_index += 1
+        channel_id = f"vllm_graph_{self._capture_index}"
+        with self._runtime.capture(channel_id=channel_id):
+            previous = self._capture_key
+            self._capture_key = channel_id
+            try:
+                yield
+            finally:
+                self._capture_key = previous
+
+    def destroy(self) -> None:
+        runtime, self._runtime = self._runtime, None
+        self.disabled = True
+        self._plans.clear()
+        if runtime is not None:
+            runtime.close()

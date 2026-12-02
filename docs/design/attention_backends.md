@@ -357,5 +357,16 @@ safe to A/B against the default:
   power-of-two buckets up to `VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS`,
   default 8192, larger batches in chunks) are prepared per layer by the b12x
   warmup or the first eager step.
+- `VLLM_ALLREDUCE_USE_B12X_PCIE=1` routes small TP all-reduces (TP2/4/6/8 on
+  one node, for example TP4 + EP) through FlashInfer's b12x PCIe oneshot
+  all-reduce over CUDA-IPC peer buffers instead of NCCL. b12x compiles one
+  launcher per shape, so only all-reduces whose row count is a CUDA graph
+  capture size and whose size is at most `VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES`
+  (default 1 MiB, also the IPC staging size) take it; the rest keep NCCL.
+  Each `graph_capture()` scope gets its own b12x graph channel, and a shape's
+  plan is prepared on its first eager call (capture warmups run eagerly
+  inside the scope). It takes precedence over
+  `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, FlashInfer's separate PCIe IPC
+  all-reduce, when both are set; its reduction order is not fixed.
 
 --8<-- "gen:table-mla-v4-decode"
