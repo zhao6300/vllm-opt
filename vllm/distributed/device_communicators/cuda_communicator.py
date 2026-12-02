@@ -95,6 +95,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = False
             use_b12x_pcie_allreduce = False
             use_b12x_pcie_dma_allreduce = False
+            b12x_sp_kind = ""
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -113,6 +114,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_b12x_pcie_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_B12X_PCIE and not envs.VLLM_BATCH_INVARIANT
             )
+            # Sequence parallelism's all-gather / reduce-scatter on b12x.
+            b12x_sp_kind = envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP.strip().lower()
+            if b12x_sp_kind not in ("bf16", "fp8"):
+                b12x_sp_kind = ""
             # The DMA ring sums in ring order, which differs across ranks.
             use_b12x_pcie_dma_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_B12X_PCIE_DMA and not envs.VLLM_BATCH_INVARIANT
@@ -162,6 +167,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
         # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE); stays None otherwise.
         self.b12x_pcie_ar_comm: B12xPcieAllReduce | None = None
+        # Opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP); "" otherwise.
+        self.b12x_sp_kind = b12x_sp_kind if self.world_size > 1 else ""
         # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE_DMA); stays None otherwise.
         self.b12x_pcie_dma_ar_comm: B12xPcieDmaAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
@@ -556,12 +563,36 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        if self.b12x_sp_kind:
+            from .b12x_pcie_twoshot import all_gather as b12x_all_gather
+
+            out = b12x_all_gather(
+                self.cpu_group,
+                self.world_size,
+                self.b12x_sp_kind,
+                envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS,
+                input_,
+            )
+            if out is not None:
+                return out
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None
         return ca_comm.custom_all_gather(input_.contiguous())
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        if self.b12x_sp_kind:
+            from .b12x_pcie_twoshot import reduce_scatter as b12x_reduce_scatter
+
+            out = b12x_reduce_scatter(
+                self.cpu_group,
+                self.world_size,
+                self.b12x_sp_kind,
+                envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS,
+                input_,
+            )
+            if out is not None:
+                return out
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None

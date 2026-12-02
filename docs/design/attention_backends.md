@@ -378,5 +378,19 @@ safe to A/B against the default:
   order. Memory: an IPC ring scratch of `2 * (TP - 1) / TP * MAX_BYTES` plus
   `2 * MAX_BYTES` of eager replay buffers per GPU (about 224 MiB at TP4 and
   64 MiB).
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP=bf16|fp8` runs sequence
+  parallelism's all-gather and reduce-scatter (EP with TP > 1 and DP > 1)
+  on b12x's PCIe two-shot collectives. `bf16` (TP4 only) gathers by copying
+  16-byte words verbatim, so any tensor whose rows are a multiple of 16 bytes
+  is exact, and reduce-scatters BF16 in FP32 with one rounding; `fp8` (TP2/4/8)
+  moves BF16 rows as per-token FP8 (lossy) and leaves other tensors to the
+  next backend. Up to `..._SP_MAX_TOKENS` tokens per rank (default 1024).
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG=1` runs the `allgather_reducescatter`
+  MoE dispatch all-gather on b12x's BF16 two-shot all-gather (4 ranks): the
+  dispatched tensors are packed into one row and copied verbatim, so it is
+  exact for quantized and BF16 activations alike. Equal shards only (uneven
+  eager steps keep NCCL), up to `..._AG_MAX_TOKENS` tokens per rank (default
+  1024). Pair it with `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS` for the
+  combine.
 
 --8<-- "gen:table-mla-v4-decode"

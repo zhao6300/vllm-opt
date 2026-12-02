@@ -77,6 +77,10 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS: int = 1024
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS: int = 8192
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
@@ -1375,6 +1379,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its IPC staging buffers.
     "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x MoE dispatch over PCIe: the allgather_reducescatter
+    # backend's dispatch all-gather on b12x's BF16 two-shot all-gather (a
+    # verbatim 16-byte copy, so any packed dtype is exact; 4 ranks only) when
+    # every rank holds the same token count, at most ..._AG_MAX_TOKENS.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG", "0"))
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x sequence-parallel collectives over PCIe: `bf16` (TP4; exact
+    # all-gather, FP32-accumulated reduce-scatter) or `fp8` (TP2/4/8; per-token
+    # FP8 transport, lossy) for the TP group's custom all-gather and
+    # reduce-scatter (sp_all_gather / sp_reduce_scatter). Empty keeps the rest.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP", ""
+    ),
+    # Largest per-rank token count of those collectives; sizes their staging.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS", "1024")
     ),
     # Opt-in SM12x expert-parallel MoE: with EP (no EPLB) over DP with the
     # allgather_reducescatter backend, or over a TP group without all2all
