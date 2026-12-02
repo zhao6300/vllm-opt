@@ -73,6 +73,7 @@ from vllm.utils.flashinfer import (
     flashinfer_sm120_paged_logits_stride,
     flashinfer_sm120_paged_mqa_route_available,
     sm120_fused_indexer_topk_enabled,
+    sm120_fused_indexer_topk_prefill_enabled,
     sm120_fused_indexer_topk_roles,
     sm120_indexer_logits_enabled,
 )
@@ -89,6 +90,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -713,7 +715,6 @@ def _sm120_fused_indexer_topk_kwargs(
     weights: torch.Tensor,
     seq_lens: torch.Tensor,
     block_table: torch.Tensor,
-    max_seq_len: int,
     indices: torch.Tensor | None,
     dcp_world_size: int,
     use_fp4_cache: bool,
@@ -739,12 +740,6 @@ def _sm120_fused_indexer_topk_kwargs(
     else:
         role = "plain"
     if role not in sm120_fused_indexer_topk_roles():
-        return None
-    if (
-        role == "consumer"
-        and max_seq_len
-        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT
-    ):
         return None
     if (
         dcp_world_size != 1
@@ -793,6 +788,11 @@ def _sm120_fused_indexer_topk_kwargs(
         return None
     rows = batch * next_n
     if (
+        role != "source"
+        and rows > envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS
+    ):
+        return None
+    if (
         weights.dtype != torch.float32
         or not weights.is_contiguous()
         or tuple(weights.shape) != (rows, num_heads)
@@ -836,6 +836,103 @@ def _sm120_fused_indexer_topk_kwargs(
     return {
         "top_k": topk_tokens,
         "candidate_block_size": candidate_block_size,
+    }
+
+
+# At this many keys the ragged fused kernel beats the dense path at every row
+# count; below it, short chunks (few rows) lose and stay dense.
+_SM120_FUSED_PREFILL_LONG_KEYS = 1 << 16
+
+
+def _sm120_fused_indexer_topk_prefill_kwargs(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k_quant: torch.Tensor,
+    k_scale: torch.Tensor,
+    weights: torch.Tensor,
+    chunk: DeepseekV32IndexerPrefillChunkMetadata,
+    topk_indices: torch.Tensor,
+    use_fp4_cache: bool,
+    topk_tokens: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_write: bool,
+) -> dict[str, torch.Tensor | int] | None:
+    """Keyword arguments for the ragged SM120 fused indexer top-k, else None.
+
+    The plain prefill layers score flat queries against the gathered flat keys
+    with `cu_seqlens` and `q_causal_offsets`; the candidate source/consumer need
+    the full logits, so they stay dense.
+    """
+    if not sm120_fused_indexer_topk_prefill_enabled():
+        return None
+    if candidate_blocks is not None or candidate_write:
+        return None
+    if chunk.cu_seqlens_q is None or chunk.q_causal_offsets is None:
+        return None
+    if (
+        chunk.max_seqlen_k
+        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS
+    ):
+        return None
+    if (
+        chunk.max_seqlen_k < _SM120_FUSED_PREFILL_LONG_KEYS
+        and int(q.shape[0])
+        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS
+    ):
+        return None
+    if (
+        not 1 <= topk_tokens <= 4096
+        or q.dim() != 3
+        or not q.is_contiguous()
+        or k_quant.dim() != 2
+        or not k_quant.is_contiguous()
+        or k_quant.device != q.device
+        or int(k_quant.shape[0]) != chunk.max_local_total_seq_lens
+        or weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or tuple(weights.shape) != (int(q.shape[0]), int(q.shape[1]))
+        or chunk.cu_seqlens_q.dtype != torch.int32
+        or chunk.q_causal_offsets.dtype != torch.int64
+        or not topk_indices.is_contiguous()
+    ):
+        return None
+    rows, num_heads, head_dim = (int(v) for v in q.shape)
+    if num_heads not in (32, 64):
+        return None
+    if use_fp4_cache:
+        if (
+            q.dtype not in (torch.uint8, torch.int8)
+            or head_dim != 64
+            or q_scale is None
+            or q_scale.dtype != torch.int32
+            or q_scale.device != q.device
+            or not q_scale.is_contiguous()
+            or tuple(q_scale.shape) != (rows, num_heads)
+            or k_quant.dtype not in (torch.uint8, torch.int8)
+            or int(k_quant.shape[1]) != 64
+            or k_scale.dtype != torch.uint8
+            or tuple(k_scale.shape) != (int(k_quant.shape[0]), 4)
+        ):
+            return None
+        key_scales = k_scale.view(torch.int32).squeeze(-1)
+    else:
+        if (
+            q.dtype != torch.float8_e4m3fn
+            or head_dim != 128
+            or q_scale is not None
+            or k_quant.dtype != torch.float8_e4m3fn
+            or int(k_quant.shape[1]) != 128
+            or k_scale.dtype != torch.float32
+            or tuple(k_scale.shape) != (int(k_quant.shape[0]), 1)
+        ):
+            return None
+        key_scales = k_scale.squeeze(-1)
+    return {
+        "top_k": topk_tokens,
+        "ratio": chunk.compress_ratio,
+        "q_causal_offsets": chunk.q_causal_offsets,
+        "k_scale": key_scales,
+        "q_scale": q_scale,
     }
 
 
@@ -1233,6 +1330,33 @@ def sparse_attn_indexer(
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
                 topk_indices.fill_(-1)
+            elif (
+                prefill_fused_kwargs := _sm120_fused_indexer_topk_prefill_kwargs(
+                    q_slice,
+                    q_scale_slice,
+                    k_quant,
+                    k_scale,
+                    prefill_weights[row_start:row_end],
+                    chunk,
+                    topk_indices,
+                    use_fp4_cache,
+                    topk_tokens,
+                    candidate_blocks,
+                    candidate_write,
+                )
+            ) is not None:
+                flashinfer_dsa_indexer_det_topk(
+                    q_slice,
+                    k_quant,
+                    prefill_weights[row_start:row_end],
+                    chunk.cu_seqlens_q,
+                    chunk.cu_seq_lens,
+                    indices=topk_indices,
+                    return_scores=False,
+                    backend="sm120",
+                    **prefill_fused_kwargs,
+                )
+                logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k,
                 k_quant.shape[0],
@@ -1486,7 +1610,6 @@ def sparse_attn_indexer(
             weights[:num_padded_tokens],
             seq_lens,
             decode_metadata.block_table,
-            attn_metadata_narrowed.max_seq_len,
             decode_metadata.indices,
             dcp_world_size,
             use_fp4_cache,

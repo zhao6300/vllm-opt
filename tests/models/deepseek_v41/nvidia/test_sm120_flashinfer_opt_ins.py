@@ -299,6 +299,80 @@ def test_fused_indexer_topk_matches_the_chain(monkeypatch, batch, next_n):
         fi.sm120_fused_indexer_topk_enabled.cache_clear()
 
 
+def test_fused_indexer_topk_prefill_matches_the_chain(monkeypatch):
+    """The ragged SM120 form selects the same prefill top-k set as the chain."""
+    from vllm.model_executor.layers.indexer_topk import get_indexer_topk
+    from vllm.utils.deep_gemm import fp8_fp4_mqa_logits
+    from vllm.v1.attention.backends.mla.indexer import build_prefill_chunk_metadata
+
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL", "1")
+    fi.sm120_fused_indexer_topk_prefill_enabled.cache_clear()
+    if not fi.sm120_fused_indexer_topk_prefill_enabled():
+        pytest.skip("FlashInfer has no SM120 fused DSA indexer top-k here")
+    try:
+        torch.manual_seed(0)
+        tokens, keys, heads, dim, topk = 64, 128, 32, 128, 512
+        q = torch.randn(tokens, heads, dim, device="cuda").to(torch.float8_e4m3fn)
+        k = torch.randn(keys, dim, device="cuda").to(torch.float8_e4m3fn)
+        k_scale = torch.full((keys, 1), 0.125, device="cuda")
+        w = torch.randn(tokens, heads, device="cuda")
+        query_start_loc = torch.tensor([0, tokens], dtype=torch.int32, device="cuda")
+        query_start_loc_cpu = torch.tensor([0, tokens], dtype=torch.int32)
+        uncompressed = torch.tensor([keys], dtype=torch.int32, device="cuda")
+        compressed = torch.tensor([keys], dtype=torch.int32, device="cuda")
+        compressed_cpu = torch.tensor([keys], dtype=torch.int32)
+        block_table = torch.zeros(1, 2, dtype=torch.int32, device="cuda")
+        chunk = build_prefill_chunk_metadata(
+            0,
+            1,
+            query_start_loc,
+            query_start_loc_cpu,
+            uncompressed,
+            compressed,
+            compressed_cpu,
+            block_table,
+            compress_ratio=1,
+            query_slice=slice(0, tokens),
+        )
+        assert chunk is not None
+        assert chunk.cu_seqlens_q is not None
+        assert chunk.q_causal_offsets is not None
+
+        logits = fp8_fp4_mqa_logits(
+            (q, None),
+            (k, k_scale.squeeze(-1)),
+            w,
+            chunk.cu_seqlen_ks,
+            chunk.cu_seqlen_ke,
+            chunk.max_seqlen_k,
+        )
+        dense = torch.empty(tokens, topk, dtype=torch.int32, device="cuda")
+        get_indexer_topk("persistent").forward_prefill(
+            logits, None, chunk.cu_seqlen_ke - chunk.cu_seqlen_ks, dense, topk
+        )
+
+        fused = torch.empty(tokens, topk, dtype=torch.int32, device="cuda")
+        fi.flashinfer_dsa_indexer_det_topk(
+            q,
+            k,
+            w,
+            chunk.cu_seqlens_q,
+            chunk.cu_seq_lens,
+            top_k=topk,
+            q_causal_offsets=chunk.q_causal_offsets,
+            ratio=chunk.compress_ratio,
+            k_scale=k_scale.squeeze(-1),
+            backend="sm120",
+            indices=fused,
+            return_scores=False,
+        )
+        for row in range(tokens):
+            assert set(fused[row].tolist()) - {-1} == set(dense[row].tolist()) - {-1}
+    finally:
+        monkeypatch.delenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL")
+        fi.sm120_fused_indexer_topk_prefill_enabled.cache_clear()
+
+
 def _fused_indexer_inputs_mxfp4(batch, next_n, pages, page_kv, heads, dim):
     from tests.models.deepseek_v41.nvidia.specialized_decode.ampere.reference import (
         mxfp4_quantize,

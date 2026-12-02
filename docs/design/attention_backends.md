@@ -296,12 +296,28 @@ safe to A/B against the default:
   fused kernel takes precedence for the decode step.
   `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES` (default
   `plain,source,consumer`) restricts which indexer roles fuse, and
-  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT`
-  (tokens, default 0) keeps the consumer on the chain below that context,
-  where the fused kernel loses at large batches and medium contexts. The
-  role mask is static and applies to FULL graphs too; the context floor is
-  evaluated where the indexer runs eagerly (PIECEWISE or eager steps),
-  because a FULL graph is captured with the worst-case context.
+  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS` (default 64)
+  keeps the `plain` and `consumer` roles on the chain above that many decode
+  rows (`batch * next_n`), where the fused kernel loses at large batches; on
+  SM120 the consumer only crosses over past ~100 rows at 32K context, and
+  `source` always fuses. Both are static: a captured decode graph has a fixed
+  row count, so each batch-size graph decides once at capture and the choice
+  cannot vary per replay.
+- `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL=1` uses the same
+  kernel's ragged entry point for the prefill indexer: flat queries against the
+  gathered flat keys, with `cu_seqlens` and `q_causal_offsets` standing in for
+  the per-row key ranges, in place of the dense DeepGEMM logits + top-k. It
+  covers the plain indexer layers only — the candidate source/consumer need the
+  full logits — and takes both the FP8 and MXFP4 caches. Chunks whose longest
+  key segment is below
+  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS` (default
+  8192) stay dense, as do chunks below 64K keys with fewer than
+  `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS` (default
+  2048) query rows, where the per-launch setup is not amortized; at 64K keys
+  and above the fused kernel wins at every row count. ShardQ positions, DCP
+  and PCP fall back to dense. Measured MXFP4 prefill wins 1.14–1.70× at 8K+
+  rows (1.70× at 128K keys, and 10× at 128K keys with 64 rows); off keeps the
+  dense path.
 - `VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER=1` writes the 528-byte
   DeepSeek-V4.1 FP8 records (compressed main cache) with FlashInfer's record
   writer, in both the inline-scale and the `cake` page-footer layouts. Its

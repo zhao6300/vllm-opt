@@ -745,6 +745,18 @@ def sm120_fused_indexer_topk_roles() -> frozenset[str]:
 
 
 @functools.cache
+def sm120_fused_indexer_topk_prefill_enabled() -> bool:
+    """Whether the ragged SM120 fused indexer top-k may replace prefill's chain."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_dsa_indexer_sm120()
+
+
+@functools.cache
 def dsv41_fp8_cache_writer_enabled() -> bool:
     """Whether the opt-in SM120 writer may publish DeepSeek-V4.1 FP8 records."""
     if not envs.VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER:
@@ -1744,6 +1756,7 @@ __all__ = [
     "has_flashinfer_dsa_indexer_sm120",
     "sm120_fused_indexer_topk_enabled",
     "sm120_fused_indexer_topk_roles",
+    "sm120_fused_indexer_topk_prefill_enabled",
     "has_flashinfer_dsv41_fp8_cache_writer",
     "dsv41_fp8_cache_writer_enabled",
     "has_flashinfer_fp8_blockscale_gemm",

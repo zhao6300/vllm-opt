@@ -32,7 +32,10 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     native_next_n_supported,
 )
-from vllm.utils.flashinfer import sm120_indexer_logits_enabled
+from vllm.utils.flashinfer import (
+    sm120_fused_indexer_topk_prefill_enabled,
+    sm120_indexer_logits_enabled,
+)
 from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
@@ -463,6 +466,14 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+
+    # Ragged SM120 fused-top-k inputs (opt-in). `cu_seqlens_q` are the chunk's
+    # per-request query boundaries; `q_causal_offsets` the uncompressed prefix
+    # each request's first chunk query sees. Both None when the mapping is not
+    # exact (ShardQ positions, DCP, PCP) or the opt-in is off.
+    compress_ratio: int = 1
+    cu_seqlens_q: torch.Tensor | None = None
+    q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -2184,6 +2195,27 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    cu_seqlens_q = None
+    q_causal_offsets = None
+    if (
+        sm120_fused_indexer_topk_prefill_enabled()
+        and positions is None
+        and pcp_plan is None
+        and dcp_world_size == 1
+    ):
+        q_lens = query_start_loc[1:] - query_start_loc[:-1]
+        prefixes = uncompressed_seq_lens[start_idx:end_idx] - q_lens
+        if num_reqs == 1:
+            # A single request, possibly a query sub-chunk: the segment is the
+            # chunk's rows and the offset is the prefix before the slice.
+            cu_seqlens_q = torch.tensor(
+                [0, output_query_len], dtype=torch.int32, device=device
+            )
+            q_causal_offsets = (prefixes[0] + qs_start).reshape(1).to(torch.int64)
+        elif qs_start == 0 and qs_stop == total_query_len:
+            cu_seqlens_q = query_start_loc.to(torch.int32)
+            q_causal_offsets = prefixes.to(torch.int64)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2209,6 +2241,9 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        compress_ratio=compress_ratio,
+        cu_seqlens_q=cu_seqlens_q,
+        q_causal_offsets=q_causal_offsets,
     )
 
 

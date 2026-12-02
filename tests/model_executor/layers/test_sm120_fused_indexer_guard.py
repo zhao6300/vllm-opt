@@ -11,10 +11,15 @@ import pytest
 import torch
 
 from vllm.model_executor.layers import sparse_attn_indexer as sai
+from vllm.v1.attention.backends.mla.indexer import (
+    DeepseekV32IndexerPrefillChunkMetadata,
+)
 
 
-def _inputs(use_fp4_cache: bool = False, **overrides) -> dict:
-    batch, next_n, heads, page_kv, pages = 2, 1, 32, 64, 8
+def _inputs(
+    use_fp4_cache: bool = False, batch: int = 2, next_n: int = 1, **overrides
+) -> dict:
+    heads, page_kv, pages = 32, 64, 8
     rows = batch * next_n
     if use_fp4_cache:
         q = torch.empty(batch, next_n, heads, 64, dtype=torch.int8)
@@ -31,7 +36,6 @@ def _inputs(use_fp4_cache: bool = False, **overrides) -> dict:
         weights=torch.empty(rows, heads, dtype=torch.float32),
         seq_lens=torch.full((batch, next_n), 100, dtype=torch.int32),
         block_table=torch.zeros(batch, pages, dtype=torch.int32),
-        max_seq_len=1 << 20,
         indices=None,
         dcp_world_size=1,
         use_fp4_cache=use_fp4_cache,
@@ -158,21 +162,26 @@ def test_role_switch_limits_which_roles_fuse(monkeypatch):
     )
 
 
-def test_consumer_context_floor(monkeypatch):
-    monkeypatch.setenv(
-        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_CONSUMER_MIN_CONTEXT",
-        "65536",
+def test_row_ceiling(monkeypatch):
+    # The fused kernel loses at large decode batches; `plain`/`consumer` fall
+    # back to the chain above the ceiling, while `source` always fuses.
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS", "64")
+    small = torch.empty(2, 2048, dtype=torch.int32)
+    large = torch.empty(72, 2048, dtype=torch.int32)
+    assert (
+        sai._sm120_fused_indexer_topk_kwargs(**_inputs(candidate_blocks=small))
+        is not None
     )
-    candidates = torch.empty(2, 2048, dtype=torch.int32)
     assert (
         sai._sm120_fused_indexer_topk_kwargs(
-            **_inputs(candidate_blocks=candidates, max_seq_len=32768)
+            **_inputs(batch=8, next_n=9, candidate_blocks=large)
         )
         is None
     )
+    assert sai._sm120_fused_indexer_topk_kwargs(**_inputs(batch=8, next_n=9)) is None
     assert (
         sai._sm120_fused_indexer_topk_kwargs(
-            **_inputs(candidate_blocks=candidates, max_seq_len=131072)
+            **_inputs(batch=8, next_n=9, candidate_blocks=large, candidate_write=True)
         )
         is not None
     )
@@ -183,3 +192,171 @@ def test_rejects_a_strided_indexer_cache():
     cache = torch.empty(8, 64, 1, 264, dtype=torch.uint8)[..., ::2]
     assert cache.shape == (8, 64, 1, 132)
     assert sai._sm120_fused_indexer_topk_kwargs(**_inputs(kv_cache=cache)) is None
+
+
+_DEFAULT = object()
+
+
+def _chunk(
+    *,
+    max_seqlen_k: int | None = None,
+    keys: int = 8192,
+    rows: int = 2048,
+    compress_ratio: int = 1,
+    cu_seqlens_q=_DEFAULT,
+    q_causal_offsets=_DEFAULT,
+) -> DeepseekV32IndexerPrefillChunkMetadata:
+    if max_seqlen_k is None:
+        max_seqlen_k = keys
+    return DeepseekV32IndexerPrefillChunkMetadata(
+        block_table=torch.zeros(1, 8, dtype=torch.int32),
+        cu_seqlen_ks=torch.zeros(rows, dtype=torch.int32),
+        cu_seqlen_ke=torch.full((rows,), 100, dtype=torch.int32),
+        cu_seq_lens=torch.tensor([0, keys], dtype=torch.int32),
+        token_to_seq=torch.zeros(keys, dtype=torch.int32),
+        total_seq_lens=keys,
+        max_seqlen_k=max_seqlen_k,
+        token_start=0,
+        token_end=rows,
+        num_reqs=1,
+        max_local_total_seq_lens=keys,
+        compress_ratio=compress_ratio,
+        cu_seqlens_q=(
+            torch.tensor([0, rows], dtype=torch.int32)
+            if cu_seqlens_q is _DEFAULT
+            else cu_seqlens_q
+        ),
+        q_causal_offsets=(
+            torch.tensor([keys - rows], dtype=torch.int64)
+            if q_causal_offsets is _DEFAULT
+            else q_causal_offsets
+        ),
+    )
+
+
+def _prefill_inputs(
+    use_fp4_cache: bool = False, rows: int = 2048, keys: int = 8192, **overrides
+) -> dict:
+    heads = 32
+    if use_fp4_cache:
+        q = torch.empty(rows, heads, 64, dtype=torch.int8)
+        q_scale = torch.empty(rows, heads, dtype=torch.int32)
+        k_quant = torch.empty(keys, 64, dtype=torch.int8)
+        k_scale = torch.empty(keys, 4, dtype=torch.uint8)
+    else:
+        q = torch.empty(rows, heads, 128, dtype=torch.float8_e4m3fn)
+        q_scale = None
+        k_quant = torch.empty(keys, 128, dtype=torch.float8_e4m3fn)
+        k_scale = torch.empty(keys, 1, dtype=torch.float32)
+    inputs = dict(
+        q=q,
+        q_scale=q_scale,
+        k_quant=k_quant,
+        k_scale=k_scale,
+        weights=torch.empty(rows, heads, dtype=torch.float32),
+        chunk=_chunk(keys=keys, rows=rows),
+        topk_indices=torch.empty(rows, 512, dtype=torch.int32),
+        use_fp4_cache=use_fp4_cache,
+        topk_tokens=512,
+        candidate_blocks=None,
+        candidate_write=False,
+    )
+    inputs.update(overrides)
+    return inputs
+
+
+@pytest.fixture(autouse=True)
+def _prefill_enabled(monkeypatch):
+    monkeypatch.setattr(sai, "sm120_fused_indexer_topk_prefill_enabled", lambda: True)
+
+
+def test_prefill_accepts_the_fp8_ragged_contract():
+    kwargs = sai._sm120_fused_indexer_topk_prefill_kwargs(**_prefill_inputs())
+    assert kwargs is not None
+    assert kwargs["top_k"] == 512
+    assert kwargs["ratio"] == 1
+    assert kwargs["k_scale"].shape == (8192,)
+    assert kwargs["k_scale"].dtype == torch.float32
+
+
+def test_prefill_accepts_the_mxfp4_ragged_contract():
+    kwargs = sai._sm120_fused_indexer_topk_prefill_kwargs(
+        **_prefill_inputs(use_fp4_cache=True)
+    )
+    assert kwargs is not None
+    assert kwargs["k_scale"].shape == (8192,)
+    assert kwargs["k_scale"].dtype == torch.int32
+
+
+def test_prefill_off_switch_returns_none(monkeypatch):
+    monkeypatch.setattr(sai, "sm120_fused_indexer_topk_prefill_enabled", lambda: False)
+    assert sai._sm120_fused_indexer_topk_prefill_kwargs(**_prefill_inputs()) is None
+
+
+def test_prefill_rejects_candidate_roles():
+    candidates = torch.empty(4, 2048, dtype=torch.int32)
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(candidate_blocks=candidates)
+        )
+        is None
+    )
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(candidate_blocks=candidates, candidate_write=True)
+        )
+        is None
+    )
+
+
+def test_prefill_rejects_short_keys():
+    chunk = _chunk(max_seqlen_k=4096, keys=8192)
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(**_prefill_inputs(chunk=chunk))
+        is None
+    )
+
+
+def test_prefill_rejects_few_rows_below_long_keys():
+    # Short chunks at 32K keys lose to the dense path; the row floor keeps them
+    # dense, while 64K+ keys bypass it.
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=1024, keys=32768)
+        )
+        is None
+    )
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=64, keys=131072)
+        )
+        is not None
+    )
+
+
+def test_prefill_rejects_missing_ragged_metadata():
+    for chunk in (
+        _chunk(cu_seqlens_q=None),
+        _chunk(q_causal_offsets=None),
+    ):
+        assert (
+            sai._sm120_fused_indexer_topk_prefill_kwargs(**_prefill_inputs(chunk=chunk))
+            is None
+        )
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"weights": torch.empty(4, 32, dtype=torch.bfloat16)},
+        {"topk_tokens": 0},
+        {"topk_tokens": 4097},
+        {"topk_indices": torch.empty(4, 1024, dtype=torch.int32)[:, :512]},
+        {"k_quant": torch.empty(8192, 128, dtype=torch.float8_e4m3fn)[:, ::2]},
+    ],
+)
+def test_prefill_rejects_unsupported_operands(override):
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(**_prefill_inputs(**override))
+        is None
+    )
