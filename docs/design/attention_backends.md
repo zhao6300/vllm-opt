@@ -320,5 +320,14 @@ safe to A/B against the default:
   JIT compile at startup), because b12x cannot prepare under CUDA graph
   capture. Its projections are TF32, so results can differ from TileLang's
   in the last bits.
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ=1` runs the DeepSeek-V4.1 output
+  projection (inverse RoPE + MXFP8 quantization, grouped WO-A, WO-B) of the
+  FlashInfer sparse-MLA layers on FlashInfer's b12x `gemm.wo_projection`
+  kernels. It takes native MXFP8 checkpoints (32x32 UE8M0 `wo_a`/`wo_b`),
+  layers without GEMM-RS and up to
+  `VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS` tokens (default 512);
+  everything else keeps the stock path. Its packing keeps one extra FP8 copy
+  of WO-A and WO-B per layer (memory the KV cache loses). Plans (exact 1..8
+  tokens, then power-of-two buckets) are prepared on the first eager call.
 
 --8<-- "gen:table-mla-v4-decode"

@@ -31,6 +31,7 @@ from vllm.models.deepseek_v41.common.ops import (
 from vllm.models.deepseek_v41.common.ops import (
     paged_cache_page_rows as _paged_cache_page_rows,
 )
+from vllm.models.deepseek_v41.nvidia.ops.b12x_wo import install_b12x_wo_packing
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
@@ -847,6 +848,7 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
+        install_b12x_wo_packing(self)
         register_dsv41_o_proj_warmup(self)
         # Per-tensor FP8 scale buffers + precomputed scalar BMM scales. Only the
         # per-tensor FP8 cache path consumes these; bf16 reads ``self.scale``.
@@ -1338,6 +1340,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
+        install_b12x_wo_packing(self)
         # Per-tensor FP8 cache path scales.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:
             return

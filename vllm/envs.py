@@ -73,6 +73,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
+    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
@@ -1338,6 +1340,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets from 16 up to it, all prepared on first use).
     "VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS", "8192")
+    ),
+    # Opt-in SM12x WO projection: run the DeepSeek-V4.1 inverse RoPE, WO-A and
+    # WO-B on FlashInfer's b12x `gemm.wo_projection` kernels. Needs native
+    # MXFP8 (32x32) wo_a/wo_b weights and keeps one extra FP8 copy of them per
+    # layer; batches above ..._B12X_WO_PROJ_MAX_TOKENS and GEMM-RS layers keep
+    # the stock path.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ", "0"))
+    ),
+    # Largest token count the b12x WO projection takes (exact plans 1..8 and
+    # dynamic power-of-two buckets up to it, all prepared on first use).
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "512")
     ),
     # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
     # short-context top-k fast path in steps that carry decode rows (default
