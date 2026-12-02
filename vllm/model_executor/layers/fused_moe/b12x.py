@@ -3,11 +3,12 @@
 """b12x modular tensor-parallel fused MoE backend.
 
 With `VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE=1` the same experts class also
-serves expert parallelism over the `allgather_reducescatter` all2all backend
-through b12x `moe.ep_moe` (W4A16 only): the all-gather hands every EP rank
-the same BF16 tokens and global top-k, `moe.ep_moe` computes this rank's
-weighted partial sum over its local experts (non-local routes contribute
-zero), and the reduce-scatter of the naive DP/EP finalize sums the partials.
+serves expert parallelism through b12x `moe.ep_moe` (W4A16 only), wherever
+every EP rank sees the same BF16 tokens and global top-k: EP over DP with the
+`allgather_reducescatter` backend (summed by its reduce-scatter) and EP over a
+TP group without all2all kernels (summed by the MoE all-reduce). `moe.ep_moe`
+computes this rank's weighted partial sum over its local experts (non-local
+routes contribute zero).
 Without the switch nothing here changes: EP configs are rejected as before.
 """
 
@@ -68,14 +69,27 @@ _EP_MIN_BUCKET = 16
 
 
 def b12x_ep_moe_requested(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-    """Whether the opt-in b12x EP MoE applies to this parallel config."""
-    return (
+    """Whether the opt-in b12x EP MoE applies to this parallel config.
+
+    Both EP layouts it takes hand every EP rank the same BF16 tokens and
+    global top-k and sum the rank-local partials afterwards:
+
+    - EP over DP (or SP) with `--all2all-backend allgather_reducescatter`:
+      the naive DP/EP all-gather, then its reduce-scatter;
+    - EP over a TP group without all2all kernels (DP 1): the no-DP/EP
+      prepare/finalize on the replicated tokens, then the MoE runner's
+      all-reduce (or the mHC boundary's fused all-reduce).
+    """
+    if not (
         bool(envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE)
         and moe_parallel_config.use_ep
         and moe_parallel_config.ep_size > 1
-        and moe_parallel_config.use_ag_rs_all2all_kernels
         and not moe_parallel_config.enable_eplb
-    )
+    ):
+        return False
+    if moe_parallel_config.use_all2all_kernels:
+        return moe_parallel_config.use_ag_rs_all2all_kernels
+    return not moe_parallel_config.use_passthrough_all2all
 
 
 def _ep_max_tokens() -> int:

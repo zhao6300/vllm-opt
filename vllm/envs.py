@@ -1371,10 +1371,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
     ),
-    # Opt-in SM12x expert-parallel MoE: with EP over the
-    # allgather_reducescatter backend (no EPLB), select the b12x W4A16 MXFP4
-    # experts and run them through b12x `moe.ep_moe` (replicated BF16 tokens,
-    # rank-local partial sums; the reduce-scatter sums them). It is tried
+    # Opt-in SM12x expert-parallel MoE: with EP (no EPLB) over DP with the
+    # allgather_reducescatter backend, or over a TP group without all2all
+    # kernels, select the b12x W4A16 MXFP4 experts and run them through b12x
+    # `moe.ep_moe` (replicated BF16 tokens, rank-local partial sums; the
+    # reduce-scatter or all-reduce sums them). It is tried
     # first under moe_backend=auto and is the only b12x variant under
     # moe_backend=b12x; unsupported configs fall through to the usual list.
     "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE": lambda: bool(
