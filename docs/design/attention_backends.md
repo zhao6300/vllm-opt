@@ -341,5 +341,19 @@ safe to A/B against the default:
   (default 1024, sizes the IPC staging); uneven eager steps keep NCCL. It is
   ignored when `VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE` is set. The channel is set
   up on the first eligible eager step (2, 4 or 8 ranks).
+- `VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE=1` runs the DeepSeek-V4/V4.1 MXFP4
+  routed experts under expert parallelism with `--all2all-backend
+  allgather_reducescatter` (no EPLB) on b12x `moe.ep_moe`: the all-gather
+  gives every EP rank the same BF16 tokens and global top-k, each rank
+  computes the weighted partial sum of its local experts (W4A16: FP4 weights,
+  BF16 activations), and the reduce-scatter sums the partials (it combines
+  with `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS`). Under `moe_backend=auto`
+  the b12x W4A16 backend is tried before the usual list (DeepGEMM MXFP4,
+  Marlin, ...), and under `moe_backend=b12x` it is the only variant; a config
+  it does not support falls through. Dispatch then carries BF16 tokens
+  (W4A16 does not quantize activations). Plans (exact 1..8 tokens, then
+  power-of-two buckets up to `VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS`,
+  default 8192, larger batches in chunks) are prepared per layer by the b12x
+  warmup or the first eager step.
 
 --8<-- "gen:table-mla-v4-decode"

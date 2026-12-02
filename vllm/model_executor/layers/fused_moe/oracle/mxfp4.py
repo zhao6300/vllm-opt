@@ -809,8 +809,16 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
     runner_backend = config.moe_backend
+    # Opt-in b12x replicated-input EP (W4A16 only); off leaves selection as is.
+    b12x_ep = False
+    if envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE:
+        from vllm.model_executor.layers.fused_moe.b12x import b12x_ep_moe_requested
+
+        b12x_ep = b12x_ep_moe_requested(config.moe_parallel_config)
     if runner_backend != "auto":
-        if runner_backend == "b12x":
+        if runner_backend == "b12x" and b12x_ep:
+            requested_backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
+        elif runner_backend == "b12x":
             requested_backends = _get_requested_backends(runner_backend, None)
         else:
             # Try every variant of the alias in priority order. Narrowing to
@@ -848,6 +856,9 @@ def select_deepseek_v4_mxfp4_moe_backend(
         ]
     else:
         priority_backends = _get_priority_backends()
+
+    if b12x_ep:
+        priority_backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16, *priority_backends]
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)

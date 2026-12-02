@@ -77,6 +77,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS: int = 8192
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
@@ -1368,6 +1370,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its IPC staging buffers.
     "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x expert-parallel MoE: with EP over the
+    # allgather_reducescatter backend (no EPLB), select the b12x W4A16 MXFP4
+    # experts and run them through b12x `moe.ep_moe` (replicated BF16 tokens,
+    # rank-local partial sums; the reduce-scatter sums them). It is tried
+    # first under moe_backend=auto and is the only b12x variant under
+    # moe_backend=b12x; unsupported configs fall through to the usual list.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE", "0"))
+    ),
+    # Largest gathered token count one b12x EP MoE launch takes (exact plans
+    # 1..8, power-of-two buckets up to it); larger batches run in chunks.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS", "8192")
     ),
     # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
     # short-context top-k fast path in steps that carry decode rows (default
