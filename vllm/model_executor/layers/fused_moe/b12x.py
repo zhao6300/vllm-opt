@@ -115,6 +115,50 @@ def _ep_bucket(tokens: int) -> int:
     raise AssertionError("token chunk exceeds the b12x EP MoE cap")
 
 
+# b12x 0.7.6 `moe.ep_moe` re-plans the weights from `plan.w4a16_weight_layout`,
+# a kernel layout name ("packed", ...), but passes it as `w4a16_layout`, which
+# takes a `PreparedWeightLayout` value ("mma_packed", ...), so every W4A16
+# preparation fails with "'packed' is not a valid PreparedWeightLayout".
+_EP_KERNEL_TO_PREPARED_LAYOUT = {
+    "packed": "mma_packed",
+    "modelopt": "source_native",
+    "trellis_t256": "trellis_native",
+    "iq2_xs": "iq2_xs_compact",
+    "iq2_xxs": "iq2_xxs_compact",
+    "q8_0": "q8_0_compact",
+}
+
+
+def _fix_b12x_ep_moe_layout() -> None:
+    """Translate the layout name for b12x builds that have that bug; a b12x
+    that accepts the kernel name as is stays untouched."""
+    preparation = importlib.import_module("b12x.moe.ep_moe._preparation")
+    original = preparation._prepared_metadata
+    if getattr(original, "_vllm_layout_fix", False):
+        return
+    from b12x.moe._shared.execution import PreparedWeightLayout
+
+    try:
+        PreparedWeightLayout("packed")
+        return
+    except ValueError:
+        pass
+
+    def prepared_metadata(weight_payload):
+        args = dict(weight_payload)
+        layout = args.get("w4a16_layout")
+        if isinstance(layout, str):
+            args["w4a16_layout"] = _EP_KERNEL_TO_PREPARED_LAYOUT.get(layout, layout)
+        return original(args)
+
+    prepared_metadata._vllm_layout_fix = True  # type: ignore[attr-defined]
+    preparation._prepared_metadata = prepared_metadata
+    logger.info_once(
+        "b12x EP MoE: translating moe.ep_moe W4A16 weight layout names "
+        "(b12x passes kernel layout names as PreparedWeightLayout)."
+    )
+
+
 @dataclass
 class _B12xEpPlans:
     """One layer's prepared `moe.ep_moe` plans and its frozen expert map."""
@@ -841,6 +885,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
                 "b12x EP MoE plans must be prepared before CUDA graph capture"
             )
         ep_moe = importlib.import_module("b12x.moe.ep_moe")
+        _fix_b12x_ep_moe_layout()
         from b12x.preparation import FrozenMapping, require_prepared
 
         prepared = self._prepared()
