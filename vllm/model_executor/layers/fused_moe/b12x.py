@@ -350,7 +350,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
         self._apply_router_weight_on_input = False
         # Opt-in replicated-input EP (VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE).
-        self._ep_moe = b12x_ep_moe_requested(moe_config.moe_parallel_config)
+        self._ep_moe = bool(
+            envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
+        ) and b12x_ep_moe_requested(moe_config.moe_parallel_config)
         self._ep_plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
         if self._ep_moe and (self._quant_mode != "w4a16" or csf_scales):
             raise ValueError(
