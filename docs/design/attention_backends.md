@@ -368,5 +368,15 @@ safe to A/B against the default:
   inside the scope). It takes precedence over
   `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, FlashInfer's separate PCIe IPC
   all-reduce, when both are set; its reduction order is not fixed.
+- `VLLM_ALLREDUCE_USE_B12X_PCIE_DMA=1` sends prefill-size TP all-reduces
+  (`VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES` 1 MiB to `..._MAX_BYTES` 64 MiB by
+  default) through FlashInfer's b12x copy-engine ring all-reduce
+  (reduce-scatter + all-gather over CUDA-IPC peer copies, the SMs only
+  synchronize and reduce; lossless BF16/FP16). It serves eager steps (through
+  b12x's pre-captured power-of-two rings, prepared on the first eager call)
+  and CUDA graphs alike, after the b12x oneshot all-reduce in the dispatch
+  order. Memory: an IPC ring scratch of `2 * (TP - 1) / TP * MAX_BYTES` plus
+  `2 * MAX_BYTES` of eager replay buffers per GPU (about 224 MiB at TP4 and
+  64 MiB).
 
 --8<-- "gen:table-mla-v4-decode"

@@ -355,6 +355,9 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_ALLREDUCE_USE_B12X_PCIE: bool = False
     VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 1048576
+    VLLM_ALLREDUCE_USE_B12X_PCIE_DMA: bool = False
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 1048576
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 67108864
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -2617,6 +2620,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # IPC staging buffers.
     "VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES": lambda: int(
         os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "1048576")
+    ),
+    # Opt-in SM12x TP all-reduce over PCIe for prefill sizes: FlashInfer's
+    # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node,
+    # lossless BF16/FP16) for contiguous all-reduces of
+    # VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES..._MAX_BYTES. Checked after the
+    # b12x oneshot all-reduce and before the other backends.
+    "VLLM_ALLREDUCE_USE_B12X_PCIE_DMA": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE_DMA", "0"))
+    ),
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES", "1048576")
+    ),
+    # Also sizes the IPC ring scratch (2 * (TP - 1) / TP of it) and the eager
+    # replay buffers (twice it).
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "67108864")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
