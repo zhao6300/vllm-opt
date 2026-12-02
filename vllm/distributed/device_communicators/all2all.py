@@ -97,6 +97,18 @@ def _gather_rows(
     tensors cost N x world_size broadcasts unpacked against world_size packed.
     """
     rows = tensors[0].shape[0]
+    if rows > 0 and envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG:
+        # SM12x opt-in; equal shards only, None keeps the paths below.
+        from .b12x_pcie_twoshot import gather_rows
+
+        gathered = gather_rows(
+            dist_group,
+            tensors,
+            sizes,
+            envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS,
+        )
+        if gathered is not None:
+            return gathered
     if (
         rows > 0
         and envs.VLLM_MOE_AG_RS_PACKED_DISPATCH

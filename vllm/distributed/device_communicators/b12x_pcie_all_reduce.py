@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Opt-in b12x PCIe all-reduce for tensor parallelism on SM12x boxes.
+"""Opt-in b12x PCIe all-reduces for tensor parallelism on SM12x boxes.
+
+`B12xPcieAllReduce` (oneshot, small messages) is described below;
+`B12xPcieDmaAllReduce` (copy-engine ring, prefill sizes) at its class.
 
 `VLLM_ALLREDUCE_USE_B12X_PCIE=1` routes small TP all-reduces through
 FlashInfer's embedded b12x `comm.pcie.AllReduce` (the all-peer oneshot
@@ -242,5 +245,169 @@ class B12xPcieAllReduce:
         runtime, self._runtime = self._runtime, None
         self.disabled = True
         self._plans.clear()
+        if runtime is not None:
+            runtime.close()
+
+
+_DMA_SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
+
+
+class B12xPcieDmaAllReduce:
+    """vLLM lifecycle wrapper for b12x's PCIe copy-engine ring all-reduce.
+
+    `VLLM_ALLREDUCE_USE_B12X_PCIE_DMA=1` sends TP all-reduces of
+    `VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES` up to `..._MAX_BYTES` (prefill
+    sizes) through `comm.pcie.DmaAllReduce`: a reduce-scatter + all-gather
+    ring whose data plane is copy-engine peer copies, with the SMs only
+    synchronizing and reducing. Lossless BF16/FP16 wire (b12x's compressed
+    wire modes are not used). b12x compiles its launchers per world size and
+    wire mode only, so one plan serves every shape and CUDA graphs capture it
+    directly. Eager calls replay b12x's pre-captured power-of-two rings,
+    prepared on the first eager call.
+    """
+
+    def __init__(self, group: ProcessGroup, device: int | str | torch.device):
+        self.disabled = True
+        self.group = group
+        self.device = torch.device(device)
+        self.world_size = dist.get_world_size(group)
+        alignment = self.world_size * 8 * 2
+        self.max_bytes = envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES
+        self.max_bytes -= self.max_bytes % alignment
+        self.min_bytes = max(1, envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES)
+        self._runtime: Any = None
+        self._plan: Any = None
+        self._replays: dict[torch.dtype, bool] = {}
+        self._eager_stream: torch.cuda.Stream | None = None
+
+        if not current_platform.is_cuda() or not (
+            current_platform.is_device_capability_family(120)
+        ):
+            logger.warning_once(
+                "VLLM_ALLREDUCE_USE_B12X_PCIE_DMA is set but the device is not "
+                "SM12x; keeping the other all-reduce backends."
+            )
+            return
+        if self.world_size not in _DMA_SUPPORTED_WORLD_SIZES:
+            logger.warning_once(
+                "b12x PCIe DMA all-reduce does not support world_size=%d; keeping "
+                "the other all-reduce backends.",
+                self.world_size,
+            )
+            return
+        if self.max_bytes < self.min_bytes:
+            logger.warning_once(
+                "b12x PCIe DMA all-reduce max_bytes=%d is below min_bytes=%d; "
+                "keeping the other all-reduce backends.",
+                self.max_bytes,
+                self.min_bytes,
+            )
+            return
+        from vllm.distributed.parallel_state import in_the_same_node_as
+
+        if not all(in_the_same_node_as(group, source_rank=0)):
+            logger.warning_once(
+                "b12x PCIe DMA all-reduce needs every rank on one node; keeping "
+                "the other all-reduce backends."
+            )
+            return
+
+        runtime = None
+        error: Exception | None = None
+        try:
+            from b12x.comm import pcie
+            from b12x.comm.pcie._dma_preparation import query_from_metadata
+            from b12x.preparation import require_prepared
+
+            if not pcie.is_supported(self.device):
+                raise RuntimeError("b12x comm.pcie reports unsupported")
+            # fp8="0": lossless wire regardless of B12X_PCIE_DMA_FP8.
+            runtime = pcie.DmaAllReduce(
+                exchange_group=group,
+                device=self.device,
+                max_bytes=self.max_bytes,
+                fp8="0",
+            )
+            elements = self.max_bytes // torch.bfloat16.itemsize
+            query = query_from_metadata(
+                runtime, shape=(elements,), dtype=torch.bfloat16
+            )
+            plan = pcie.plan(query, runtime=runtime)
+            state = require_prepared(plan, "comm.pcie", self.device)
+            # Load the kernels now rather than inside a later CUDA capture.
+            runtime._prime_prepared(state)
+            self._plan = plan
+        except Exception as e:  # noqa: BLE001 - agree below, then fall back
+            error = e
+        if not _agree(group, error is None):
+            logger.warning(
+                "b12x PCIe DMA all-reduce setup failed on %s; keeping the other "
+                "all-reduce backends: %s",
+                "this rank" if error is not None else "a peer rank",
+                error,
+            )
+            if runtime is not None:
+                try:
+                    runtime.close()
+                except Exception:  # noqa: BLE001
+                    logger.debug("b12x PCIe DMA close failed", exc_info=True)
+            self._plan = None
+            return
+        self._runtime = runtime
+        self.disabled = False
+        logger.info_once(
+            "Initialized b12x PCIe DMA all-reduce for TP%d (%d to %d bytes per call).",
+            self.world_size,
+            self.min_bytes,
+            self.max_bytes,
+        )
+
+    def should_use(self, inp: torch.Tensor) -> bool:
+        if self.disabled or not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
+            return False
+        if not inp.is_contiguous() or inp.numel() % (self.world_size * 8):
+            return False
+        nbytes = inp.numel() * inp.element_size()
+        if not self.min_bytes <= nbytes <= self.max_bytes:
+            return False
+        if not torch.cuda.is_current_stream_capturing():
+            # One ordered channel: other eager streams keep NCCL.
+            stream = torch.cuda.current_stream(self.device)
+            if self._eager_stream is not None and stream != self._eager_stream:
+                return False
+        return True
+
+    def _maybe_prepare_replay(self, dtype: torch.dtype) -> None:
+        """Pre-capture b12x's eager replay rings for `dtype`, collectively."""
+        if dtype in self._replays:
+            return
+        error: Exception | None = None
+        try:
+            self._runtime.prepare_eager_replay(dtype)
+        except Exception as e:  # noqa: BLE001 - eager calls still run unreplayed
+            error = e
+        ok = _agree(self.group, error is None)
+        self._replays[dtype] = ok
+        if not ok:
+            logger.warning_once(
+                "b12x PCIe DMA eager replay for %s is unavailable (%s); eager "
+                "all-reduces launch the ring directly: %s",
+                dtype,
+                "this rank" if error is not None else "a peer rank",
+                error,
+            )
+
+    def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
+        if not torch.cuda.is_current_stream_capturing():
+            if self._eager_stream is None:
+                self._eager_stream = torch.cuda.current_stream(self.device)
+            self._maybe_prepare_replay(inp.dtype)
+        out = torch.empty_like(inp)
+        return self._runtime.all_reduce(inp, plan=self._plan, out=out)
+
+    def destroy(self) -> None:
+        runtime, self._runtime = self._runtime, None
+        self.disabled = True
+        self._plan = None
         if runtime is not None:
             runtime.close()

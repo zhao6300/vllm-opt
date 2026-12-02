@@ -80,6 +80,10 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS: int = 1024
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS: int = 8192
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
@@ -358,6 +362,9 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_ALLREDUCE_USE_B12X_PCIE: bool = False
     VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 1048576
+    VLLM_ALLREDUCE_USE_B12X_PCIE_DMA: bool = False
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 1048576
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 67108864
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -1401,6 +1408,27 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # its IPC staging buffers.
     "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x MoE dispatch over PCIe: the allgather_reducescatter
+    # backend's dispatch all-gather on b12x's BF16 two-shot all-gather (a
+    # verbatim 16-byte copy, so any packed dtype is exact; 4 ranks only) when
+    # every rank holds the same token count, at most ..._AG_MAX_TOKENS.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG", "0"))
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x sequence-parallel collectives over PCIe: `bf16` (TP4; exact
+    # all-gather, FP32-accumulated reduce-scatter) or `fp8` (TP2/4/8; per-token
+    # FP8 transport, lossy) for the TP group's custom all-gather and
+    # reduce-scatter (sp_all_gather / sp_reduce_scatter). Empty keeps the rest.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP", ""
+    ),
+    # Largest per-rank token count of those collectives; sizes their staging.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS", "1024")
     ),
     # Opt-in SM12x expert-parallel MoE: with EP (no EPLB) over DP with the
     # allgather_reducescatter backend, or over a TP group without all2all
@@ -2646,6 +2674,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # IPC staging buffers.
     "VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES": lambda: int(
         os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "1048576")
+    ),
+    # Opt-in SM12x TP all-reduce over PCIe for prefill sizes: FlashInfer's
+    # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node,
+    # lossless BF16/FP16) for contiguous all-reduces of
+    # VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES..._MAX_BYTES. Checked after the
+    # b12x oneshot all-reduce and before the other backends.
+    "VLLM_ALLREDUCE_USE_B12X_PCIE_DMA": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE_DMA", "0"))
+    ),
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES", "1048576")
+    ),
+    # Also sizes the IPC ring scratch (2 * (TP - 1) / TP of it) and the eager
+    # replay buffers (twice it).
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "67108864")
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
