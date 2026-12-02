@@ -21,7 +21,7 @@ share (the DP chunk sizes, the hidden size, capture state), because a rank
 taking a different collective than its peers would hang them.
 """
 
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from functools import cache
 from typing import Any
@@ -166,10 +166,8 @@ def _create_channel(
         error,
     )
     if channel is not None:
-        try:
+        with suppress(Exception):
             channel.runtime.close()
-        except Exception:  # noqa: BLE001
-            pass
     return None
 
 
