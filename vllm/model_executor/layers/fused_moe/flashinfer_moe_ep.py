@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import importlib.util
 import os
 import sys
 from dataclasses import dataclass
@@ -239,6 +240,16 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("EPLB on SM107")
     elif is_sm120_moe_ep_device() and vllm_config.parallel_config.enable_eplb:
         unsupported.append("EPLB on SM120")
+    if (
+        is_sm120_moe_ep_device()
+        and spec.kernel == "cutedsl"
+        and importlib.util.find_spec("nvshmem") is None
+    ):
+        # The SM120 CuTeDSL megakernel bootstraps NVSHMEM through nvshmem4py.
+        unsupported.append(
+            "SM120 without the nvshmem4py package (pip install nvshmem4py-cu13, "
+            "or nvshmem4py-cu12 to match a CUDA 12 torch)"
+        )
     return tuple(unsupported)
 
 
