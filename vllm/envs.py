@@ -112,6 +112,9 @@ if TYPE_CHECKING:
     VLLM_PREFILL_TARGET_DECODE_MS: float = 0.0
     VLLM_PREFILL_TPOT_TARGET_MS: float = 0.0
     VLLM_PREFILL_FILL_MIN_TOKENS: int = 0
+    VLLM_PREFILL_COMPUTE_SHARE: str = ""
+    VLLM_PREFILL_COMPUTE_HALF_LIFE: str = ""
+    VLLM_PREFILL_COMPUTE_DECODE_MS: str = ""
     VLLM_DP_EAGER_PAD_TOKENS: int = 0
     VLLM_XPU_PP_MICROBATCH: bool = True
     VLLM_PP_NUM_MICROBATCHES: int = 0
@@ -365,6 +368,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_B12X_PCIE_DMA: bool = False
     VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 1048576
     VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 67108864
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -1627,6 +1631,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_PREFILL_TPOT_TARGET_MS": lambda: float(
         os.getenv("VLLM_PREFILL_TPOT_TARGET_MS", "0")
     ),
+    # Adaptive compute fairness between local prefill and decode. The value is
+    # the target fraction of contended model-execution time for prefill:
+    # "auto", a number strictly between 0 and 1, or off/empty for the default
+    # scheduler behavior. The matching CLI flag is --prefill-compute-share and
+    # wins over this value when both are set.
+    "VLLM_PREFILL_COMPUTE_SHARE": lambda: os.getenv("VLLM_PREFILL_COMPUTE_SHARE", ""),
+    # Response half-life of the automatic share: "smooth" (2 s), "responsive"
+    # (0.5 s), or a positive number of seconds. Only valid with share "auto".
+    "VLLM_PREFILL_COMPUTE_HALF_LIFE": lambda: os.getenv(
+        "VLLM_PREFILL_COMPUTE_HALF_LIFE", ""
+    ),
+    # Decode step interval, in milliseconds, above which the share is
+    # enforced. 0 (the default) always enforces it. The interval is measured
+    # between decode completions while decode stays runnable, so prefill-only
+    # idle time does not count as decode latency.
+    "VLLM_PREFILL_COMPUTE_DECODE_MS": lambda: os.getenv(
+        "VLLM_PREFILL_COMPUTE_DECODE_MS", ""
+    ),
     # Data parallel, V2 model runner: run a step eager instead of on a
     # PIECEWISE CUDA graph when the graph would pad at least this many rows
     # over the whole DP group. A graph pads every rank to the largest rank's
@@ -2676,10 +2698,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "1048576")
     ),
     # Opt-in SM12x TP all-reduce over PCIe for prefill sizes: FlashInfer's
-    # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node,
-    # lossless BF16/FP16) for contiguous all-reduces of
+    # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node) for
+    # contiguous all-reduces of
     # VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES..._MAX_BYTES. Checked after the
-    # b12x oneshot all-reduce and before the other backends.
+    # b12x oneshot all-reduce and before the other backends. The wire is
+    # lossless BF16/FP16 unless a compressed mode is selected below.
     "VLLM_ALLREDUCE_USE_B12X_PCIE_DMA": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE_DMA", "0"))
     ),
@@ -2690,6 +2713,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # replay buffers (twice it).
     "VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES": lambda: int(
         os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "67108864")
+    ),
+    # Compressed wire mode for the b12x DMA all-reduce: "off" (default,
+    # lossless BF16/FP16), "ag", "ring", "a2a", "i8", "i8_ring", "i8_a2a",
+    # "mx", "mx_ring", or "mx_a2a". The i8/mx modes are lossy and only apply
+    # to BF16 all-reduces whose per-rank shard is a multiple of 128 elements;
+    # other calls keep the lossless path. When unset, b12x's own
+    # B12X_PCIE_DMA_FP8 is honored, and an empty value keeps the lossless
+    # wire. The CLI has no flag for this: it is an environment-only switch.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8": lambda: os.getenv(
+        "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8", ""
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

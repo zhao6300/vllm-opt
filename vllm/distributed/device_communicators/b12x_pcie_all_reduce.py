@@ -23,6 +23,7 @@ order of capture scopes, agreed preparation results), because a rank that
 takes a different collective than its peers would hang them.
 """
 
+import os
 from contextlib import contextmanager
 from typing import Any
 
@@ -39,6 +40,19 @@ logger = init_logger(__name__)
 _SUPPORTED_WORLD_SIZES = (2, 4, 6, 8)
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
 _EAGER_CHANNEL = "vllm_eager"
+
+
+def _dma_wire_mode() -> str:
+    """Resolve the DMA wire mode, defaulting to the lossless BF16/FP16 wire.
+
+    The vLLM variable wins over b12x's own `B12X_PCIE_DMA_FP8`; an empty value
+    keeps the lossless wire. b12x validates the mode and raises for an
+    unrecognized one, which the setup below reports and falls back from.
+    """
+    raw = envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8.strip()
+    if not raw:
+        raw = os.getenv("B12X_PCIE_DMA_FP8", "").strip()
+    return raw or "0"
 
 
 def _agree(group: ProcessGroup, ok: bool) -> bool:
@@ -259,11 +273,14 @@ class B12xPcieDmaAllReduce:
     `VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES` up to `..._MAX_BYTES` (prefill
     sizes) through `comm.pcie.DmaAllReduce`: a reduce-scatter + all-gather
     ring whose data plane is copy-engine peer copies, with the SMs only
-    synchronizing and reducing. Lossless BF16/FP16 wire (b12x's compressed
-    wire modes are not used). b12x compiles its launchers per world size and
-    wire mode only, so one plan serves every shape and CUDA graphs capture it
-    directly. Eager calls replay b12x's pre-captured power-of-two rings,
-    prepared on the first eager call.
+    synchronizing and reducing. The wire is lossless BF16/FP16 by default;
+    `VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8` (or b12x's `B12X_PCIE_DMA_FP8`) selects
+    a compressed mode (`i8_ring`, `i8_a2a`, `mx_ring`, ...), which is lossy
+    and applies only to BF16 calls whose per-rank shard is a multiple of 128
+    elements. b12x compiles its launchers per world size and wire mode only,
+    so one plan serves every shape and CUDA graphs capture it directly. Eager
+    calls replay b12x's pre-captured power-of-two rings, prepared on the first
+    eager call.
     """
 
     def __init__(self, group: ProcessGroup, device: int | str | torch.device):
@@ -271,6 +288,7 @@ class B12xPcieDmaAllReduce:
         self.group = group
         self.device = torch.device(device)
         self.world_size = dist.get_world_size(group)
+        self.wire_mode = _dma_wire_mode()
         alignment = self.world_size * 8 * 2
         self.max_bytes = envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES
         self.max_bytes -= self.max_bytes % alignment
@@ -321,12 +339,11 @@ class B12xPcieDmaAllReduce:
 
             if not pcie.is_supported(self.device):
                 raise RuntimeError("b12x comm.pcie reports unsupported")
-            # fp8="0": lossless wire regardless of B12X_PCIE_DMA_FP8.
             runtime = pcie.DmaAllReduce(
                 exchange_group=group,
                 device=self.device,
                 max_bytes=self.max_bytes,
-                fp8="0",
+                fp8=self.wire_mode,
             )
             elements = self.max_bytes // torch.bfloat16.itemsize
             query = query_from_metadata(
@@ -356,10 +373,12 @@ class B12xPcieDmaAllReduce:
         self._runtime = runtime
         self.disabled = False
         logger.info_once(
-            "Initialized b12x PCIe DMA all-reduce for TP%d (%d to %d bytes per call).",
+            "Initialized b12x PCIe DMA all-reduce for TP%d (%d to %d bytes per "
+            "call, wire mode %s).",
             self.world_size,
             self.min_bytes,
             self.max_bytes,
+            self.wire_mode,
         )
 
     def should_use(self, inp: torch.Tensor) -> bool:

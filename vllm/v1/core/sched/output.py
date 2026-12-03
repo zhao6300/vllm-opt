@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
+from vllm.v1.core.sched.compute_fairness import ComputeServiceClass
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
 
 if TYPE_CHECKING:
@@ -352,6 +353,14 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # Explicit model-execution class used by adaptive compute fairness.
+    # None identifies a transfer-only or otherwise empty model step.
+    compute_service_class: ComputeServiceClass | None = None
+    # Whether the engine core should time this step's execution.
+    compute_timing_enabled: bool = False
+    compute_contention: bool = False
+    compute_service_tokens: int = 0
 
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.

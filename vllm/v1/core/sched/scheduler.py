@@ -48,6 +48,10 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.compute_fairness import (
+    ComputeServiceClass,
+    PrefillComputeShareController,
+)
 from vllm.v1.core.sched.cost_fit import StepCostFitter, StepSample
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -444,6 +448,24 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # Adaptive compute fairness between local prefill and decode. Off
+        # unless --prefill-compute-share (or VLLM_PREFILL_COMPUTE_SHARE) is set.
+        prefill_compute_share = self.scheduler_config.prefill_compute_share
+        self.compute_share_controller = (
+            PrefillComputeShareController(
+                prefill_compute_share,
+                self.scheduler_config.prefill_compute_half_life,
+                decode_threshold_seconds=(
+                    self.scheduler_config.prefill_compute_decode_ms or 0.0
+                )
+                / 1000.0,
+            )
+            if prefill_compute_share is not None
+            else None
+        )
+        self.prefill_fairness_max_tokens = (
+            self.scheduler_config.max_num_prefill_tokens_per_step or None
+        )
         # Optional decode latency target (VLLM_PREFILL_FILL_TARGET with
         # VLLM_PREFILL_TPOT_TARGET_MS): while requests decode, a step's prefill
         # chunk keeps their step-to-step interval within it; otherwise a step
@@ -848,6 +870,78 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    @staticmethod
+    def _request_has_local_prefill(request: Request) -> bool:
+        """Whether a request still needs model compute for its input."""
+        return request.is_prefill_chunk or (
+            request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and request.num_computed_tokens < request.num_tokens - 1
+        )
+
+    def _request_is_runnable_decode(
+        self, request: Request, *, scheduling_step: int | None = None
+    ) -> bool:
+        """Whether a running request contributes to the decode reservoir."""
+        scheduling_step = (
+            self.current_step if scheduling_step is None else scheduling_step
+        )
+        return (
+            request.num_computed_tokens >= request.num_prompt_tokens
+            and request not in self._inflight_prefills
+            and scheduling_step >= request.next_decode_eligible_step
+        )
+
+    def _has_pending_local_prefill(self) -> bool:
+        return any(
+            self._request_has_local_prefill(request)
+            for request in (*self.running, *self.waiting, *self.deferred_waiting)
+        )
+
+    def _local_prefill_pressure(self, now: float) -> tuple[float, int]:
+        """Estimate user-visible local-prefill slowdown and queued work."""
+        controller = self.compute_share_controller
+        if controller is None:
+            return 1.0, 0
+
+        seconds_per_token = controller.prefill_seconds_per_token
+        quantum_seconds = controller.last_prefill_seconds or 0.0
+        pressure = 1.0
+        backlog_tokens = 0
+        for request in (*self.running, *self.waiting, *self.deferred_waiting):
+            if not self._request_has_local_prefill(request):
+                continue
+            remaining_tokens = max(
+                request.num_tokens - 1 - request.num_computed_tokens, 0
+            )
+            backlog_tokens += remaining_tokens
+            if seconds_per_token is None or remaining_tokens == 0:
+                continue
+            expected_seconds = max(
+                remaining_tokens * seconds_per_token, quantum_seconds
+            )
+            if expected_seconds > 0.0:
+                age_seconds = max(now - request.arrival_time, 0.0)
+                pressure = max(pressure, 1.0 + age_seconds / expected_seconds)
+        return pressure, backlog_tokens
+
+    def record_compute_time(
+        self,
+        service_class: ComputeServiceClass,
+        elapsed_seconds: float,
+        *,
+        contended: bool,
+        scheduled_tokens: int = 0,
+    ) -> None:
+        """Apply execution feedback for adaptive prefill compute sharing."""
+        if self.compute_share_controller is None or not contended:
+            return
+        self.compute_share_controller.record(
+            service_class,
+            elapsed_seconds,
+            contended=True,
+            scheduled_tokens=scheduled_tokens,
+        )
+
     def _prefill_token_cap(self) -> int | None:
         """Most prefill tokens this step may carry, or None for no extra cap."""
         return self._time_budget_prefill_cap()
@@ -1064,11 +1158,40 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
 
+        # Adaptive compute fairness: while both classes can run, pick the one
+        # whose weighted virtual runtime is behind and defer the other.
+        has_eligible_decode = any(
+            self._request_is_runnable_decode(request) for request in self.running
+        )
+        has_prefill_candidate = (
+            self._pause_state != PauseState.PAUSED_ALL
+            and self._has_pending_local_prefill()
+        )
+        selected_compute_class: ComputeServiceClass | None = None
+        compute_contention = False
+        compute_contention_started = False
+        compute_share_active = False
+        if self.compute_share_controller is not None:
+            # Keep measuring both classes even while the threshold gate is
+            # closed, so a later slow decode can open it. Only the selection,
+            # and therefore prefill deferral, is gated.
+            compute_contention = has_eligible_decode and has_prefill_candidate
+            compute_share_active = self.compute_share_controller.share_active()
+            if compute_share_active:
+                prior_contention = self.compute_share_controller.contention_active
+                selected_compute_class = self.compute_share_controller.select(
+                    decode_runnable=has_eligible_decode,
+                    prefill_runnable=has_prefill_candidate,
+                )
+                compute_contention_started = compute_contention and not prior_contention
+
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
         # all prefill compute unless saturated.
         defer_prefills = (
             throttle_prefills and not self.prefill_capacity_bound
         ) and any(not r.is_prefill_chunk for r in self.running)
+        if selected_compute_class == "decode" and compute_contention:
+            defer_prefills = True
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
@@ -1089,6 +1212,20 @@ class Scheduler(SchedulerInterface):
 
         # Prefill tokens this step may still take (None: no extra cap).
         prefill_left = self._prefill_token_cap()
+        if (
+            selected_compute_class == "prefill"
+            and compute_contention
+            and self.prefill_fairness_max_tokens is not None
+        ):
+            token_budget = min(token_budget, self.prefill_fairness_max_tokens)
+            input_budget = min(
+                input_budget, self.prefill_fairness_max_tokens + draft_slots
+            )
+            prefill_left = (
+                self.prefill_fairness_max_tokens
+                if prefill_left is None
+                else min(prefill_left, self.prefill_fairness_max_tokens)
+            )
         num_prefill_tokens_scheduled = 0
         prefill_attn_work: dict[str, float] = {}
         # First, schedule the RUNNING requests.
@@ -2039,6 +2176,41 @@ class Scheduler(SchedulerInterface):
             self.running
         )
 
+        compute_service_class: ComputeServiceClass | None = None
+        compute_service_tokens = 0
+        if (
+            self.compute_share_controller is not None
+            and compute_contention
+            and total_num_scheduled_tokens > 0
+        ):
+            if compute_share_active:
+                if num_prefill_tokens_scheduled > 0:
+                    compute_service_class = "prefill"
+                    if self.compute_share_controller.auto_enabled:
+                        compute_service_tokens = num_prefill_tokens_scheduled
+                else:
+                    compute_service_class = "decode"
+            elif total_num_scheduled_tokens > num_prefill_tokens_scheduled:
+                # The gate is closed; measure decode latency on mixed steps so
+                # a later slow decode can open it.
+                compute_service_class = "decode"
+
+        if self.compute_share_controller is not None:
+            now = time.monotonic()
+            prefill_pressure, backlog_tokens = self._local_prefill_pressure(now)
+            self.compute_share_controller.observe_demand(
+                prefill_pressure=prefill_pressure,
+                local_prefill_backlog_tokens=backlog_tokens,
+                decode_runnable=has_eligible_decode,
+                prefill_runnable=self._has_pending_local_prefill(),
+                contention_started=compute_contention_started,
+                now=now,
+            )
+            if compute_service_class is not None:
+                self.compute_share_controller.dispatch(
+                    compute_service_class, contended=compute_contention
+                )
+
         # Construct the scheduler output.
         new_reqs_data = [
             NewRequestData.from_request(
@@ -2145,6 +2317,10 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            compute_service_class=compute_service_class,
+            compute_timing_enabled=compute_service_class is not None,
+            compute_contention=compute_contention,
+            compute_service_tokens=compute_service_tokens,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:

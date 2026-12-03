@@ -235,13 +235,26 @@ class EngineCore:
         # to eliminate pipeline bubbles.
         self.batch_queue_size = vllm_config.max_concurrent_batches
         self.batch_queue: (
-            deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
+            deque[
+                tuple[
+                    Future[ModelRunnerOutput],
+                    SchedulerOutput,
+                    Future[Any],
+                    float | None,
+                ]
+            ]
+            | None
         ) = None
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
-        self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        self.deferred_step: tuple[SchedulerOutput, Future[Any], float | None] | None = (
+            None
+        )
+        # Completion boundary of the last timed model execution, so a batch
+        # queued behind others is charged only the interval it adds.
+        self._last_model_completion_time: float | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
         parallel_config = vllm_config.parallel_config
         self._pp_admission = (
@@ -710,6 +723,40 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
+    def _record_compute_time(
+        self,
+        scheduler_output: SchedulerOutput,
+        started_at: float | None,
+    ) -> None:
+        """Report this step's execution time to adaptive compute fairness."""
+        if started_at is None:
+            return
+        completed_at = time.perf_counter()
+
+        # Multiple batches can already be queued on the executor when this
+        # batch is dispatched. Attribute only the wall-clock interval this
+        # completion adds after the previous batch, rather than charging the
+        # same executor queue residency to every in-flight batch.
+        previous_completion = self._last_model_completion_time
+        service_started_at = started_at
+        if previous_completion is not None:
+            service_started_at = max(service_started_at, previous_completion)
+        elapsed_seconds = max(completed_at - service_started_at, 0.0)
+        self._last_model_completion_time = (
+            completed_at
+            if previous_completion is None
+            else max(completed_at, previous_completion)
+        )
+        service_class = scheduler_output.compute_service_class
+        if service_class is None:
+            return
+        self.scheduler.record_compute_time(
+            service_class,
+            elapsed_seconds,
+            contended=scheduler_output.compute_contention,
+            scheduled_tokens=scheduler_output.compute_service_tokens,
+        )
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -723,12 +770,16 @@ class EngineCore:
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+        started_at = (
+            time.perf_counter() if scheduler_output.compute_timing_enabled else None
+        )
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+            self._record_compute_time(scheduler_output, started_at)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -800,6 +851,9 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            started_at = (
+                time.perf_counter() if scheduler_output.compute_timing_enabled else None
+            )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -831,11 +885,13 @@ class EngineCore:
                 else:
                     # We need to defer sampling until we have processed the model
                     # outputs from the prior steps.
-                    self.deferred_step = (scheduler_output, exec_future)
+                    self.deferred_step = (scheduler_output, exec_future, started_at)
 
             if self.deferred_step is None:
                 # Add this step's future to the queue.
-                batch_queue.appendleft((future, scheduler_output, exec_future))
+                batch_queue.appendleft(
+                    (future, scheduler_output, exec_future, started_at)
+                )
                 if len(batch_queue) < self.batch_queue_size and (
                     model_executed or self.scheduler.should_schedule()
                 ):
@@ -854,7 +910,7 @@ class EngineCore:
             return None, model_executed
 
         # Block until the next result is available.
-        future, scheduler_output, exec_model_fut = batch_queue.pop()
+        future, scheduler_output, exec_model_fut, started_at = batch_queue.pop()
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
@@ -862,6 +918,7 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+            self._record_compute_time(scheduler_output, started_at)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -879,9 +936,11 @@ class EngineCore:
         # With async scheduling depth > 2, wait until no queued step shares a
         # request with the deferred one.
         if self.deferred_step is not None and not any(
-            so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
+            so.shares_requests_with(self.deferred_step[0]) for _, so, *_ in batch_queue
         ):
-            deferred_scheduler_output, exec_future = self.deferred_step
+            deferred_scheduler_output, exec_future, deferred_started_at = (
+                self.deferred_step
+            )
             self.deferred_step = None
             # Update the deferred scheduler output before computing its grammar
             # bitmask.
@@ -899,7 +958,9 @@ class EngineCore:
                 deferred_scheduler_output
             )
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            batch_queue.appendleft(
+                (future, deferred_scheduler_output, exec_future, deferred_started_at)
+            )
 
         return engine_core_outputs, model_executed
 

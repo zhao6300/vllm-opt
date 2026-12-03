@@ -6,6 +6,7 @@ import copy
 import dataclasses
 import functools
 import json
+import math
 import os
 import sys
 from collections.abc import Callable
@@ -114,7 +115,11 @@ from vllm.config.parallel import (
     DistributedExecutorBackend,
     ExpertPlacementStrategy,
 )
-from vllm.config.scheduler import SchedulerPolicy
+from vllm.config.scheduler import (
+    PrefillComputeHalfLife,
+    PrefillComputeShare,
+    SchedulerPolicy,
+)
 from vllm.config.utils import get_field, replace
 from vllm.config.vllm import OptimizationLevel, PerformanceMode
 from vllm.config.watermarking import WatermarkConfig
@@ -188,6 +193,40 @@ def union_dict_and_str(val: str) -> str | dict[str, str] | None:
 def parse_reasoning_parser(val: str) -> str:
     """Map `none` (any case) to the unset default, as `vllm-rs serve` does."""
     return "" if val.lower() == "none" else val
+
+
+def prefill_compute_share_type(value: str) -> PrefillComputeShare:
+    """Parse a fixed prefill share or automatic compute sharing."""
+    if value == "auto":
+        return "auto"
+    try:
+        share = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "must be 'auto' or a number strictly between 0 and 1"
+        ) from exc
+    if not 0.0 < share < 1.0:
+        raise argparse.ArgumentTypeError(
+            "must be 'auto' or a number strictly between 0 and 1"
+        )
+    return share
+
+
+def prefill_compute_half_life_type(value: str) -> PrefillComputeHalfLife:
+    """Parse an automatic compute-sharing response half-life."""
+    if value in ("smooth", "responsive"):
+        return value
+    try:
+        half_life = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "must be 'smooth', 'responsive', or a positive number of seconds"
+        ) from exc
+    if half_life <= 0.0 or not math.isfinite(half_life):
+        raise argparse.ArgumentTypeError(
+            "must be 'smooth', 'responsive', or a positive number of seconds"
+        )
+    return half_life
 
 
 def is_type(type_hint: TypeHint, type: TypeHintT) -> TypeIs[TypeHintT]:
@@ -707,6 +746,16 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    prefill_compute_share: PrefillComputeShare | None = (
+        SchedulerConfig.prefill_compute_share
+    )
+    prefill_compute_half_life: PrefillComputeHalfLife | None = (
+        SchedulerConfig.prefill_compute_half_life
+    )
+    prefill_compute_decode_ms: float | None = SchedulerConfig.prefill_compute_decode_ms
+    max_num_prefill_tokens_per_step: int = (
+        SchedulerConfig.max_num_prefill_tokens_per_step
+    )
     cache_aware_admission_window: int = SchedulerConfig.cache_aware_admission_window
     cache_aware_admission_threshold: float = (
         SchedulerConfig.cache_aware_admission_threshold
@@ -1831,6 +1880,26 @@ class EngineArgs:
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
         )
+        prefill_compute_share_kwargs = scheduler_kwargs["prefill_compute_share"]
+        prefill_compute_share_kwargs.pop("choices", None)
+        prefill_compute_share_kwargs["type"] = prefill_compute_share_type
+        scheduler_group.add_argument(
+            "--prefill-compute-share", **prefill_compute_share_kwargs
+        )
+        prefill_compute_half_life_kwargs = scheduler_kwargs["prefill_compute_half_life"]
+        prefill_compute_half_life_kwargs.pop("choices", None)
+        prefill_compute_half_life_kwargs["type"] = prefill_compute_half_life_type
+        scheduler_group.add_argument(
+            "--prefill-compute-half-life", **prefill_compute_half_life_kwargs
+        )
+        scheduler_group.add_argument(
+            "--prefill-compute-decode-ms",
+            **scheduler_kwargs["prefill_compute_decode_ms"],
+        )
+        scheduler_group.add_argument(
+            "--max-num-prefill-tokens-per-step",
+            **scheduler_kwargs["max_num_prefill_tokens_per_step"],
+        )
         scheduler_group.add_argument(
             "--cache-aware-admission-window",
             **scheduler_kwargs["cache_aware_admission_window"],
@@ -2730,6 +2799,10 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            prefill_compute_share=self.prefill_compute_share,
+            prefill_compute_half_life=self.prefill_compute_half_life,
+            prefill_compute_decode_ms=self.prefill_compute_decode_ms,
+            max_num_prefill_tokens_per_step=self.max_num_prefill_tokens_per_step,
             cache_aware_admission_window=self.cache_aware_admission_window,
             cache_aware_admission_threshold=self.cache_aware_admission_threshold,
             disable_hybrid_kv_cache_manager=self.disable_hybrid_kv_cache_manager,
@@ -2737,6 +2810,14 @@ class EngineArgs:
             async_scheduling_depth=self.async_scheduling_depth,
             stream_interval=self.stream_interval,
         )
+        if (
+            scheduler_config.prefill_compute_share is not None
+            and parallel_config.data_parallel_size > 1
+        ):
+            raise ValueError(
+                "prefill_compute_share is not supported with data parallelism "
+                "greater than one; unset it or use data_parallel_size=1"
+            )
 
         if not model_config.is_multimodal_model and self.default_mm_loras:
             raise ValueError(
