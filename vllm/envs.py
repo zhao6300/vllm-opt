@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS: int = 2048
     VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
     VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
+    VLLM_FLASHINFER_DSV41_SM120_PRECISION: str = "fp8"
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
@@ -1373,6 +1374,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # per-row result does not depend on the row count. Padded rows read no KV.
     "VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS", "0")
+    ),
+    # Compute route of the SM120 sparse-MLA wrapper (prefill, and decode
+    # without CAKE): "fp8" (default, unchanged) or "bf16", which dequantizes
+    # the UE8M0 records and computes in BF16 (more accurate, possibly slower
+    # in prefill). The CAKE decode kernel always computes in BF16.
+    "VLLM_FLASHINFER_DSV41_SM120_PRECISION": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_PRECISION", "fp8"
     ),
     # Opt-in SM12x mHC: run the DeepSeek-V4.1 lagged mHC pre and shifted
     # post+pre on FlashInfer's b12x `norm.mhc` kernels instead of TileLang.

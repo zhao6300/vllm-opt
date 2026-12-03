@@ -72,7 +72,27 @@ _FLASHINFER_DSV4_DECODE_CHUNK_WIDTH = 64
 # The compiled split-K resolver tiles at 32 candidates; sizing the caller
 # scratch with this width bounds every plan the wrapper can resolve.
 _FLASHINFER_DSV4_SPLITK_TILE = 32
-_sparse_mla_sm120_wrappers: dict[tuple[torch.device, bool, str], object] = {}
+_sparse_mla_sm120_wrappers: dict[tuple, object] = {}
+
+
+def sm120_sparse_mla_compute_precision() -> str:
+    """The SM120 sparse-MLA wrapper's compute route.
+
+    `fp8` (default) is the route this backend always used. `bf16`
+    (`VLLM_FLASHINFER_DSV41_SM120_PRECISION=bf16`) dequantizes the 528-byte
+    UE8M0 records and computes in BF16, the route SGLang's SM120 DSv4.1
+    integration defaults to (sgl-project/sglang#45851: single-op error
+    0.2-0.3% against 3.2-3.9% for FP8). The cake decode kernel computes in
+    BF16 either way.
+    """
+    value = envs.VLLM_FLASHINFER_DSV41_SM120_PRECISION.strip().lower() or "fp8"
+    if value not in ("fp8", "bf16"):
+        logger.warning_once(
+            "VLLM_FLASHINFER_DSV41_SM120_PRECISION=%s is not fp8 or bf16; using fp8.",
+            value,
+        )
+        return "fp8"
+    return value
 
 
 @dataclass
@@ -209,7 +229,7 @@ def _validate_sm120_caller_buffers(
         return prepare_plan(
             metadata,
             device,
-            "fp8",
+            sm120_sparse_mla_compute_precision(),
             False,
             0,
             owned=False,
@@ -442,7 +462,14 @@ def _sparse_mla_sm120_paged_attention(
     extra_kv_flag = extra_kv_fp4 and has_extra_kv_cache
     # `d_v` is baked into the wrapper at construction, so layers with different
     # value widths need their own; the per-call plans carry heads/topk.
-    device_key = (query.device, query.shape[-1], extra_kv_flag, kv_scale_format)
+    precision = sm120_sparse_mla_compute_precision()
+    device_key = (
+        query.device,
+        query.shape[-1],
+        extra_kv_flag,
+        kv_scale_format,
+        precision,
+    )
     wrapper = _sparse_mla_sm120_wrappers.get(device_key)
     if wrapper is None:
         wrapper = SparseMLASm120Wrapper(
@@ -450,7 +477,7 @@ def _sparse_mla_sm120_paged_attention(
             kv_scale_format=kv_scale_format,
             kv_cache_format="fp8",
             extra_kv_fp4=extra_kv_flag,
-            compute_precision="fp8",
+            compute_precision=precision,
             device=query.device,
         )
         _sparse_mla_sm120_wrappers[device_key] = wrapper

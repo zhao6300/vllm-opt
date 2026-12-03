@@ -324,6 +324,14 @@ safe to A/B against the default:
   records can differ from the Triton writer's by one `float8_e4m3fn` ULP in
   the RoPE dims, because the shared rotation kernel rounds them to `bfloat16`
   before quantizing; the group scales are identical.
+- `VLLM_FLASHINFER_DSV41_SM120_PRECISION=bf16` switches the SM120 sparse-MLA
+  wrapper (prefill, and decode without `CAKE`) from its FP8 compute route to
+  the BF16 one, which dequantizes the 528-byte UE8M0 records first. SGLang's
+  SM120 DSv4.1 integration uses BF16 by default (single-op error 0.2–0.3%
+  versus 3.2–3.9% for FP8, sgl-project/sglang#45851). The KV layouts are the
+  same either way (SGLang's V4.1 528-byte and V4.1_FP4 288-byte records match
+  this backend's), and the `CAKE` decode kernel always computes in BF16.
+  Default `fp8` is unchanged.
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` runs the DeepSeek-V4.1 lagged mHC
   pre and the shifted post+pre (post mix-back, RMS-scaled projection,
   Sinkhorn, collapse with the previous sublayer's pre-mix and RMSNorm) on
