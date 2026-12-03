@@ -1,8 +1,39 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The b12x DMA all-reduce wire-mode switch."""
+"""The b12x DMA all-reduce wire-mode switch and eager size gate."""
+
+import pytest
+import torch
 
 from vllm.distributed.device_communicators import b12x_pcie_all_reduce as ar
+
+
+def _fake_dma(
+    eager_min_bytes: int,
+    *,
+    min_bytes: int = 1 << 20,
+    max_bytes: int = 1 << 26,
+    world_size: int = 4,
+) -> ar.B12xPcieDmaAllReduce:
+    dma = ar.B12xPcieDmaAllReduce.__new__(ar.B12xPcieDmaAllReduce)
+    dma.disabled = False
+    dma.device = torch.device("cuda")
+    dma.world_size = world_size
+    dma.min_bytes = min_bytes
+    dma.max_bytes = max_bytes
+    dma.eager_min_bytes = eager_min_bytes
+    dma._eager_stream = None
+    return dma
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_eager_min_bytes_keeps_small_messages_on_nccl():
+    small = torch.empty((256, 5120), dtype=torch.bfloat16, device="cuda")
+    large = torch.empty((4096, 5120), dtype=torch.bfloat16, device="cuda")
+    assert _fake_dma(0).should_use(small)
+    gated = _fake_dma(24 << 20)
+    assert not gated.should_use(small)
+    assert gated.should_use(large)
 
 
 def test_unset_keeps_the_lossless_wire(monkeypatch):

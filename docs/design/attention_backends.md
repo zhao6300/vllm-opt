@@ -421,7 +421,11 @@ safe to A/B against the default:
   8 MiB) replay b12x's pre-captured rings (BF16 prepared at startup); larger
   ones launch the ring directly. An eager call on a new stream waits for the
   previous one, and each `graph_capture()` scope synchronizes the device on
-  entry and exit. Memory: an IPC ring scratch of
+  entry and exit. `VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES` (0 by
+  default) keeps eager calls below that many bytes on the next backend
+  (NCCL): the eager launch has a fixed floor, so 1.3-10.5 MB lose to NCCL
+  (measured crossover about 24 MiB for `i8_ring` and 15 MiB for the lossless
+  wire). Captured graphs ignore it. Memory: an IPC ring scratch of
   `2 * (TP - 1) / TP * MAX_BYTES` plus `2 * REPLAY_MAX_BYTES` of replay
   buffers per dtype per GPU (about 136 MiB at TP4 with the defaults).
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP=bf16|fp8` runs sequence

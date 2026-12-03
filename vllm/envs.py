@@ -373,6 +373,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 4194304
     VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 83886080
     VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES: int = 8388608
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES: int = 0
     VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -2754,6 +2755,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # directly; 0 disables replay.
     "VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES": lambda: int(
         os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES", "8388608")
+    ),
+    # Eager (non-captured) calls below this many bytes keep the next
+    # all-reduce backend; 0 keeps the DMA for every eager size. Captured
+    # graphs ignore it. The DMA's eager launch has a ~0.4-0.8 ms floor on
+    # SM120, so 1.3-10.5 MB lose to NCCL; the measured crossover is about
+    # 24 MiB for i8_ring and 15 MiB for the lossless wire.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES", "0")
     ),
     # Compressed wire mode for the b12x DMA all-reduce: "off" (default,
     # lossless BF16/FP16), "ag", "ring", "a2a", "i8", "i8_ring", "i8_a2a",

@@ -297,6 +297,7 @@ class B12xPcieDmaAllReduce:
         self.max_bytes = envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES
         self.max_bytes -= self.max_bytes % alignment
         self.min_bytes = max(1, envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES)
+        self.eager_min_bytes = max(0, envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES)
         self._runtime: Any = None
         self._plan: Any = None
         self._replays: dict[torch.dtype, bool] = {}
@@ -394,6 +395,13 @@ class B12xPcieDmaAllReduce:
         if not inp.is_contiguous() or inp.numel() % (self.world_size * 8):
             return False
         nbytes = inp.numel() * inp.element_size()
+        if (
+            not torch.cuda.is_current_stream_capturing()
+            and nbytes < self.eager_min_bytes
+        ):
+            # The eager launch has a fixed floor; small messages keep the
+            # next backend (NCCL).
+            return False
         return self.min_bytes <= nbytes <= self.max_bytes
 
     def _maybe_prepare_replay(self, dtype: torch.dtype) -> None:
