@@ -69,9 +69,26 @@ _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int
 _SM120_CAPABILITY = (12, 0)
 if envs.VLLM_FLASHINFER_MOE_EP_SM120:
     _FORMAT_CAPABILITIES["mxfp4"] = _FORMAT_CAPABILITIES["mxfp4"] | {_SM120_CAPABILITY}
-# The SM120 megakernel runs its whole workspace, so smaller batches get their
-# own; every EP rank selects by the same (rank-uniform) token count.
-_SM120_WORKSPACE_CAPACITIES = (16, 64, 256, 1024)
+
+
+def _sm120_workspace_capacities() -> tuple[int, ...]:
+    """Extra per-rank workspace capacities for the SM120 megakernel.
+
+    The kernel runs its whole workspace, so smaller batches get their own;
+    every EP rank selects by the same (rank-uniform) token count. FlashInfer
+    pools a capacity's workspace and compiles its kernels once across layers,
+    but builds and graph-captures a frontend per layer and capacity, so each
+    extra capacity adds one such setup per MoE layer at startup. The default,
+    128, covers DSpark decode on TP4 (384 rows / 4 ranks); larger batches use
+    the full workspace.
+    """
+    raw = envs.VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS
+    capacities = sorted(
+        {int(value) for value in raw.replace(" ", "").split(",") if value}
+    )
+    return tuple(capacity for capacity in capacities if capacity > 0)
+
+
 _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
 _SM107_ROUTE_CHECK_ENV = "FLASHINFER_SM107_MEGA_CHECK_ROUTES"
 
@@ -619,7 +636,7 @@ class FlashInferMoeEp:
         elif sm120_mxfp4:
             self._workspaces = [
                 (capacity, self._mega_layer.create_workspace(capacity))
-                for capacity in _SM120_WORKSPACE_CAPACITIES
+                for capacity in _sm120_workspace_capacities()
                 if capacity < moe.max_num_tokens
             ]
         self._sm120_mxfp4 = sm120_mxfp4

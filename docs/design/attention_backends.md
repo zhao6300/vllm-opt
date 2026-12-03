@@ -346,8 +346,11 @@ safe to A/B against the default:
   and, with TP > 1 and EP, turns on sequence parallelism: the MoE all-reduce is
   replaced by the megakernel's dispatch/combine and attention's by a
   reduce-scatter and all-gather (see `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP`).
-  The MXFP4 weights go in as loaded; batches use workspaces of 16, 64, 256 or
-  1024 tokens per rank, or the full one. EPLB is not supported.
+  The MXFP4 weights go in as loaded. Batches up to
+  `VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS` tokens per rank (comma list,
+  default `128`) use a workspace of that capacity, larger ones the full one;
+  each capacity costs one kernel frontend build and graph capture per MoE
+  layer at startup. EPLB is not supported.
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` runs the DeepSeek-V4.1 lagged mHC
   pre and the shifted post+pre (post mix-back, RMS-scaled projection,
   Sinkhorn, collapse with the previous sublayer's pre-mix and RMSNorm) on

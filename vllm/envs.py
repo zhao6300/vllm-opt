@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_PRECISION: str = "fp8"
     VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE: bool = False
     VLLM_FLASHINFER_MOE_EP_SM120: bool = False
+    VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS: str = "128"
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
@@ -1398,6 +1399,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # by that backend.
     "VLLM_FLASHINFER_MOE_EP_SM120": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_EP_SM120", "0"))
+    ),
+    # Extra per-rank token capacities (comma list) of the SM120 megakernel's
+    # workspaces, besides the full one; each one costs a kernel frontend setup
+    # per MoE layer at startup. Empty keeps the full workspace only.
+    "VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS": lambda: os.getenv(
+        "VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS", "128"
     ),
     # Opt-in SM12x mHC: run the DeepSeek-V4.1 lagged mHC pre and shifted
     # post+pre on FlashInfer's b12x `norm.mhc` kernels instead of TileLang.
