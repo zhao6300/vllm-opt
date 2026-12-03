@@ -332,6 +332,22 @@ safe to A/B against the default:
   same either way (SGLang's V4.1 528-byte and V4.1_FP4 288-byte records match
   this backend's), and the `CAKE` decode kernel always computes in BF16.
   Default `fp8` is unchanged.
+- `VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE=1` makes `moe_backend=auto` try
+  FlashInfer's CUTLASS grouped GEMM for the DeepSeek-V4/V4.1 MXFP4 routed
+  experts first on SM12x: MXFP4 weights with MXFP8 activations (quantized by
+  the prepare step), the top-k reduce fused into the FC2 epilogue, SwiGLU with
+  the model's clamp. It is SGLang's SM120 default for V4.1. Unsupported
+  configs fall through to the usual list; `--moe-backend flashinfer_cutlass`
+  selects it explicitly without the switch.
+- `VLLM_FLASHINFER_MOE_EP_SM120=1` lets `--moe-backend flashinfer_moe_ep_cutedsl`
+  run on SM120 with FlashInfer's MXFP4 x MXFP8 CuTeDSL megakernel, which
+  dispatches the tokens, runs the expert GEMMs and combines the outputs over
+  PCIe P2P in one kernel. The backend binds `--all2all-backend passthrough`
+  and, with TP > 1 and EP, turns on sequence parallelism: the MoE all-reduce is
+  replaced by the megakernel's dispatch/combine and attention's by a
+  reduce-scatter and all-gather (see `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP`).
+  The MXFP4 weights go in as loaded; batches use workspaces of 16, 64, 256 or
+  1024 tokens per rank, or the full one. EPLB is not supported.
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` runs the DeepSeek-V4.1 lagged mHC
   pre and the shifted post+pre (post mix-back, RMS-scaled projection,
   Sinkhorn, collapse with the previous sublayer's pre-mix and RMSNorm) on

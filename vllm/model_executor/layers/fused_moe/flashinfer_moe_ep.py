@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import os
 import sys
 from dataclasses import dataclass
@@ -11,6 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import get_current_vllm_config
 from vllm.config.kernel import (
     FLASHINFER_MOE_EP_BACKENDS,
@@ -60,6 +62,15 @@ _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int
     "mxfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
     "fp8_block": frozenset({_SM90_CAPABILITY}),
 }
+# SM120 (RTX PRO 6000 Blackwell): FlashInfer's MXFP4 x MXFP8 CuTeDSL
+# megakernel, which dispatches and combines over PCIe P2P inside the kernel.
+# Opt-in (VLLM_FLASHINFER_MOE_EP_SM120); off, SM120 stays unsupported.
+_SM120_CAPABILITY = (12, 0)
+if envs.VLLM_FLASHINFER_MOE_EP_SM120:
+    _FORMAT_CAPABILITIES["mxfp4"] = _FORMAT_CAPABILITIES["mxfp4"] | {_SM120_CAPABILITY}
+# The SM120 megakernel runs its whole workspace, so smaller batches get their
+# own; every EP rank selects by the same (rank-uniform) token count.
+_SM120_WORKSPACE_CAPACITIES = (16, 64, 256, 1024)
 _SUPPORTED_CAPABILITIES = frozenset().union(*_FORMAT_CAPABILITIES.values())
 _SM107_ROUTE_CHECK_ENV = "FLASHINFER_SM107_MEGA_CHECK_ROUTES"
 
@@ -77,6 +88,14 @@ def supports_current_device() -> bool:
 
 def is_sm107_device() -> bool:
     return _current_capability() == _SM107_CAPABILITY
+
+
+def is_sm120_moe_ep_device() -> bool:
+    """SM120 with the opt-in MXFP4 megakernel enabled."""
+    return (
+        _current_capability() == _SM120_CAPABILITY
+        and _SM120_CAPABILITY in _FORMAT_CAPABILITIES["mxfp4"]
+    )
 
 
 def sm90_weight_format(quant_config: FusedMoEQuantConfig) -> Sm90WeightFormat | None:
@@ -218,6 +237,8 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("EPLB")
     elif is_sm107_device() and vllm_config.parallel_config.enable_eplb:
         unsupported.append("EPLB on SM107")
+    elif is_sm120_moe_ep_device() and vllm_config.parallel_config.enable_eplb:
+        unsupported.append("EPLB on SM120")
     return tuple(unsupported)
 
 
@@ -293,8 +314,10 @@ def mxfp4_moe_ep_weights(
     if (
         spec.kernel == "deep_gemm"
         or is_sm107_device()
+        or is_sm120_moe_ep_device()
         or _current_capability() == _SM90_CAPABILITY
     ):
+        # The SM120 kernel also takes the MXFP4 pack as loaded.
         return FlashInferMoeEpWeights(w13, w2, w13_scale, w2_scale)
     return FlashInferMoeEpWeights(
         w13=_dequant_mxfp4_experts(w13, w13_scale),
@@ -391,6 +414,12 @@ class _FlashInferMoeEpApi:
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
+        # Present from FlashInfer 0.7.6; only the SM120 opt-in needs it.
+        self.Sm120Mxfp4MegaMoeConfig = getattr(
+            importlib.import_module("flashinfer.moe_ep"),
+            "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
+            None,
+        )
 
 
 def _load_flashinfer_moe_ep_api() -> _FlashInferMoeEpApi:
@@ -446,6 +475,11 @@ class FlashInferMoeEp:
             )
         )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
+        sm120_mxfp4 = (
+            is_sm120_moe_ep_device()
+            and weight_format == "mxfp4"
+            and spec.kernel == "cutedsl"
+        )
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
@@ -462,6 +496,23 @@ class FlashInferMoeEp:
                 intermediate_size=moe.intermediate_size,
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
+            )
+        elif sm120_mxfp4:
+            if api.Sm120Mxfp4MegaMoeConfig is None:
+                raise RuntimeError(
+                    "VLLM_FLASHINFER_MOE_EP_SM120 needs FlashInfer's SM120 "
+                    "MXFP4 megakernel (FlashInfer 0.7.6 or newer)"
+                )
+            # MXFP4 weights, MXFP8 activations quantized in the kernel. It has
+            # no routing-weight placement knob: the top-k weights are applied
+            # at the combine, which FC2's linearity makes equivalent to
+            # applying them before FC2 up to rounding.
+            megakernel = api.Sm120Mxfp4MegaMoeConfig(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                gate_up_clamp=moe.swiglu_limit,
+                fast_math=True,
+                knobs=None,
             )
         elif spec.kernel == "cutedsl":
             scale_kwargs: dict[str, Any] = {}
@@ -524,7 +575,7 @@ class FlashInferMoeEp:
             # scales into the kernel layout instead of requantizing.
             weight_pack_cls = (
                 api.PrequantizedMoEWeights
-                if sm90_format == "mxfp4"
+                if sm90_format == "mxfp4" or sm120_mxfp4
                 else api.MoEWeightPack
             )
             weight_pack = weight_pack_cls(
@@ -554,6 +605,13 @@ class FlashInferMoeEp:
                 for capacity in _SM90_WORKSPACE_CAPACITIES
                 if capacity < moe.max_num_tokens
             ]
+        elif sm120_mxfp4:
+            self._workspaces = [
+                (capacity, self._mega_layer.create_workspace(capacity))
+                for capacity in _SM120_WORKSPACE_CAPACITIES
+                if capacity < moe.max_num_tokens
+            ]
+        self._sm120_mxfp4 = sm120_mxfp4
         self._device = weights.w13.device
         self._hidden_size = moe.hidden_dim
         self._max_num_tokens = moe.max_num_tokens
@@ -577,8 +635,10 @@ class FlashInferMoeEp:
 
     @property
     def topk_indices_dtype(self) -> torch.dtype:
-        # The SM90 MXFP4 kernel takes int64 expert ids.
-        return torch.int64 if self._sm90_format == "mxfp4" else torch.int32
+        # The SM90 and SM120 MXFP4 kernels take int64 expert ids.
+        if self._sm90_format == "mxfp4" or self._sm120_mxfp4:
+            return torch.int64
+        return torch.int32
 
     @property
     def is_monolithic(self) -> bool:
@@ -618,23 +678,28 @@ class FlashInferMoeEp:
         )
         return self._mega_layer.forward(
             tensors,
-            workspace=self._workspace(),
+            workspace=self._workspace(hidden_states.shape[0]),
             return_workspace_view=self._return_workspace_view
             and getattr(self._mega_layer, "supports_output_view", False),
         )
 
-    def _workspace(self) -> Any | None:
+    def _workspace(self, local_tokens: int) -> Any | None:
         """The smallest workspace that fits the batch on every EP rank.
 
         All ranks must use the same buffer, so without the DP-wide token
-        counts this falls back to the default workspace.
+        counts this falls back to the default workspace. On SM120 without DP
+        the EP group is the TP group, whose sequence-parallel shards are
+        equal, so the local count is the same on every rank.
         """
         if not self._workspaces or not is_forward_context_available():
             return None
         dp_metadata = get_forward_context().dp_metadata
         if dp_metadata is None:
-            return None
-        num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
+            if not self._sm120_mxfp4:
+                return None
+            num_tokens = int(local_tokens)
+        else:
+            num_tokens = int(dp_metadata.num_tokens_across_dp_cpu.max())
         for capacity, workspace in self._workspaces:
             if num_tokens <= capacity:
                 return workspace

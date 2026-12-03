@@ -75,6 +75,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
     VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
     VLLM_FLASHINFER_DSV41_SM120_PRECISION: str = "fp8"
+    VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE: bool = False
+    VLLM_FLASHINFER_MOE_EP_SM120: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
@@ -1381,6 +1383,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # in prefill). The CAKE decode kernel always computes in BF16.
     "VLLM_FLASHINFER_DSV41_SM120_PRECISION": lambda: os.getenv(
         "VLLM_FLASHINFER_DSV41_SM120_PRECISION", "fp8"
+    ),
+    # Opt-in SM12x MoE GEMM for DeepSeek-V4/V4.1 MXFP4 experts under
+    # moe_backend=auto: try FlashInfer's CUTLASS grouped GEMM (MXFP4 weights x
+    # MXFP8 activations, the backend SGLang uses on SM120) before the usual
+    # list (DeepGEMM MXFP4, Marlin, ...). --moe-backend flashinfer_cutlass
+    # selects it explicitly without this switch.
+    "VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE", "0"))
+    ),
+    # Opt-in: let --moe-backend flashinfer_moe_ep_cutedsl run on SM120 with
+    # FlashInfer's MXFP4 x MXFP8 CuTeDSL megakernel (dispatch, expert GEMMs
+    # and combine in one kernel over PCIe P2P). Off, SM120 stays unsupported
+    # by that backend.
+    "VLLM_FLASHINFER_MOE_EP_SM120": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_MOE_EP_SM120", "0"))
     ),
     # Opt-in SM12x mHC: run the DeepSeek-V4.1 lagged mHC pre and shifted
     # post+pre on FlashInfer's b12x `norm.mhc` kernels instead of TileLang.
