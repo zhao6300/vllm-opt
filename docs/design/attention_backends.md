@@ -405,22 +405,25 @@ safe to A/B against the default:
   all-reduce over CUDA-IPC peer buffers instead of NCCL. b12x compiles one
   launcher per shape, so only all-reduces whose row count is a CUDA graph
   capture size and whose size is at most `VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES`
-  (default 1 MiB, also the IPC staging size) take it; the rest keep NCCL.
+  (default 4 MiB, also the IPC staging size) take it; the rest keep NCCL.
   Each `graph_capture()` scope gets its own b12x graph channel, and a shape's
   plan is prepared on its first eager call (capture warmups run eagerly
   inside the scope). It takes precedence over
   `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, FlashInfer's separate PCIe IPC
   all-reduce, when both are set; its reduction order is not fixed.
 - `VLLM_ALLREDUCE_USE_B12X_PCIE_DMA=1` sends prefill-size TP all-reduces
-  (`VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES` 1 MiB to `..._MAX_BYTES` 64 MiB by
+  (`VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES` 4 MiB to `..._MAX_BYTES` 80 MiB by
   default) through FlashInfer's b12x copy-engine ring all-reduce
   (reduce-scatter + all-gather over CUDA-IPC peer copies, the SMs only
-  synchronize and reduce; lossless BF16/FP16). It serves eager steps (through
-  b12x's pre-captured power-of-two rings, prepared on the first eager call)
-  and CUDA graphs alike, after the b12x oneshot all-reduce in the dispatch
-  order. Memory: an IPC ring scratch of `2 * (TP - 1) / TP * MAX_BYTES` plus
-  `2 * MAX_BYTES` of eager replay buffers per GPU (about 224 MiB at TP4 and
-  64 MiB).
+  synchronize and reduce; lossless BF16/FP16). It serves eager steps and
+  CUDA graphs alike, after the b12x oneshot all-reduce in the dispatch order.
+  Eager calls up to `VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES` (default
+  8 MiB) replay b12x's pre-captured rings (BF16 prepared at startup); larger
+  ones launch the ring directly. An eager call on a new stream waits for the
+  previous one, and each `graph_capture()` scope synchronizes the device on
+  entry and exit. Memory: an IPC ring scratch of
+  `2 * (TP - 1) / TP * MAX_BYTES` plus `2 * REPLAY_MAX_BYTES` of replay
+  buffers per dtype per GPU (about 136 MiB at TP4 with the defaults).
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP=bf16|fp8` runs sequence
   parallelism's all-gather and reduce-scatter (EP with TP > 1 and DP > 1)
   on b12x's PCIe two-shot collectives. `bf16` (TP4 only) gathers by copying

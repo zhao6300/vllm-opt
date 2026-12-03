@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import functools
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, cast
 
@@ -75,6 +76,7 @@ _FLASHINFER_DSV4_SPLITK_TILE = 32
 _sparse_mla_sm120_wrappers: dict[tuple, object] = {}
 
 
+@functools.cache
 def sm120_sparse_mla_compute_precision() -> str:
     """The SM120 sparse-MLA wrapper's compute route.
 

@@ -191,6 +191,7 @@ def b12x_pcie_reduce_scatter(
     shard = int(sizes[0]) if sizes else 0
     if (
         world_size not in _SUPPORTED_WORLD_SIZES
+        or (_mode() == "bf16" and world_size != 4)
         or len(sizes) != world_size
         or not 0 < shard <= _max_tokens()
         or any(int(size) != shard for size in sizes)

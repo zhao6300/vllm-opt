@@ -368,10 +368,11 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
     VLLM_ALLREDUCE_USE_B12X_PCIE: bool = False
-    VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 1048576
+    VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 4194304
     VLLM_ALLREDUCE_USE_B12X_PCIE_DMA: bool = False
-    VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 1048576
-    VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 67108864
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 4194304
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 83886080
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES: int = 8388608
     VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
@@ -2725,9 +2726,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE", "0"))
     ),
     # Largest all-reduce (bytes) the b12x PCIe all-reduce takes; also sizes its
-    # IPC staging buffers.
+    # IPC staging buffers. 4 MiB covers a 384-row BF16 decode step at hidden
+    # 5120 (3.75 MiB).
     "VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES": lambda: int(
-        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "1048576")
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "4194304")
     ),
     # Opt-in SM12x TP all-reduce over PCIe for prefill sizes: FlashInfer's
     # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node) for
@@ -2739,12 +2741,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE_DMA", "0"))
     ),
     "VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES": lambda: int(
-        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES", "1048576")
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES", "4194304")
     ),
-    # Also sizes the IPC ring scratch (2 * (TP - 1) / TP of it) and the eager
-    # replay buffers (twice it).
+    # Also sizes the IPC ring scratch (2 * (TP - 1) / TP of it). 80 MiB covers
+    # an 8192-token BF16 prefill all-reduce at hidden 5120.
     "VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES": lambda: int(
-        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "67108864")
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "83886080")
+    ),
+    # Largest eager all-reduce (bytes) the b12x DMA all-reduce serves from its
+    # pre-captured replay rings (capped at ..._DMA_MAX_BYTES; the replay
+    # buffers take twice it per dtype). Larger eager calls launch the ring
+    # directly; 0 disables replay.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES", "8388608")
     ),
     # Compressed wire mode for the b12x DMA all-reduce: "off" (default,
     # lossless BF16/FP16), "ag", "ring", "a2a", "i8", "i8_ring", "i8_a2a",

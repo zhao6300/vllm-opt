@@ -143,6 +143,18 @@ def _block_scales(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor | N
     return blocks[:, 0].contiguous()
 
 
+def _drop_packed(layer: nn.Module) -> None:
+    """Fall back to the stock path, unless captured graphs already read packed
+    weights that a reload could not refresh (they would serve stale values)."""
+    if getattr(layer, "_b12x_wo_weights", None) is not None:
+        raise RuntimeError(
+            "b12x WO projection: reloaded wo_a/wo_b weights could not be "
+            "repacked into the existing b12x weights; restart without "
+            "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ."
+        )
+    layer._b12x_wo_weights = None
+
+
 def _stage(layer: nn.Module, name: str, linear: nn.Module) -> None:
     """Copy `linear`'s checkpoint tensors before its kernel repacks them, and
     pack the b12x weights once both projections are staged."""
@@ -166,7 +178,7 @@ def _stage(layer: nn.Module, name: str, linear: nn.Module) -> None:
             "b12x WO projection needs native MXFP8 (32 x 32 UE8M0) wo_a/wo_b "
             "weights; keeping the stock WO projection."
         )
-        layer._b12x_wo_weights = None
+        _drop_packed(layer)
         return
     _pack(layer, wo_a, wo_b)
 
@@ -194,7 +206,7 @@ def _pack(
             rank,
             hidden,
         )
-        layer._b12x_wo_weights = None
+        _drop_packed(layer)
         return
     try:
         weights = wo.pack_weights(
@@ -214,7 +226,7 @@ def _pack(
             "WO projection: %s",
             e,
         )
-        layer._b12x_wo_weights = None
+        _drop_packed(layer)
         return
     # A weight reload writes into the packed tensors captured graphs read.
     layer._b12x_wo_weights = reuse_packed_weight_storage(
@@ -225,18 +237,27 @@ def _pack(
 def install_b12x_wo_packing(layer: nn.Module) -> None:
     """Stage `layer.wo_a` / `layer.wo_b` for b12x before their kernels load.
 
-    No-op unless `VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ` can run.
+    No-op unless `VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ` can run, and with
+    LoRA (b12x would bypass the adapters on wo_a / wo_b).
     """
     if not b12x_wo_enabled() or getattr(
         layer.wo_a, "requires_unquantized_input", False
     ):
         return
+    from vllm.config import get_current_vllm_config_or_none
+
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is not None and vllm_config.lora_config is not None:
+        logger.warning_once(
+            "b12x WO projection does not support LoRA; keeping the stock WO projection."
+        )
+        return
+    linears = [(name, getattr(layer, name)) for name in ("wo_a", "wo_b")]
+    methods = [getattr(linear, "quant_method", None) for _, linear in linears]
+    if any(method is None for method in methods):
+        return
     layer._b12x_wo_weights = None
-    for name in ("wo_a", "wo_b"):
-        linear = getattr(layer, name)
-        method = getattr(linear, "quant_method", None)
-        if method is None:
-            return
+    for (name, linear), method in zip(linears, methods):
         original = method.process_weights_after_loading
 
         def process(module, _original=original, _name=name, _linear=linear):

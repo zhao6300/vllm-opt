@@ -279,8 +279,12 @@ class B12xPcieDmaAllReduce:
     and applies only to BF16 calls whose per-rank shard is a multiple of 128
     elements. b12x compiles its launchers per world size and wire mode only,
     so one plan serves every shape and CUDA graphs capture it directly. Eager
-    calls replay b12x's pre-captured power-of-two rings, prepared on the first
-    eager call.
+    lossless calls up to `VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES`
+    replay b12x's pre-captured power-of-two rings (BF16 prepared at init,
+    other dtypes on their first eager call); larger or compressed calls
+    launch the ring directly. All calls share one ring scratch, so an eager
+    call on a new stream first waits for the previous stream, and each
+    `graph_capture()` scope synchronizes the device on entry and exit.
     """
 
     def __init__(self, group: ProcessGroup, device: int | str | torch.device):
@@ -296,7 +300,9 @@ class B12xPcieDmaAllReduce:
         self._runtime: Any = None
         self._plan: Any = None
         self._replays: dict[torch.dtype, bool] = {}
-        self._eager_stream: torch.cuda.Stream | None = None
+        # Stream of the last eager call; a call on another stream waits for it
+        # because every call shares one ring scratch.
+        self._last_stream: torch.cuda.Stream | None = None
 
         if not current_platform.is_cuda() or not (
             current_platform.is_device_capability_family(120)
@@ -380,6 +386,7 @@ class B12xPcieDmaAllReduce:
             self.max_bytes,
             self.wire_mode,
         )
+        self._maybe_prepare_replay(torch.bfloat16)
 
     def should_use(self, inp: torch.Tensor) -> bool:
         if self.disabled or not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
@@ -387,22 +394,25 @@ class B12xPcieDmaAllReduce:
         if not inp.is_contiguous() or inp.numel() % (self.world_size * 8):
             return False
         nbytes = inp.numel() * inp.element_size()
-        if not self.min_bytes <= nbytes <= self.max_bytes:
-            return False
-        if not torch.cuda.is_current_stream_capturing():
-            # One ordered channel: other eager streams keep NCCL.
-            stream = torch.cuda.current_stream(self.device)
-            if self._eager_stream is not None and stream != self._eager_stream:
-                return False
-        return True
+        return self.min_bytes <= nbytes <= self.max_bytes
 
     def _maybe_prepare_replay(self, dtype: torch.dtype) -> None:
         """Pre-capture b12x's eager replay rings for `dtype`, collectively."""
         if dtype in self._replays:
             return
+        # Replay rings are lossless only; compressed wires launch directly.
+        compressed = getattr(self._runtime, "_fp8", self.wire_mode not in ("0", "off"))
+        limit = min(
+            self.max_bytes, max(0, envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES)
+        )
+        elements = limit // dtype.itemsize
+        elements -= elements % (self.world_size * 8)
+        if compressed or elements <= 0 or limit < self.min_bytes:
+            self._replays[dtype] = False
+            return
         error: Exception | None = None
         try:
-            self._runtime.prepare_eager_replay(dtype)
+            self._runtime.prepare_eager_replay(dtype, max_elements=elements)
         except Exception as e:  # noqa: BLE001 - eager calls still run unreplayed
             error = e
         ok = _agree(self.group, error is None)
@@ -418,11 +428,33 @@ class B12xPcieDmaAllReduce:
 
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor:
         if not torch.cuda.is_current_stream_capturing():
-            if self._eager_stream is None:
-                self._eager_stream = torch.cuda.current_stream(self.device)
+            stream = torch.cuda.current_stream(self.device)
+            last = self._last_stream
+            if last is not None and last != stream:
+                # Order this call after the previous stream's ring traffic.
+                stream.wait_stream(last)
+            self._last_stream = stream
             self._maybe_prepare_replay(inp.dtype)
         out = torch.empty_like(inp)
         return self._runtime.all_reduce(inp, plan=self._plan, out=out)
+
+    @contextmanager
+    def capture(self):
+        """Fence eager ring traffic around a `graph_capture()` scope.
+
+        The captured graphs and eager calls share one ring scratch, so the
+        device is synchronized before capture starts and after it ends.
+        """
+        if self.disabled:
+            yield
+            return
+        torch.cuda.synchronize(self.device)
+        self._last_stream = None
+        try:
+            yield
+        finally:
+            torch.cuda.synchronize(self.device)
+            self._last_stream = None
 
     def destroy(self) -> None:
         runtime, self._runtime = self._runtime, None
