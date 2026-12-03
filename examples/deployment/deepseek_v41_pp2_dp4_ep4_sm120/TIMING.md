@@ -1,6 +1,6 @@
 # DeepSeek-V4.1 线上链路耗时实测
 
-**状态：** 实测记录，2026-11-21
+**状态：** 实测记录，2026-11-21；2026-12-03 增补 b12x 算子离线对比（§11）
 **被测部署：** 线上 PP2 × TP2 × DP2 + EP（与本目录 README 的 PP2 × TP1 × DP4
 不同），8 × RTX PRO 5000 72GB（SM120 / PCIe）
 
@@ -2138,9 +2138,9 @@ D=6）：
   caller scratch 不是这条翻转的机制。
 - **flip 是 batch 形状的函数，且逐码不同**。在 D=6 下扫 prefill 37..49
   （batch 43..55）：
-  - `cobalt-raven-0225`：pref 41/42（batch 47/48）、45/46（51/52）、49（55）翻；
+    - `cobalt-raven-0225`：pref 41/42（batch 47/48）、45/46（51/52）、49（55）翻；
     37–40、43/44、47/48 不翻；
-  - `hollow-raven-6153`：pref 37（batch 43）、41/42（47/48）翻；其余采样点不翻。
+    - `hollow-raven-6153`：pref 37（batch 43）、41/42（47/48）翻；其余采样点不翻。
   同一请求内容、同一条 decode 行，只有 batch 行数/偏移变了，说明是 shape 敏感的
   kernel 效应（MoE/EP 的按 token 路由和 combine 归约顺序是首要嫌疑），不是 decode
   路径特有的分支。
@@ -3848,6 +3848,7 @@ kernel 上，不能按类别直接比较）。前者是 §10.15 的 LB+填充问
 p50 的 3.6 倍），而那要靠均衡每步 token 或重叠来解决，不是改 LB。
 
 **可以试的方向**（按代价）：
+
 1. 让两侧每步 decode token 数对齐（现在只有 engine 内的
    `_balance_decode_microbatches`，没有跨 DP 的对齐）——需要调度器改动。
 2. 减少填充：`VLLM_DP_EAGER_PAD_TOKENS` 的 eager 回退只覆盖 PIECEWISE 步，decode
@@ -3889,6 +3890,7 @@ p50 的 3.6 倍），而那要靠均衡每步 token 或重叠来解决，不是�
 | ≤33K 或 0（6 个） | 15.9–24.3 tok/s |
 
 重 prefill 时单请求 decode 慢约 1/3，比填充的 2–3% 大一个量级。**机制待定**：
+
 - 首选解释是 **chunked prefill 抢步**：prefill 步 100–270 ms，decode 步 22 ms，8 条
   请求各 2 个 chunk 就能占掉 4 s 窗口的一半以上，decode 的步数自然变少。
 - 备选是 128K KV 从 LMCache/CPU 装载占 PCIe，与 RS/SendRecv 争用——但同一批 prompt
@@ -4414,3 +4416,333 @@ gemm 占比（25.7%）明显高于 nsys 口径（9–12%），**不能和 §10.2
 
 **结论**：这台机器上任何 CUPTI 路径（nsys、torch profiler、ncu attach）都不可靠。
 要做 kernel 级分析，只能每次重启后抓一次，或者换 ncu 启动方式。
+
+## 11. 2026-12-02/03 b12x 算子离线对比
+
+本节记录 2026-12-02/03 对 SM120 b12x 算子做的两轮离线微基准，回答"最近接入的
+b12x 开关各自值多少"。数字来自 `/tmp/bench_b12x/` 下的独立脚本，**不经过 serving**；
+live server（PP2 × TP4 × DP1，EP4，`moe_backend=flashinfer_cutlass`）在测试期间空闲，
+GPU 利用率采样为 0%。
+
+### 11.1 口径
+
+- **CUDA graph replay**：线上 decode/prefill 都在 graph 内，eager 计时会被
+  Python/launch 开销主导。例：b12x MXFP8 wo_b eager 121–149 µs，graph 内 11–12 µs。
+  下文都是 graph replay 的 min；p50 见脚本输出。
+- **合成权重**：WO 用与线上一致的 geometry（`groups=2, group_width=4096,
+  rank=1024, hidden=5120, heads_per_group=8, nope=448, rope=64`），MXFP8 32×32
+  UE8M0 随机权重/尺度；只比时间，不比数值。
+- **4 rank 集合通信**：GPU 4–7，hidden 5120；NCCL 基线是
+  `all_gather_into_tensor` / `reduce_scatter_tensor` / `all_reduce`，和 vLLM 的
+  等长路径一致。
+- **EP MoE 没有 kernel 级隔离**：`moe.ep_moe` 的 weight plan 需要 checkpoint 的
+  packed FP4 格式，改用 06:59 那次真实 run 的模型级 step 数据。
+- 脚本：`graph_wo.py`、`graph_rs.py`、`bench_collectives.py`、`bench_ar.py`、
+  `bench_mhc.py`。
+
+### 11.2 WO projection（`B12X_WO_PROJ=1`）
+
+单层耗时（µs，graph min）：b12x fused `run_inv_rope` vs stock
+（`fused_inv_rope_fp8_quant(quantize=False)` + bf16 grouped bmm + b12x MXFP8 wo_b）。
+
+| M | b12x | stock | 加速 |
+| ---: | ---: | ---: | ---: |
+| 1 | 17.4 | 21.1 | 1.22× |
+| 2 | 19.6 | 29.8 | 1.52× |
+| 6 | **19.6** | **29.9** | **1.53×** |
+| 8 | 20.1 | 29.8 | 1.48× |
+| 16 | 19.6 | 30.0 | 1.53× |
+| 32 | 19.6 | 32.1 | 1.64× |
+| 64 | 21.5 | 37.5 | 1.74× |
+| 128 | 29.3 | 56.0 | 1.91× |
+| 256 | 42.6 | 80.5 | 1.89× |
+| 512 | 74.4 | 91.8 | 1.23× |
+
+- decode M=6：省 **~10 µs/层**，20 层 ≈ **0.2 ms/step**。
+- 小 prefill M=128–256：省 **27–38 µs/层**，20 层 ≈ **0.5–0.8 ms/step**。
+- M=512 时收益收窄到 17 µs（1.23×），和 `WO_PROJ_MAX_TOKENS=512` 的 cap 一致。
+
+### 11.3 PCIe RS combine（`B12X_PCIE_RS=bf16|fp8`）
+
+4 rank、hidden 5120，graph min/µs：
+
+| rows/rank | NCCL RS | b12x fp8 | b12x bf16（线上） | bf16 加速 |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 | 19.7 | 11.9 | **11.3** | 1.74× |
+| 24 | 59.0 | 15.8 | **19.2** | 3.07× |
+| 128 | 134.8 | 57.0 | **85.7** | 1.57× |
+| 1024 | 925.3 | 362.1 | **665.2** | 1.39× |
+
+- 线上 decode 6–24 行/rank：bf16 RS 省 **8–40 µs/层**，20 层 ≈ **0.16–0.8 ms/step**。
+- fp8 更快，但每个 partial 多一次 FP8 rounding；线上选 bf16 是稳的。
+
+### 11.4 EP MoE（`B12X_EP_MOE=1`）
+
+模型级对比（PP2 × TP4 × EP4，单请求 decode，每步 6 个 verify token）：
+
+| 配置 | step p50 | PP0 exec | PP1 exec |
+| --- | ---: | ---: | ---: |
+| 05:57 `moe_backend=flashinfer_cutlass`（WO+mHC） | **8.70 ms** | 8.5–8.7 | 3.65–3.80 |
+| 06:59 `moe_backend=b12x` + EP MoE + TP AR | **10.05 ms** | 9.97–10.07 | 4.41–4.47 |
+
+同样的 6-token verify batch，**+1.35 ms/step（~15%）**。EP MoE 是 W4A16（BF16
+激活），线上 `flashinfer_cutlass` 是 MXFP8 激活（W4A8），激活流量翻倍；tiny-M
+形状下 fused kernel 没有补回来。**保持关闭**。
+
+### 11.5 mHC（`B12X_MHC=1`）
+
+单层耗时（µs，graph min）：b12x `norm.mhc` vs TileLang。
+
+| T | b12x pre | TileLang pre | pre 加速 | b12x post_pre | TileLang post_pre | post 加速 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 | **9.9** | 17.5 | **1.77×** | 10.2 | 9.7 | 0.95× |
+| 16 | **13.4** | 17.5 | **1.31×** | 16.4 | 13.9 | 0.85× |
+| 32 | 21.8 | 17.6 | 0.81× | 28.3 | 21.6 | 0.76× |
+| 64 | 38.2 | 17.6 | 0.46× | 51.8 | 20.1 | 0.39× |
+| 128 | 63.1 | 19.4 | 0.31× | 73.3 | 21.9 | 0.30× |
+| 256 | 115.3 | 19.4 | 0.17× | 136.8 | 25.7 | 0.19× |
+| 512 | 130.4 | 23.8 | 0.18× | 137.9 | 33.9 | 0.25× |
+| 1024 | 181.8 | 44.4 | 0.24× | 205.9 | 83.6 | 0.41× |
+| 2048 | 331.4 | 79.2 | 0.24× | 341.6 | 230.1 | 0.67× |
+| 4096 | 601.8 | 306.5 | 0.51× | 632.4 | 630.4 | 1.00× |
+| 8192 | 1919.6 | 634.4 | 0.33× | 1989.2 | 1279.7 | 0.64× |
+
+- decode T=6：pre 省 **7.6 µs/层**，post 基本持平；20 层 ≈ **0.15 ms/step**。
+- T≥32：pre 慢 1.2–6×，post 慢 1.3–5×；prefill chunk 2048 时每层多 ~250 µs，
+  20 层就是 **+5 ms/prefill stage**。
+- 交叉点约 **T=16–24**。当前 online 没设
+  `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS`，默认 8192，prefill 也在走 b12x。
+- **建议**：prefill 重要时设 `..._B12X_MHC_MAX_TOKENS=16`（或 32），decode 保留
+  1.3–1.8× 的 mHC 收益，T>16 自动回 TileLang。
+
+### 11.6 PCIe SP（`B12X_PCIE_SP=bf16`）
+
+4 rank、hidden 5120，graph min/µs：
+
+| rows/rank | NCCL AG | b12x AG bf16 | b12x AG fp8 | NCCL RS | b12x RS bf16 | b12x RS fp8 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 | 59.0 | **20.0** | **17.9** | 20.0 | **11.9** | **9.9** |
+| 24 | 104.1 | **66.2** | **42.7** | 59.0 | **20.1** | **16.0** |
+| 128 | 469.9 | **330.4** | **184.0** | 134.8 | **85.6** | **56.8** |
+| 1024 | 3634.6 | 回退 NCCL | 回退 NCCL | 923.8 | **662.9** | **362.1** |
+
+- decode 6 行：AG 2.95×、RS 1.68×；24 行：AG 1.57×、RS 2.94×。
+- rows=1024 的 all-gather 返回 None（回退 NCCL）：b12x AG 的 IPC staging 在
+  1024 行/rank 这个上限附近建不起来，线上 `..._AG_MAX_TOKENS=1024` 的边界要留意。
+
+### 11.7 MoE dispatch all-gather（`B12X_PCIE_AG=1`）
+
+packed hidden + topk weights + topk ids，graph min/µs：
+
+| rows/rank | NCCL packed AG | b12x `gather_rows` | 加速 |
+| ---: | ---: | ---: | ---: |
+| 6 | 26.3 | **18.0** | 1.46× |
+| 24 | 69.1 | **36.5** | 1.89× |
+| 128 | 141.0 | **136.9** | 1.03× |
+| 1024 | 952.0 | **812.7** | 1.17× |
+
+decode 收益明显（~8–33 µs/层），prefill 大 batch 收益变小。
+
+### 11.8 PCIe DMA all-reduce（`ALLREDUCE_USE_B12X_PCIE_DMA=1`，i8_ring）
+
+4 rank、hidden 5120，graph min/µs：
+
+| rows | bytes | NCCL AR | b12x DMA | 加速 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1.3 MB | 83.6 | **69.3** | 1.21× |
+| 512 | 5.2 MB | 243.4 | **132.4** | 1.84× |
+| 1024 | 10.5 MB | 443.9 | **195.9** | 2.27× |
+| 2048 | 21 MB | 860.8 | **347.9** | 2.47× |
+
+大消息（prefill 的 TP all-reduce）收益 1.8–2.5×，是当前 online 配置里除 SP 外
+最大的通信收益。
+
+### 11.9 PCIe oneshot all-reduce（`ALLREDUCE_USE_B12X_PCIE=1`，≤419 KB）
+
+**没有测出干净数据**：b12x 的 oneshot graph 通道要求 `prepare_graph_all_reduce()`，
+这个 flashinfer 0.7.6 wheel 里没有该入口；standalone harness 在 eager 和 graph 下
+都报 `oneshot graph resources were not bound during preparation`。线上 wrapper 会
+初始化它，但是否真正命中还取决于 `cudagraph_capture_sizes` 是否已填充（当前 args
+里是 `null`）。建议在线上日志里确认 oneshot 是否实际被调用；如果没命中，小 TP
+all-reduce 仍在走 NCCL，这不算问题，只是这个开关没生效。
+
+### 11.10 当前 online 配置的 step 对比
+
+| 配置 | decode step |
+| --- | ---: |
+| 05:57 WO + mHC（`flashinfer_cutlass`） | 8.70 ms |
+| 06:59 WO + mHC + EP MoE + TP AR | 10.05 ms |
+| **08:56 当前配置**：WO + mHC + `PCIE_RS=bf16` + AG + SP + AR + DMA，EP MoE off | **7.17 ms** |
+
+当前配置的 PP0 execute 7.16 ms、PP1 execute 3.04 ms，acceptance 3.39–3.66。
+和离线数据一致：WO、RS、SP、AG、DMA 都是正收益，EP MoE 是负收益；mHC 在 decode
+是正收益、prefill 是负收益。
+
+**汇总**：
+
+| 配置项 | 结论 |
+| --- | --- |
+| WO projection | 正收益，1.2–1.9× |
+| PCIe RS bf16 | 正收益，1.4–3.1× |
+| PCIe SP bf16 | 正收益，AG 1.4–3×、RS 1.4–3× |
+| MoE dispatch AG | 正收益，decode 1.5–1.9×，prefill ~1.0–1.2× |
+| PCIe DMA AR (i8_ring) | 正收益，1.8–2.5×（大消息） |
+| PCIe oneshot AR | 未能离线隔离；需确认线上是否命中 |
+| mHC | decode T≤16 赢 1.3–1.8×；T≥32 输 1.2–6×，建议 cap 到 16/32 |
+| EP MoE | 负收益（+1.35 ms/step），保持关闭 |
+
+### 11.11 其它潜在项的第二轮离线测试（2026-12-03）
+
+针对 §11.10 列出的"还没验证"项补测。仍然全部是 CUDA graph replay，live server 空闲。
+
+**DMA wire mode：i8_ring vs lossless**（4 rank，hidden 5120，graph min/µs）：
+
+| rows | bytes | NCCL | i8_ring | lossless |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1.3 MB | 85.9 | **69.3** | 83.6 |
+| 512 | 5.2 MB | 243.4 | **132.4** | 161.4 |
+| 1024 | 10.5 MB | 444.0 | **195.9** | 298.6 |
+| 2048 | 21 MB | 861.7 | **347.9** | 582.3 |
+
+i8_ring 比 lossless 快 1.2–1.7×，但 lossy；而且日志里 i8_ring 下
+`b12x PCIe DMA eager replay ... unavailable (eager replay requires an open
+lossless DMA ring)`，eager prefill 的 DMA all-reduce 直接 launch ring。
+decode graph 不受影响。
+
+**eager 路径**（同一 4 rank，直接 `all_reduce`，不捕获 graph，min/µs）：
+
+| rows | bytes | NCCL | i8_ring | lossless |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 1.3 MB | **82.9** | 536.5 | 446.4 |
+| 512 | 5.2 MB | **240.5** | 1023.1 | 819.8 |
+| 1024 | 10.5 MB | **445.8** | 1017.6 | 812.0 |
+| 2048 | 21 MB | 859.1 | 1018.6 | **822.2** |
+| 3200 | 31.25 MB | 1318.6 | 997.1 | **901.7** |
+| 4096 | 40 MB | 1696.4 | **1017.2** | 1152.7 |
+| 6553 | 64 MB | 2726.7 | **1122.6** | 1830.2 |
+
+- eager 下 b12x DMA 有 ~0.4–0.8 ms 的固定开销；i8_ring 的 crossover 约
+  **24 MiB**，lossless 约 **15 MiB**。低于 crossover 时 NCCL 更快。
+- i8_ring 因为 eager replay 不可用，在 1.3–21 MB 比 lossless 再慢 20–25%；
+  40 MB 以上反超 lossless。
+- 已实现 gate：`VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES`（默认 0，
+  保持旧行为）。eager 且 `nbytes < 阈值` 时 `should_use` 返回 False，落到
+  NCCL；CUDA graph 不受影响。当前 i8_ring 配置建议设 **24 MiB**
+  （`25165824`）。
+
+**Prefill fused indexer top-k（`FUSED_INDEXER_TOPK_PREFILL=1`）**：
+
+MXFP4 cache（线上 `indexer_kv_dtype=mxfp4`）下，dense = `fp8_fp4_mqa_logits`
+
+- `get_indexer_topk("per_row")`；graph min/µs：
+
+| T | K | H | dense | fused | 加速 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 131072 | 32 | 792.2 | **156.8** | **5.05×** |
+| 64 | 131072 | 64 | 733.8 | **239.0** | **3.07×** |
+| 512 | 65536 | 64 | 1211.0 | **966.3** | 1.25× |
+| 8192 | 8192 | 32 | 669.3 | **539.3** | 1.24× |
+| 2048 | 8192 | 32 | 277.2 | 262.8 | 1.06× |
+| 2048 | 32768 | 32 | 1219.2 | 1201.8 | 1.01× |
+
+- 长 key / 小 row（128K keys、64 rows）是 3–5×；8K keys 是 1.0–1.25×。
+- FP8 q/k 路径只有 1.07–1.19×；线上是 MXFP4 cache，所以上表是相关口径。
+- 当前配置 `FUSED_INDEXER_TOPK_PREFILL=0`，阈值 `MIN_KEYS=8192`、
+  `MIN_ROWS=2048` 已经设好；**建议打开**，长 prefill 收益最大。
+
+**FP8 cache writer（`FP8_CACHE_WRITER=1`）**：
+
+`rope_quant_insert` 的 stock Triton kernel vs `_gptj_rotate_latent_kernel` +
+FlashInfer writer，graph min/µs：
+
+| T | stock | FlashInfer | 加速 |
+| ---: | ---: | ---: | ---: |
+| 6 | 6.5 | 7.3 | 0.89× |
+| 64 | 6.8 | 7.2 | 0.94× |
+| 512 | 6.9 | 7.2 | 0.96× |
+| 2048 | 7.2 | 8.4 | 0.86× |
+| 8192 | 11.1 | 23.2 | 0.48× |
+
+FlashInfer writer 在所有 token 数下都更慢（多一个 rotation kernel + host 侧
+slot 转换）；**保持 `FP8_CACHE_WRITER=0`**，当前配置是对的。
+
+**PCIe oneshot all-reduce**：仍然没有独立数字。b12x 的 graph 通道需要
+`prepare_graph_all_reduce()`，这个 wheel 没有该入口；standalone harness 在
+eager/graph 下都报 `oneshot graph resources were not bound during preparation`。
+线上 vLLM 的 `graph_capture` 路径会绑定通道，日志里没有相关 warning，大概率命中；
+但离线无法隔离。
+
+**只能做模型级 A/B 的项**（离线微基准给不了答案）：
+
+- MegaMoE：`VLLM_FLASHINFER_MOE_EP_SM120=1` + `--moe-backend
+  flashinfer_moe_ep_cutedsl` + `--all2all-backend passthrough`，是 dispatch +
+  expert GEMM + combine 的 fused megakernel，可能显著超过当前 7.2 ms，但需要
+  整模型 run。
+- `VLLM_PREFILL_COMPUTE_SHARE` / `..._DECODE_MS`：调度器层的 prefill/decode
+  算力分配，需要真实并发扫参。
+- `VLLM_DP_EAGER_PAD_TOKENS`、`VLLM_DP_LB_MAX_PENDING_REQUESTS`、
+  `--max-num-seqs`：负载相关，需要真实并发。
+- `NCCL_P2P_LEVEL=SYS`、`PYTORCH_CUDA_ALLOC_CONF=expandable_segments`、
+  `CAKE_MAX_TOKENS=384`：环境/配置级，需要整模型 run。
+
+### 11.12 CAKE page-footer KV 布局（`VLLM_FLASHINFER_DSV41_SM120_CAKE`）
+
+这是 DSv4.1 的 KV 布局开关：`CAKE=1` 把 528-byte SWA/main 记录从 per-token
+inline-scale 改成 page-footer（`page_size` 个 value 行后跟该页的 UE8M0 scales，
+288-byte FP4 extra 记录同理），decode 走 FlashInfer 的 `cake` 混合 cache kernel。
+两种布局不能共享 cache，所以不能像前面的 kernel 那样单独比；这里按 layer 级
+`_forward_decode`（`swa_only=True`，64 heads、head 512、topk 8）在两种布局上
+分别跑，graph min/µs：
+
+| T | sparse（inline） | cake（footer） | 加速 |
+| ---: | ---: | ---: | ---: |
+| 6 | 11.2 | **7.9** | 1.42× |
+| 64 | 19.2 | **12.0** | 1.60× |
+| 256 | 42.1 | **28.3** | 1.49× |
+| 384 | 58.6 | **40.1** | 1.46× |
+| 512 | 79.5 | **56.5** | 1.41× |
+| 1024 | 171.7 | **147.1** | 1.17× |
+
+- CAKE 在 decode 行 6–512 稳定快 1.4–1.6×；1024 行时按 cap 分多次 launch，
+  收益降到 1.17×。
+- T=6 的收益还包含避开 sparse 路径的 `MIN_TOKENS=65` padding。
+
+**`CAKE_MAX_TOKENS` 的 cap 对比**（cake 列，µs）：
+
+| T | cap 384 | cap 512 | cap 640 |
+| ---: | ---: | ---: | ---: |
+| 512 | 56.5 | 54.3 | 54.1 |
+| 576 | — | — | **58.8** |
+| 1024 | 147.1 | **134.8** | **134.8** |
+
+- 线上 `--max-num-seqs 96` × 6 个 verify token = **576 行**；cap 384 会把
+  576 行拆成 384+192 两次 launch，cap 640 一次覆盖。
+- split-K scratch 约 0.67 GB / 256 行（64 heads），所以 cap 384 ≈ 1.0 GB、
+  cap 640 ≈ 1.68 GB；用 0.7 GB 显存换一次 launch，高并发 decode 值得。
+- 如果显存紧，cap 512 是折中：512 行一次，1024 行两次。
+
+**注意**：`VLLM_KV_CACHE_LAYOUT`（NHD/HND/LBNHC…）是 vLLM 全局的 KV layout
+开关，不是 DSv4.1 这个；DSv4.1 的布局切换就是 CAKE。`FP8_CACHE_WRITER` 能写
+inline 和 footer 两种布局，但它本身比 stock 慢（§11.11），CAKE 不依赖它。
+
+### 11.13 BF16 compute route（`VLLM_FLASHINFER_DSV41_SM120_PRECISION=bf16`）
+
+`f4cb0e391c` 的 "V4.1 KV layouts on SM120" 对应的开关。**它不是布局改动**：
+528-byte / 288-byte 记录的布局不变，改的是 sparse-MLA wrapper 的 compute
+route（FP8 → BF16，先反量化 528-byte UE8M0 记录）。`CAKE` decode 本来就
+算 BF16，所以这个开关主要影响 prefill 和不用 CAKE 的 decode。
+
+layer 级 sparse decode（inline 布局，64 heads、head 512、topk 8，graph min/µs）：
+
+| T | fp8（默认） | bf16 | bf16 / fp8 |
+| ---: | ---: | ---: | ---: |
+| 6 | 11.2 | 10.4 | 1.08× |
+| 64 | 18.0 | 23.6 | 0.76× |
+| 256 | 42.1 | 48.8 | 0.86× |
+| 512 | 78.8 | 90.8 | 0.87× |
+| 1024 | 171.6 | 233.1 | 0.74× |
+
+- BF16 只在 T=6 略快（1.08×，噪声量级）；T≥64 慢 13–26%。
+- 它的价值是精度（单算子误差 0.2–0.3% vs FP8 的 3.2–3.9%），不是速度。
+- 纯速度保持默认 `fp8`；如果 prefill 精度是重点，再开 `bf16` 并单独测
+  prefill TTFT。
