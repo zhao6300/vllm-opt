@@ -10,8 +10,8 @@ use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
 use crate::utils::{
-    Marker, SpecialToken, attributed_with_markers, parse_any_marker, partial_prefix_len,
-    safe_text_len_mul,
+    Marker, MarkerStream, Scan, SpecialToken, attributed_with_markers, parse_any_marker,
+    partial_prefix_len, safe_text_len_mul, scan_markers,
 };
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
@@ -24,6 +24,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     before_end: &'static str,
     after_end: &'static str,
     implicit_end: Vec<Marker>,
+    implicit_close: Vec<Marker>,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -42,15 +43,24 @@ impl DelimitedReasoningParserBuilder {
             before_end: "",
             after_end: "",
             implicit_end: Vec::new(),
+            implicit_close: Vec::new(),
         }
     }
 
-    /// End reasoning when one of `markers` starts, emitting it as content.
+    /// Treat a block opened by one of `openers` inside reasoning as a
+    /// candidate tool call written without closing `</think>` first.
     ///
-    /// Used for a tool-call opener the model writes without closing
-    /// `</think>`, which the tool parser must still see.
-    pub(crate) fn with_implicit_end_markers(mut self, markers: Vec<Marker>) -> Self {
-        self.implicit_end = markers;
+    /// The model also drafts such blocks while it reasons, so the block is
+    /// held back until it is decided: a later end delimiter, or text after one
+    /// of `closers`, makes it reasoning; the end of the stream makes it
+    /// content for the tool parser.
+    pub(crate) fn with_implicit_end_markers(
+        mut self,
+        openers: Vec<Marker>,
+        closers: Vec<Marker>,
+    ) -> Self {
+        self.implicit_end = openers;
+        self.implicit_close = closers;
         self
     }
 
@@ -112,6 +122,8 @@ impl DelimitedReasoningParserBuilder {
             after_start: self.after_start,
             after_end: self.after_end,
             implicit_end: self.implicit_end,
+            implicit_close: self.implicit_close,
+            held_opener: None,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
@@ -146,8 +158,10 @@ pub(crate) struct DelimitedReasoningParser {
     end_token_id: u32,
     after_start: &'static str,
     after_end: &'static str,
-    /// Markers that end reasoning and pass through as content.
+    /// Openers of a block that may be a tool call written inside reasoning.
     implicit_end: Vec<Marker>,
+    /// Closers of that block.
+    implicit_close: Vec<Marker>,
 
     // Mutable state.
     current_in_reasoning: bool,
@@ -155,6 +169,19 @@ pub(crate) struct DelimitedReasoningParser {
     prompt_closed_reasoning: bool,
     buffer: DecodedText,
     pending_after: &'static str,
+    /// Byte length of an implicit opener at the start of `buffer` whose block
+    /// is held back until it is known to be reasoning or a tool call.
+    held_opener: Option<usize>,
+}
+
+/// What a held implicit block turned out to be.
+enum Held {
+    /// Undecided: keep holding.
+    Wait,
+    /// A draft inside reasoning: this many leading bytes are reasoning.
+    Reasoning(usize),
+    /// A tool call written without `</think>`: the whole buffer is content.
+    Content,
 }
 
 impl DelimitedReasoningParser {
@@ -164,6 +191,7 @@ impl DelimitedReasoningParser {
         self.current_in_reasoning = false;
         self.prompt_closed_reasoning = false;
         self.pending_after = "";
+        self.held_opener = None;
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
             prompt_token_ids,
             self.start_token_id,
@@ -234,7 +262,7 @@ impl DelimitedReasoningParser {
 
     /// Flush partial framing and delimiters as body text at end of stream.
     pub(crate) fn finish(&mut self) -> ReasoningDelta {
-        if self.current_in_reasoning {
+        if self.current_in_reasoning && self.held_opener.is_none() {
             self.drop_trailing_partial();
         }
         self.parse_buffer(true)
@@ -263,6 +291,23 @@ impl DelimitedReasoningParser {
     fn parse_buffer(&mut self, finishing: bool) -> ReasoningDelta {
         let mut delta = ReasoningDelta::default();
         loop {
+            if let Some(opener_len) = self.held_opener {
+                match self.resolve_held(opener_len, finishing) {
+                    Held::Wait => break,
+                    Held::Reasoning(len) => {
+                        self.held_opener = None;
+                        let body = self.buffer.drain_prefix(len);
+                        delta.push_reasoning(body);
+                    }
+                    Held::Content => {
+                        self.held_opener = None;
+                        self.current_in_reasoning = false;
+                        let body = self.buffer.drain_prefix(self.buffer.text.len());
+                        delta.push_content(body);
+                    }
+                }
+                continue;
+            }
             if !self.pending_after.is_empty() {
                 if self.buffer.text.starts_with(self.pending_after) {
                     let _ = self.buffer.drain_prefix(self.pending_after.len());
@@ -304,11 +349,8 @@ impl DelimitedReasoningParser {
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
                     if implicit {
-                        // The opener itself is content for the tool parser.
-                        let opener = self.buffer.drain_prefix(boundary_len);
-                        self.current_in_reasoning = false;
-                        self.pending_after = "";
-                        delta.push_content(opener);
+                        // Hold the block until it is known to be a draft or a call.
+                        self.held_opener = Some(boundary_len);
                     } else {
                         let _ = self.buffer.drain_prefix(boundary_len);
                         self.current_in_reasoning = !self.current_in_reasoning;
@@ -324,7 +366,11 @@ impl DelimitedReasoningParser {
                 // rest is held back. Fails only on an empty input.
                 None => {
                     let mut markers: Vec<&Marker> = vec![framed_marker, marker];
-                    markers.extend(self.implicit_end.iter());
+                    // Implicit openers only matter inside reasoning; in content
+                    // they would hold back the tool call meant for the tool parser.
+                    if self.current_in_reasoning {
+                        markers.extend(self.implicit_end.iter());
+                    }
                     safe_text_len_mul(&mut input, &markers).ok()
                 }
             };
@@ -335,6 +381,36 @@ impl DelimitedReasoningParser {
             }
         }
         delta
+    }
+
+    /// Decide a held implicit block that starts the buffer.
+    ///
+    /// The end delimiter after the opener means the block was drafted inside
+    /// reasoning. So does text after a closer, because a tool call ends the
+    /// turn. Otherwise the block is held, and at the end of the stream it is
+    /// a tool call written without `</think>`.
+    fn resolve_held(&self, opener_len: usize, finishing: bool) -> Held {
+        let mut input = attributed_with_markers(&self.buffer, &());
+        if finishing {
+            let _ = input.complete();
+        }
+        let start = input.offset();
+        let mut markers: Vec<&Marker> = vec![&self.framed_end, &self.end];
+        let delimiters = markers.len();
+        markers.extend(self.implicit_close.iter());
+        let undecided = if finishing { Held::Content } else { Held::Wait };
+        match scan_markers(&input, &markers, start + opener_len) {
+            Ok(Scan::Found { at, index }) if index < delimiters => Held::Reasoning(at - start),
+            Ok(Scan::Found { at, index }) => {
+                let close_end = at - start + markers[index].as_str().len();
+                if self.buffer.text[close_end..].trim().is_empty() {
+                    undecided
+                } else {
+                    Held::Reasoning(close_end)
+                }
+            }
+            _ => undecided,
+        }
     }
 
     fn push_body(&self, delta: &mut ReasoningDelta, body: DecodedText) {

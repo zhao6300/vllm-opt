@@ -604,8 +604,13 @@ fn deepseek_v41_wrapper_ends_reasoning_without_think_close() {
 
     let delta = push_str(&mut parser, "plan\n<｜DSML｜ calls>after");
 
+    // The block is held until it is known not to be a draft.
     assert_eq!(reasoning_str(&delta), Some("plan\n"));
-    assert_eq!(content_str(&delta), Some("<｜DSML｜ calls>after"));
+    assert_eq!(content_str(&delta), None);
+
+    let finish = parser.finish().unwrap();
+    assert_eq!(reasoning_str(&finish), None);
+    assert_eq!(content_str(&finish), Some("<｜DSML｜ calls>after"));
 }
 
 #[test]
