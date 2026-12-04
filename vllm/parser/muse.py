@@ -129,9 +129,11 @@ class MuseStreamingParserEngine(StreamingParserEngine):
         self._tool_body_pos = 0
         self._routed_header = False
 
-    def finish(self) -> list[SemanticEvent]:
+    def finish(self, *, drop_partial: bool = True) -> list[SemanticEvent]:
         events = self._process_scanner_items(self._scanner.flush_pending())
-        events.extend(self._process_lex_tokens(self._lexer.flush()))
+        events.extend(
+            self._process_lex_tokens(self._flush_lexer(drop_partial=drop_partial))
+        )
         events.extend(self._flush_header_tail())
         events.extend(self._flush_unframed_text())
         self._message_header_buffer = ""

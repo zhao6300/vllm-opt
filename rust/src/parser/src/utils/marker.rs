@@ -413,6 +413,27 @@ impl<'i, I: MarkerStream<'i>> Parser<I, &'i str, ErrMode<ContextError>> for &Mar
     }
 }
 
+/// Parse the first of `markers` that matches at the cursor.
+///
+/// Returns the matched spelling. Reports `Incomplete` when no marker matched
+/// but one could with more input, so streaming callers hold the partial.
+pub(crate) fn parse_any_marker<'i, I, M>(input: &mut I, markers: &[M]) -> ModalResult<&'i str>
+where
+    I: MarkerStream<'i>,
+    M: MarkerLike,
+{
+    let mut incomplete = None;
+    for marker in markers {
+        let marker = marker.as_marker();
+        match marker.parse_next(input) {
+            Ok(text) => return Ok(text),
+            Err(ErrMode::Backtrack(_)) => {}
+            Err(error) => incomplete = Some(error),
+        }
+    }
+    Err(incomplete.unwrap_or_else(|| ErrMode::Backtrack(ContextError::new())))
+}
+
 #[cfg(test)]
 mod tests {
     use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};

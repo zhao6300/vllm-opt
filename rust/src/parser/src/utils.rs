@@ -19,6 +19,7 @@ pub use marker::{
     Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, SpecialToken,
     attributed_with_markers,
 };
+pub(crate) use marker::parse_any_marker;
 
 /// Return the byte length of the longest proper prefix of `token` that is also
 /// a suffix of `buffer`.

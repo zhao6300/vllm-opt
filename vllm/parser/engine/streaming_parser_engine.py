@@ -293,10 +293,24 @@ class StreamingParserEngine:
                     )
         return events
 
-    def finish(self) -> list[SemanticEvent]:
+    def _flush_lexer(self, *, drop_partial: bool) -> list[LexToken]:
+        # Only visible text states can surface a truncated tool marker; a
+        # reasoning pass forwards its buffered text to the tool parser, and
+        # text inside a call is argument or name text that must be kept.
+        drop_partial_terminals = (
+            self.config.drop_partial_terminals
+            if drop_partial
+            and self.state in (ParserState.CONTENT, ParserState.REASONING)
+            else None
+        )
+        return self._lexer.flush(drop_partial_terminals=drop_partial_terminals)
+
+    def finish(self, *, drop_partial: bool = True) -> list[SemanticEvent]:
         events = self._process_scanner_items(self._scanner.flush_pending())
 
-        events.extend(self._process_lex_tokens(self._lexer.flush()))
+        events.extend(
+            self._process_lex_tokens(self._flush_lexer(drop_partial=drop_partial))
+        )
 
         if self._args_buffer:
             events.append(

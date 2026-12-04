@@ -9,7 +9,10 @@ use winnow::stream::StreamIsPartial;
 use xgrammar_structural_tag::format::Format;
 
 use super::{ReasoningDelta, ReasoningError, Result};
-use crate::utils::{Marker, SpecialToken, attributed_with_markers, safe_text_len_mul};
+use crate::utils::{
+    Marker, SpecialToken, attributed_with_markers, parse_any_marker, partial_prefix_len,
+    safe_text_len_mul,
+};
 
 /// Build a delimited reasoning parser with fixed text at each boundary.
 pub(crate) struct DelimitedReasoningParserBuilder {
@@ -20,6 +23,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     after_start: &'static str,
     before_end: &'static str,
     after_end: &'static str,
+    implicit_end: Vec<Marker>,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -37,7 +41,17 @@ impl DelimitedReasoningParserBuilder {
             after_start: "",
             before_end: "",
             after_end: "",
+            implicit_end: Vec::new(),
         }
+    }
+
+    /// End reasoning when one of `markers` starts, emitting it as content.
+    ///
+    /// Used for a tool-call opener the model writes without closing
+    /// `</think>`, which the tool parser must still see.
+    pub(crate) fn with_implicit_end_markers(mut self, markers: Vec<Marker>) -> Self {
+        self.implicit_end = markers;
+        self
     }
 
     /// Include a fixed prefix when it immediately precedes the start marker.
@@ -97,6 +111,7 @@ impl DelimitedReasoningParserBuilder {
             end_token_id,
             after_start: self.after_start,
             after_end: self.after_end,
+            implicit_end: self.implicit_end,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             buffer: DecodedText::default(),
@@ -131,6 +146,8 @@ pub(crate) struct DelimitedReasoningParser {
     end_token_id: u32,
     after_start: &'static str,
     after_end: &'static str,
+    /// Markers that end reasoning and pass through as content.
+    implicit_end: Vec<Marker>,
 
     // Mutable state.
     current_in_reasoning: bool,
@@ -217,7 +234,27 @@ impl DelimitedReasoningParser {
 
     /// Flush partial framing and delimiters as body text at end of stream.
     pub(crate) fn finish(&mut self) -> ReasoningDelta {
+        if self.current_in_reasoning {
+            self.drop_trailing_partial();
+        }
         self.parse_buffer(true)
+    }
+
+    /// Drop a trailing proper prefix of an implicit end marker.
+    ///
+    /// A stream cut inside a tool-call opener (`max_tokens`, a stop string)
+    /// would otherwise surface the fragment as reasoning.
+    fn drop_trailing_partial(&mut self) {
+        let mut drop = 0;
+        for marker in &self.implicit_end {
+            drop = drop.max(partial_prefix_len(&self.buffer.text, marker.as_str()));
+        }
+        if drop > 0 {
+            let keep = self.buffer.text.len() - drop;
+            let body = self.buffer.drain_prefix(keep);
+            let _ = self.buffer.take();
+            self.buffer = body;
+        }
     }
 
     /// Reasoning and content pieces keep the attributions of the tokens that
@@ -246,26 +283,50 @@ impl DelimitedReasoningParser {
                 // Partial delimiters at the end of the stream are body text.
                 let _ = input.complete();
             }
-            let boundary = alt((framed_marker, marker)).map(str::len).parse_next(&mut input);
+            let boundary = if self.current_in_reasoning {
+                match alt((framed_marker, marker)).parse_next(&mut input) {
+                    Ok(text) => Some((text.len(), false)),
+                    // A delimiter may start here once more input arrives.
+                    Err(ErrMode::Incomplete(_)) => None,
+                    Err(_) => parse_any_marker(&mut input, &self.implicit_end)
+                        .ok()
+                        .map(|text| (text.len(), true)),
+                }
+            } else {
+                alt((framed_marker, marker))
+                    .parse_next(&mut input)
+                    .ok()
+                    .map(|text| (text.len(), false))
+            };
             let body_len = match boundary {
-                Ok(boundary_len) => {
+                Some((boundary_len, implicit)) => {
                     // Zero-width tokens before the delimiter stay in the current state.
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
-                    let _ = self.buffer.drain_prefix(boundary_len);
-                    self.current_in_reasoning = !self.current_in_reasoning;
-                    self.pending_after = if self.current_in_reasoning {
-                        self.after_start
+                    if implicit {
+                        // The opener itself is content for the tool parser.
+                        let opener = self.buffer.drain_prefix(boundary_len);
+                        self.current_in_reasoning = false;
+                        self.pending_after = "";
+                        delta.push_content(opener);
                     } else {
-                        self.after_end
-                    };
+                        let _ = self.buffer.drain_prefix(boundary_len);
+                        self.current_in_reasoning = !self.current_in_reasoning;
+                        self.pending_after = if self.current_in_reasoning {
+                            self.after_start
+                        } else {
+                            self.after_end
+                        };
+                    }
                     continue;
                 }
-                // A delimiter may start here once more input arrives.
-                Err(ErrMode::Incomplete(_)) => None,
                 // Body text runs up to the next delimiter that may start; the
                 // rest is held back. Fails only on an empty input.
-                Err(_) => safe_text_len_mul(&mut input, &[framed_marker, marker]).ok(),
+                None => {
+                    let mut markers: Vec<&Marker> = vec![framed_marker, marker];
+                    markers.extend(self.implicit_end.iter());
+                    safe_text_len_mul(&mut input, &markers).ok()
+                }
             };
             let body = self.buffer.drain_prefix(body_len.unwrap_or(0));
             self.push_body(&mut delta, body);

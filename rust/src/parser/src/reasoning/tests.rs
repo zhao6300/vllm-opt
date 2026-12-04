@@ -8,9 +8,10 @@ use vllm_tokenizer::{DecodedText, DynTokenizer, TokenAnchor, TokenAttribution, T
 
 use super::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
-    DelimitedReasoningParser, DelimitedReasoningParserBuilder, Glm45ReasoningParser,
-    KimiReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
-    ReasoningParser, Result, SeedOssReasoningParser, Step3p5ReasoningParser,
+    DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser, DelimitedReasoningParser,
+    DelimitedReasoningParserBuilder, Glm45ReasoningParser, KimiReasoningParser,
+    MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta, ReasoningParser, Result,
+    SeedOssReasoningParser, Step3p5ReasoningParser,
 };
 
 pub(crate) const THINK_START_ID: u32 = 256;
@@ -209,6 +210,18 @@ fn delimited_families() -> Vec<FamilyCase> {
         (
             "deepseek_v3",
             DeepSeekV3ReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
+        (
+            "deepseek_v4",
+            DeepSeekV4ReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
+        (
+            "deepseek_v41",
+            DeepSeekV41ReasoningParser::create,
             THINK_START_ID,
             "</think>",
         ),
@@ -581,4 +594,45 @@ fn delimited_framing_preserves_body_token_attributions() {
     assert_eq!(collected.content_text, "    answer");
     assert_eq!(collected.reasoning_ids, [3, 4]);
     assert_eq!(collected.content_ids, [9]);
+}
+
+#[test]
+fn deepseek_v41_wrapper_ends_reasoning_without_think_close() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(&mut parser, "plan\n<｜DSML｜ calls>after");
+
+    assert_eq!(reasoning_str(&delta), Some("plan\n"));
+    assert_eq!(content_str(&delta), Some("<｜DSML｜ calls>after"));
+}
+
+#[test]
+fn deepseek_v41_orphan_invoke_stays_reasoning() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(&mut parser, "plan\n<｜DSML｜ invoke name=\"f\">");
+
+    assert_eq!(
+        reasoning_str(&delta),
+        Some("plan\n<｜DSML｜ invoke name=\"f\">")
+    );
+    assert_eq!(content_str(&delta), None);
+}
+
+#[test]
+fn deepseek_v41_partial_wrapper_at_eos_is_dropped() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(&mut parser, "plan\n<｜DSML｜ cal");
+    assert_eq!(reasoning_str(&delta), Some("plan\n"));
+
+    let finish = parser.finish().unwrap();
+    assert_eq!(reasoning_str(&finish), None);
+    assert_eq!(content_str(&finish), None);
 }
