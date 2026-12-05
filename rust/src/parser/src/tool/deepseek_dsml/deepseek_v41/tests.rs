@@ -154,7 +154,11 @@ fn wrapper_spelling_variants_open_a_tool_block() {
         let output = collect_stream(parser.as_mut(), &[&wire]);
         assert_eq!(output.normal_text(), "before", "{wrapper}");
         assert_eq!(output.calls().len(), 1, "{wrapper}");
-        assert_eq!(output.calls()[0].name.as_deref(), Some("lookup"), "{wrapper}");
+        assert_eq!(
+            output.calls()[0].name.as_deref(),
+            Some("lookup"),
+            "{wrapper}"
+        );
     }
 }
 

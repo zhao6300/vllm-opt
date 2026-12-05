@@ -35,12 +35,9 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
-    supports_dense_mha_prefill = False
-    # SM120 sparse MLA implements only the sparse-MQA path and has no
-    # masked-MHA prefill kernel. The prefill dispatcher in mla_attention reads
-    # ``self.impl.masked_mha_available`` unconditionally for any sparse impl, so
-    # it must exist here (the generic impl only sets it in __init__, which this
-    # subclass does not inherit) and be False to keep the masked-MHA branch off.
+    # No masked-MHA prefill kernel; the sparse MLA layer reads this whenever a
+    # top-k mask workspace exists, and the generic impl only sets it in
+    # `__init__`, which this subclass does not inherit.
     masked_mha_available = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
@@ -95,6 +92,7 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             topk_indices_buffer=topk_indices_buffer,
             **mla_args,
         )
+        self.supports_dense_mha_prefill = self.qk_rope_head_dim > 0
         vllm_config = get_current_vllm_config()
         model_type = None
         if vllm_config.model_config is not None:

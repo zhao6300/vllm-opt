@@ -88,6 +88,7 @@ from vllm.model_executor.model_loader.weight_checksum import (
     compute_tensor_digests,
     zero_weights,
 )
+from vllm.model_executor.models.interfaces import pp_tensors_are_sequence_sharded
 from vllm.model_executor.warmup.kernel_warmup import kernel_warmup
 from vllm.multimodal.gpu_ipc_memory import reserve_mm_ipc_gpu_memory
 from vllm.platforms import current_platform
@@ -142,7 +143,7 @@ from vllm.v1.worker.startup_plan import (
     maybe_save_startup_plan,
 )
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
-from vllm.v1.worker.workspace import init_workspace_manager
+from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
@@ -342,6 +343,9 @@ class Worker(WorkerBase):
         # Send buffers for PP intermediate tensors (VLLM_PP_SEND_BUFFERS);
         # built in load_model on non-last PP ranks, else sends wait per step.
         self._pp_send_ring: PPSendRing | None = None
+        # NCCL slices a tensor across TP ranks and all-gathers it on receive.
+        # A sequence-sharded model's TP-local tensors are sent whole instead.
+        self._pp_all_gather_tensors: dict[str, bool] | None = None
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
@@ -478,10 +482,18 @@ class Worker(WorkerBase):
         self.sleep_mode_backend.discard(tags)
 
     def checkpoint_prepare(self) -> None:
+        # Connectors are created after the communicators, so release them first.
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_prepare()
         checkpoint_prepare_distributed_state()
 
-    def checkpoint_restore(self) -> None:
+    def checkpoint_restore(self, kv_engine_id: str | None = None) -> None:
+        if kv_engine_id is not None:
+            assert self.vllm_config.kv_transfer_config is not None
+            self.vllm_config.kv_transfer_config.engine_id = kv_engine_id
         checkpoint_restore_distributed_state()
+        if has_kv_transfer_group():
+            get_kv_transfer_group().checkpoint_restore()
 
     def _weight_checksum_prefix(self) -> str:
         # data_parallel_rank is 0 in dense workers; only the index is unique.
@@ -773,7 +785,11 @@ class Worker(WorkerBase):
             # After init_device, so memory profiling counts its buffers.
             from vllm.distributed.pp_transport import create_pp_transport
 
-            self._pp_transport = create_pp_transport(self.vllm_config, persistent)
+            self._pp_transport = create_pp_transport(
+                self.vllm_config, persistent, self.model_runner.pp_handler
+            )
+        if pp_tensors_are_sequence_sharded(self.get_model()):
+            self._pp_all_gather_tensors = {"hidden_states": False, "residual": False}
 
         # Allocated before memory profiling so the KV cache budget sees them.
         # A transport already copies the payload out, so the ring is redundant.
@@ -843,6 +859,11 @@ class Worker(WorkerBase):
         may borrow its memory; see `EngineCore._set_kv_cache_reclaimable`."""
         self._kv_cache_reclaimable = reclaimable
 
+    def _reserve_dbo_workspaces(self) -> None:
+        # DBO runs the target model on lane 0. The DSpark draft runs outside
+        # the microbatch runner, so its lane only needs microbatch 0.
+        current_workspace_manager().reserve_ubatch_workspaces(lane=0)
+
     @torch.inference_mode()
     def determine_available_memory(self) -> int:
         """Profiles the peak memory usage of the model to determine how much
@@ -866,6 +887,7 @@ class Worker(WorkerBase):
                 self.model_runner.profile_run(
                     randomize_inputs=self.randomize_dummy_inputs
                 )
+                self._reserve_dbo_workspaces()
 
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
@@ -904,6 +926,7 @@ class Worker(WorkerBase):
             set_current_vllm_config(self.vllm_config),
         ):
             self.model_runner.profile_run(randomize_inputs=self.randomize_dummy_inputs)
+            self._reserve_dbo_workspaces()
 
         # Profile CUDA graph memory if graphs will be captured. The runner
         # decides itself, since encoder graphs don't depend on cudagraph_mode.
@@ -1647,10 +1670,11 @@ class Worker(WorkerBase):
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         # Pipeline payloads are model-owned state with a block axis, not token
         # slices; send them whole instead of letting the PP path split them.
+        # Sequence-sharded models also send their TP-local tensors whole.
         all_gather_tensors = {
             key: False
             for key in getattr(self.model_runner, "pipeline_payload_keys", ())
-        }
+        } | (self._pp_all_gather_tensors or {})
         if forward_pass and self._pp_transport and not get_pp_group().is_first_rank:
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
         elif forward_pass and not get_pp_group().is_first_rank:

@@ -128,6 +128,8 @@ mod tests {
         assert!(should_offload("/v1/chat/completions"));
         assert!(should_offload("/v1/completions"));
         assert!(should_offload("/v1/responses"));
+        assert!(should_offload("/v1/messages"));
+        assert!(should_offload("/v1/messages/count_tokens"));
         assert!(should_offload("/tokenize"));
         assert!(should_offload("/detokenize"));
         assert!(should_offload("/inference/v1/generate"));

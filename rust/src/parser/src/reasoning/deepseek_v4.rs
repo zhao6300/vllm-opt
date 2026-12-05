@@ -19,13 +19,13 @@ use super::{
     Result,
 };
 use crate::output_grammar::{self, OutputGrammarContext};
-use crate::utils::{Marker, SpecialToken};
+use crate::utils::{Marker, MarkerToken};
 
 const DSML: &str = "｜DSML｜";
 
 /// Resolve the wrapper markers `{open}｜DSML｜{name}>` against the tokenizer.
 fn wrapper_markers(tokenizer: &dyn Tokenizer, open: &str, names: &[&str]) -> Vec<Marker> {
-    let dsml = tokenizer.token_to_id(DSML).map(|id| SpecialToken {
+    let dsml = tokenizer.token_to_id(DSML).map(|id| MarkerToken {
         text: DSML.to_string(),
         id,
     });
@@ -37,7 +37,7 @@ fn wrapper_markers(tokenizer: &dyn Tokenizer, open: &str, names: &[&str]) -> Vec
                 Some(dsml) => {
                     let (before, after) =
                         spelling.split_once(DSML).expect("every DSML marker contains `｜DSML｜`");
-                    Marker::text(before).then_special(dsml).then_text(after)
+                    Marker::text(before).then_token(dsml).then_text(after)
                 }
                 None => Marker::text(spelling),
             }

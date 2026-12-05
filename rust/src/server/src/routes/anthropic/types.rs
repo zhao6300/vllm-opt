@@ -17,7 +17,7 @@ use serde_json::{Map, Value};
 
 use crate::error::ApiError;
 use crate::routes::inference::generate::MmPayload;
-use crate::routes::openai::utils::types::deserialize_request_top_k;
+use crate::routes::openai::utils::types::{VllmXargs, deserialize_request_top_k};
 
 /// A `system` prompt or message `content`: a string or content blocks.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -430,7 +430,7 @@ pub struct MessagesRequest {
     #[serde(default)]
     pub ec_transfer_params: Option<HashMap<String, Value>>,
     #[serde(default)]
-    pub vllm_xargs: Option<HashMap<String, Value>>,
+    pub vllm_xargs: Option<VllmXargs>,
 }
 
 fn null_as_false<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {

@@ -74,6 +74,7 @@ async fn main() -> Result<()> {
         client_index: CLIENT_INDEX,
         engine_stats_enabled: true,
         expose_deployment_info: false,
+        assign_kv_event_addresses: false,
     })
     .await
     .context("failed to connect to external vLLM engine")?;

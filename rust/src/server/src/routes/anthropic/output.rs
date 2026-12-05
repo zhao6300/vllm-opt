@@ -566,6 +566,7 @@ mod tests {
             ChatEvent::Start {
                 prompt_token_ids: Arc::from(vec![1, 2, 3]),
                 prompt_logprobs: None,
+                prompt_cache_usage: Default::default(),
             },
             text(AssistantBlockKind::Reasoning, "think"),
             text(AssistantBlockKind::Text, ""),
