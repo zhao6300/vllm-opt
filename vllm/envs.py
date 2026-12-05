@@ -75,6 +75,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES: str = "plain,source,consumer"
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS: int = 64
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES: bool = False
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS: int = 2048
     VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
@@ -1365,10 +1366,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Prefill form of the same kernel: the ragged `dsa_indexer_det_topk` entry
     # point scores flat queries against flat keys with `cu_seqlens` and
     # `q_causal_offsets`, replacing the dense paged-logits + top-k chain on the
-    # plain indexer layers (candidate source/consumer need the logits). Off
-    # keeps the dense path.
+    # plain indexer layers. Off keeps the dense path.
     "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL", "0"))
+    ),
+    # Also fuse the candidate source/consumer prefill layers, which otherwise
+    # need the full logits. Requires the ragged candidate form of the SM120
+    # kernel (FlashInfer 0.7.7+); off keeps them dense.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES",
+                "0",
+            )
+        )
     ),
     # Shortest prefill key segment the ragged fused kernel takes; shorter
     # chunks stay dense, where the fused kernel's per-row setup is not

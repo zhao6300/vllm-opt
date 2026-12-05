@@ -842,6 +842,52 @@ def _sm120_fused_indexer_topk_kwargs(
 _SM120_FUSED_PREFILL_LONG_KEYS = 1 << 16
 
 
+def _sm120_prefill_candidate_kwargs(
+    q: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+    topk_tokens: int,
+) -> dict[str, torch.Tensor | int] | None:
+    """Candidate source/consumer kwargs for the ragged fused prefill, else None.
+
+    The ragged form scores unlisted blocks at -inf and returns unlisted keys
+    when a row lists fewer than `top_k` of them; the sparse MLA reads indices
+    only, so require the listed blocks to cover `top_k` keys.
+    """
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES:
+        return None
+    if candidate_blocks is None or candidate_blocks.dtype != torch.int32:
+        return None
+    if (
+        candidate_blocks.dim() != 2
+        or not candidate_blocks.is_contiguous()
+        or candidate_blocks.device != q.device
+        or int(candidate_blocks.shape[0]) != int(q.shape[0])
+    ):
+        return None
+    blocks = int(candidate_blocks.shape[1])
+    if candidate_write:
+        if candidate_block_size not in (8, 16) or blocks > 4096:
+            return None
+        return {
+            "candidate_out": candidate_blocks,
+            "candidate_block_size": candidate_block_size,
+        }
+    if (
+        candidate_block_size < 8
+        or candidate_block_size & (candidate_block_size - 1)
+        or candidate_block_size > 128
+        or blocks * candidate_block_size > 16384
+        or blocks * candidate_block_size < topk_tokens
+    ):
+        return None
+    return {
+        "candidate_blocks": candidate_blocks,
+        "candidate_block_size": candidate_block_size,
+    }
+
+
 def _sm120_fused_indexer_topk_prefill_kwargs(
     q: torch.Tensor,
     q_scale: torch.Tensor | None,
@@ -853,17 +899,27 @@ def _sm120_fused_indexer_topk_prefill_kwargs(
     use_fp4_cache: bool,
     topk_tokens: int,
     candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
     candidate_write: bool,
 ) -> dict[str, torch.Tensor | int] | None:
     """Keyword arguments for the ragged SM120 fused indexer top-k, else None.
 
     The plain prefill layers score flat queries against the gathered flat keys
-    with `cu_seqlens` and `q_causal_offsets`; the candidate source/consumer need
-    the full logits, so they stay dense.
+    with `cu_seqlens` and `q_causal_offsets`. The candidate source/consumer
+    stay dense unless
+    `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES` is set.
     """
     if not sm120_fused_indexer_topk_prefill_enabled():
         return None
-    if candidate_blocks is not None or candidate_write:
+    has_candidates = candidate_blocks is not None or candidate_write
+    candidate_kwargs = (
+        _sm120_prefill_candidate_kwargs(
+            q, candidate_blocks, candidate_block_size, candidate_write, topk_tokens
+        )
+        if has_candidates
+        else None
+    )
+    if has_candidates and candidate_kwargs is None:
         return None
     if chunk.cu_seqlens_q is None or chunk.q_causal_offsets is None:
         return None
@@ -925,13 +981,16 @@ def _sm120_fused_indexer_topk_prefill_kwargs(
         ):
             return None
         key_scales = k_scale.squeeze(-1)
-    return {
+    kwargs: dict[str, torch.Tensor | int] = {
         "top_k": topk_tokens,
         "ratio": chunk.compress_ratio,
         "q_causal_offsets": chunk.q_causal_offsets,
         "k_scale": key_scales,
         "q_scale": q_scale,
     }
+    if candidate_kwargs is not None:
+        kwargs.update(candidate_kwargs)
+    return kwargs
 
 
 @lru_cache(maxsize=128)
@@ -1339,7 +1398,12 @@ def sparse_attn_indexer(
                     topk_indices,
                     use_fp4_cache,
                     topk_tokens,
-                    candidate_blocks,
+                    (
+                        candidate_blocks[row_start:row_end]
+                        if candidate_blocks is not None
+                        else None
+                    ),
+                    candidate_block_size,
                     candidate_write,
                 )
             ) is not None:
