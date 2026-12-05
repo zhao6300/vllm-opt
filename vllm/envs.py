@@ -416,6 +416,9 @@ if TYPE_CHECKING:
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
+    VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
+    VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
+    VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3011,6 +3014,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for the default value of 1024 tokens.
     "VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD", "1024")
+    ),
+    # DeepSeek-V4.1 decode overlap experiments, off by default.
+    # EARLY_PDL_TRIGGER: the TileLang mHC kernels and the fused Q/KV norm +
+    # MXFP8 quant trigger their PDL dependents right after their own
+    # grid-dependency wait instead of after their last store, so a dependent
+    # launched with PDL runs the part before its own wait (e.g. loading its
+    # weights) while they finish. Dependents still wait for their inputs.
+    "VLLM_DSV41_EARLY_PDL_TRIGGER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_EARLY_PDL_TRIGGER", "0"))
+    ),
+    # INDEXER_Q_OVERLAP: project the sparse indexer's queries (wq_b, RoPE and
+    # quant) on an aux stream beside the attention Q chain and the compressor,
+    # instead of after the Q chain. FULL CUDA graph capture only; at most
+    # VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD tokens.
+    "VLLM_DSV41_INDEXER_Q_OVERLAP": lambda: bool(
+        int(os.getenv("VLLM_DSV41_INDEXER_Q_OVERLAP", "0"))
+    ),
+    # ENGRAM_KV_LOOKAHEAD: before the layer that precedes an Engram layer,
+    # gather that Engram's rows and run its wkv GEMM on a side stream, so it
+    # overlaps the preceding layer. Collectives stay on the main stream in
+    # layer order. FULL CUDA graph capture only.
+    "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: bool(
+        int(os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0"))
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

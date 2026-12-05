@@ -27,7 +27,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
 import numpy as np
 import torch
@@ -1595,6 +1595,16 @@ def _engram_unpack_fp8_kernel(
     tl.store(scales + layer * scales_stride + offset, scale)
 
 
+def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether `a` and `b` view the same elements of the same storage."""
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
+
+
 class EngramBatch:
     """Stage every Engram layer's WKV input as MXFP8 with one exchange."""
 
@@ -1729,6 +1739,8 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    # `start_kv`'s result: (hash_ids, wkv input, local wkv output, done event).
+    _early_kv: tuple[torch.Tensor, Any, torch.Tensor, torch.cuda.Event] | None = None
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.
@@ -1914,10 +1926,17 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
-        if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+        early, self._early_kv = self._early_kv, None
+        if early is not None:
+            # Join even a result for other rows, so the side stream never
+            # stays forked from a capture.
+            torch.cuda.current_stream().wait_event(early[3])
+        if early is not None and _same_view(early[0], hash_ids):
+            kv = early[2]
+            if self.wkv.gather_output and self.wkv.tp_size > 1:
+                kv = tensor_model_parallel_all_gather(kv)
         else:
-            kv = self.wkv(self.embed(hash_ids).flatten(-2))
+            kv = self.wkv(self._wkv_input(hash_ids))
         if self._gather_columns is not None:
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
@@ -1933,6 +1952,34 @@ class Engram(nn.Module):
                 token_mask = token_mask[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+
+    def _wkv_input(self, hash_ids: torch.Tensor) -> Any:
+        if self._batch is not None:
+            return self._batch.wkv_input(self, hash_ids.shape[0])
+        return self.embed(hash_ids).flatten(-2)
+
+    def start_kv(
+        self, hash_ids: torch.Tensor, stream: torch.cuda.Stream, done: torch.cuda.Event
+    ) -> None:
+        """Run this layer's wkv GEMM for `hash_ids` on `stream`, ahead of its
+        `forward` with the same `hash_ids` tensor (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD).
+
+        The row gather and its collectives run here on the current stream, in
+        layer order; only the local GEMM moves to `stream`. `forward` joins
+        `done` and runs the output all-gather `wkv` would have.
+        """
+        wkv_input = self._wkv_input(hash_ids)
+        gather_output = self.wkv.gather_output
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            self.wkv.gather_output = False
+            try:
+                kv = self.wkv(wkv_input)
+            finally:
+                self.wkv.gather_output = gather_output
+            done.record()
+        # The input stays referenced until `forward` has joined the GEMM.
+        self._early_kv = (hash_ids, wkv_input, kv, done)
 
     def _post_wkv(
         self,

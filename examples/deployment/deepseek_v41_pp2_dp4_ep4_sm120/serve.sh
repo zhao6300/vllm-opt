@@ -31,6 +31,15 @@ if [ -n "${SHARED_EXPERTS_STREAM_DECODE_TOKENS:-}" ]; then
     export VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD=$SHARED_EXPERTS_STREAM_DECODE_TOKENS
 fi
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
+# Parallel layout. The defaults are the phase 1 deployment; the DBO A/B in
+# bench_overlap_ab.sh runs PP_SIZE=1 (DBO does not support PP). With
+# PP_SIZE=1 the layer partition is not set and GPU_ORDER=auto is skipped.
+PP_SIZE=${PP_SIZE:-2}
+TP_SIZE=${TP_SIZE:-1}
+DP_SIZE=${DP_SIZE:-4}
+# DBO=1 adds --enable-dbo (dual-batch overlap of one microbatch's collectives
+# with the other's compute). Needs PP_SIZE=1 and FULL decode CUDA graphs.
+DBO=${DBO:-0}
 # Per DP rank: the server admits up to 4 x MAX_NUM_SEQS concurrent requests.
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-64}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-8192}
@@ -88,7 +97,8 @@ export VLLM_PP_STEP_PROFILE_INTERVAL=${VLLM_PP_STEP_PROFILE_INTERVAL:-0}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 GPU_ORDER=${GPU_ORDER:-auto}
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
-if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] && [ "$GPU_ORDER" = auto ]; then
+if [ -z "${CUDA_VISIBLE_DEVICES:-}" ] && [ "$GPU_ORDER" = auto ] \
+    && [ "$PP_SIZE" = 2 ] && [ "$TP_SIZE" = 1 ] && [ "$DP_SIZE" = 4 ]; then
     CUDA_VISIBLE_DEVICES=$(python "$HERE/gpu_order.py" --pp 2 --dp 4)
     export CUDA_VISIBLE_DEVICES
     echo "GPU order (stage 0 = 1st of each pair): CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES"
@@ -101,12 +111,14 @@ NUMA_BIND=${NUMA_BIND:-1}
 
 # The 40 layers split 20/20 by default; pin it so the cut stays on the
 # layer 20 KV/index/candidate source boundary.
-export VLLM_PP_LAYER_PARTITION=${VLLM_PP_LAYER_PARTITION:-20,20}
+if [ "$PP_SIZE" -gt 1 ]; then
+    export VLLM_PP_LAYER_PARTITION=${VLLM_PP_LAYER_PARTITION:-20,20}
+fi
 
 args=(
-    --pipeline-parallel-size 2
-    --tensor-parallel-size 1
-    --data-parallel-size 4
+    --pipeline-parallel-size "$PP_SIZE"
+    --tensor-parallel-size "$TP_SIZE"
+    --data-parallel-size "$DP_SIZE"
     --data-parallel-backend mp
     # SM120 picks DeepseekV4FlashInferSM120Attention, which accepts only
     # nvfp4_ds_mla: FP8 (MXFP8 record) sliding-window cache + NVFP4 compressed
@@ -151,6 +163,9 @@ if [ "$DSPARK" = 1 ]; then
     else
         args+=(--speculative-config '{"method":"dspark","num_speculative_tokens":5}')
     fi
+fi
+if [ "$DBO" = 1 ]; then
+    args+=(--enable-dbo)
 fi
 if [ "$ASYNC" = 1 ]; then
     args+=(--async-scheduling)

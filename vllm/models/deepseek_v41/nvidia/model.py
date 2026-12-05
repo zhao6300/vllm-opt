@@ -98,6 +98,7 @@ from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+from vllm.utils.multi_stream_utils import capturing_full_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
@@ -1110,6 +1111,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
+        # VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: an Engram layer's wkv GEMM runs on
+        # this stream beside the layer before it (`_start_engram_kv`).
+        self.engram_kv_stream: torch.cuda.Stream | None = None
+        self.engram_kv_done: torch.cuda.Event | None = None
+        if envs.VLLM_DSV41_ENGRAM_KV_LOOKAHEAD and any(
+            getattr(layer, "engram", None) is not None
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+        ):
+            self.engram_kv_stream = torch.cuda.Stream()
+            self.engram_kv_done = torch.cuda.Event()
         # SM80 and SM90 gather the Engram columns, and the logits (in the
         # causal LM), with the Lamport kernel of columns.py.
         self.column_gathers = False
@@ -1525,7 +1536,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # hidden states are read back from there instead of recomputed.
         full_num_tokens = positions.shape[0]
         mega_gate_metadata = self._mega_gate_metadata(input_ids)
+        lookahead = self._engram_kv_lookahead(positions, engram_hashes)
         for idx in layer_ids:
+            if lookahead and idx + 1 in layer_ids:
+                self._start_engram_kv(idx + 1, engram_hashes)
             hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
                 self.layers[idx](
                     hidden_states,
@@ -1549,9 +1563,42 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if self.use_sequence_parallel:
                     previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
                 aux_hidden_by_layer[idx] = previous_aux
+        if lookahead:
+            # Every early wkv is consumed by its layer; join any that was not,
+            # so a capture never ends with the side stream forked.
+            for idx in layer_ids:
+                engram = getattr(self.layers[idx], "engram", None)
+                if engram is not None and engram._early_kv is not None:
+                    torch.cuda.current_stream().wait_event(engram._early_kv[3])
+                    engram._early_kv = None
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
+
+    def _engram_kv_lookahead(
+        self, positions: torch.Tensor, engram_hashes: torch.Tensor | None
+    ) -> bool:
+        """Whether `_run_layers` starts each Engram layer's wkv one layer
+        early (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD). Only while capturing a FULL
+        graph: the side stream forks before a layer and joins in the next."""
+        return (
+            self.engram_kv_stream is not None
+            and engram_hashes is not None
+            and 0 < positions.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
+            and capturing_full_cudagraph()
+        )
+
+    def _start_engram_kv(self, idx: int, engram_hashes: torch.Tensor) -> None:
+        engram = getattr(self.layers[idx], "engram", None)
+        if engram is None:
+            return
+        assert self.engram_kv_stream is not None and self.engram_kv_done is not None
+        # The same column view the layer passes to its Engram's forward.
+        engram.start_kv(
+            engram_hashes[:, engram.layer_hash_index],
+            self.engram_kv_stream,
+            self.engram_kv_done,
+        )
 
     def _collapse(
         self,
