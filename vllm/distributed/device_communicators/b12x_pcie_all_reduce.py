@@ -223,7 +223,18 @@ class B12xPcieAllReduce:
         error: Exception | None = None
         try:
             plan = self._runtime.plan(inp, channel_id=channel_id)
-            self._require_prepared(plan, "comm.pcie", inp.device)
+            state = self._require_prepared(plan, "comm.pcie", inp.device)
+            # `require_prepared` only compiles the launchers. The graph
+            # resources a prepared run looks up (b12x's per-channel
+            # `plain_graph_plans[shape, stride]`) are installed by binding an
+            # input of the declared metadata, which b12x otherwise does only in
+            # a preparation session. Without it every run of the plan raises
+            # "oneshot graph resources were not bound during preparation".
+            # This path never runs during CUDA graph capture (`should_use`
+            # keeps NCCL for an unprepared shape there), as binding requires.
+            bind_input = getattr(state, "bind_input", None)
+            if bind_input is not None:
+                bind_input(inp)
         except Exception as e:  # noqa: BLE001 - agree below, then fall back
             error = e
         if not _agree(self.group, error is None):

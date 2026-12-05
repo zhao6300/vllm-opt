@@ -19,8 +19,19 @@ pytestmark = pytest.mark.cpu_test
 HIDDEN = 64
 
 
+class _FakeState:
+    """b12x's `_OneshotExecutionState`: `require_prepared` returns it with the
+    launchers compiled, and only `bind_input` installs the graph resources."""
+
+    def __init__(self, runtime):
+        self.runtime = runtime
+
+    def bind_input(self, inp):
+        self.runtime.bound.add((tuple(inp.shape), inp.stride()))
+
+
 class _FakeRuntime:
-    """Mirrors b12x: preparation binds (shape, stride); a run needs it bound."""
+    """Mirrors b12x: a run needs (shape, stride) bound on its channel."""
 
     def __init__(self):
         self.bound: set[tuple] = set()
@@ -28,8 +39,7 @@ class _FakeRuntime:
 
     def plan(self, inp, channel_id=None):
         self.plans += 1
-        self.bound.add((tuple(inp.shape), inp.stride()))
-        return object()
+        return _FakeState(self)
 
     def all_reduce(self, inp, plan, channel_id=None):
         if (tuple(inp.shape), inp.stride()) not in self.bound:
@@ -46,7 +56,8 @@ def _wrapper(monkeypatch) -> b12x.B12xPcieAllReduce:
     ar.device = torch.device("cpu")
     ar.max_bytes = 1 << 20
     ar._runtime = _FakeRuntime()
-    ar._require_prepared = lambda *args: None
+    # The plan stands in for its prepared state, as `require_prepared` returns.
+    ar._require_prepared = lambda plan, component, device: plan
     ar._plans = {}
     ar._failed = set()
     ar._capture_index = 0
@@ -77,6 +88,15 @@ def test_both_one_row_strides_share_one_prepared_plan(monkeypatch):
     assert out.shape == transposed.shape
     assert ar._runtime.plans == 1
     assert len(ar._plans) == 1
+
+
+def test_a_prepared_plan_binds_its_graph_resources(monkeypatch):
+    """`require_prepared` alone leaves the graph resources unbound; the wrapper
+    binds the declared input so the first eager run (a DP dummy batch) works."""
+    ar = _wrapper(monkeypatch)
+    batch = torch.randn(4, HIDDEN)
+    assert torch.equal(ar.all_reduce(batch), batch)
+    assert ((4, HIDDEN), (HIDDEN, 1)) in ar._runtime.bound
 
 
 def test_canonical_view_keeps_memory_and_leaves_canonical_tensors_alone():
