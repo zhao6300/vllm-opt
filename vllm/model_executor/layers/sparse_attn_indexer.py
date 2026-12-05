@@ -923,17 +923,20 @@ def _sm120_fused_indexer_topk_prefill_kwargs(
         return None
     if chunk.cu_seqlens_q is None or chunk.q_causal_offsets is None:
         return None
-    if (
-        chunk.max_seqlen_k
-        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS
-    ):
-        return None
-    if (
-        chunk.max_seqlen_k < _SM120_FUSED_PREFILL_LONG_KEYS
-        and int(q.shape[0])
-        < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS
-    ):
-        return None
+    # The candidate source's dense selection costs more than the fused kernel
+    # at every key count, so it skips the plain/consumer key and row floors.
+    if not candidate_write:
+        if (
+            chunk.max_seqlen_k
+            < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS
+        ):
+            return None
+        if (
+            chunk.max_seqlen_k < _SM120_FUSED_PREFILL_LONG_KEYS
+            and int(q.shape[0])
+            < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS
+        ):
+            return None
     if (
         not 1 <= topk_tokens <= 4096
         or q.dim() != 3

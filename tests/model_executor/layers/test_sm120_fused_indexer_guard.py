@@ -361,6 +361,33 @@ def test_prefill_candidate_source_rejects_bad_block_size(monkeypatch):
     )
 
 
+def test_prefill_candidate_source_skips_the_key_and_row_floors(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES", "1"
+    )
+    candidates = torch.empty(4, 2048, dtype=torch.int32)
+    source = sai._sm120_fused_indexer_topk_prefill_kwargs(
+        **_prefill_inputs(
+            rows=4, keys=4096, candidate_blocks=candidates, candidate_write=True
+        )
+    )
+    assert source is not None
+    assert source["candidate_out"] is candidates
+    # The plain and consumer layers keep both floors.
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=4, keys=4096)
+        )
+        is None
+    )
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=4, keys=4096, candidate_blocks=candidates)
+        )
+        is None
+    )
+
+
 def test_prefill_rejects_short_keys():
     chunk = _chunk(max_seqlen_k=4096, keys=8192)
     assert (

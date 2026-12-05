@@ -1381,18 +1381,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         )
     ),
-    # Shortest prefill key segment the ragged fused kernel takes; shorter
-    # chunks stay dense, where the fused kernel's per-row setup is not
-    # amortized.
+    # Shortest prefill key segment the ragged fused kernel takes on the plain
+    # and consumer layers; shorter chunks stay dense, where the fused kernel's
+    # per-row setup is not amortized. The candidate source skips this floor.
     "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS": lambda: int(
         os.getenv(
             "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS",
             "8192",
         )
     ),
-    # Fewest prefill query rows the ragged fused kernel takes below 64K keys;
-    # short chunks score too little per launch, where the dense path is cheaper.
-    # At 64K keys and above the fused kernel wins at every row count.
+    # Fewest prefill query rows the ragged fused kernel takes below 64K keys on
+    # the plain and consumer layers; short chunks score too little per launch,
+    # where the dense path is cheaper. At 64K keys and above the fused kernel
+    # wins at every row count. The candidate source skips this floor.
     "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS": lambda: int(
         os.getenv(
             "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS",
