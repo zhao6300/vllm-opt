@@ -55,6 +55,29 @@ def _dma_wire_mode() -> str:
     return raw or "0"
 
 
+def _canonical(inp: torch.Tensor) -> torch.Tensor:
+    """`inp` with the row-major strides of its shape.
+
+    `is_contiguous()` ignores the stride of a size-1 dim, so a contiguous
+    one-row tensor can be `(1, H)` with stride `(1, 1)` (e.g. a transposed
+    `(H, 1)` matmul output, as DP dummy batches and single-token steps
+    produce). b12x keys the graph resources it binds when preparing a plan by
+    shape and stride, so running a plan prepared for `(H, 1)` strides on
+    `(1, 1)` raises "oneshot graph resources were not bound during
+    preparation". A view with canonical strides addresses the same memory.
+    """
+    if inp.dim() <= 1:
+        return inp
+    stride, expected = inp.stride(), 1
+    canonical = True
+    for size, step in zip(reversed(inp.shape), reversed(stride)):
+        if step != expected:
+            canonical = False
+            break
+        expected *= size
+    return inp if canonical else inp.view(-1).view(inp.shape)
+
+
 def _agree(group: ProcessGroup, ok: bool) -> bool:
     """Whether every rank of `group` reports success."""
     flag = torch.tensor([1 if ok else 0], dtype=torch.int32)
@@ -73,7 +96,7 @@ class B12xPcieAllReduce:
         self.max_bytes = max(16, envs.VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES)
         self._runtime: Any = None
         self._require_prepared: Any = None
-        # (channel key, shape, dtype) -> prepared plan
+        # (channel key, shape, stride, dtype) -> prepared plan
         self._plans: dict[tuple, Any] = {}
         self._failed: set[tuple] = set()
         self._capture_index = 0
@@ -173,7 +196,7 @@ class B12xPcieAllReduce:
             return False
         if not self._rows_allowed(inp.numel() // int(inp.shape[-1])):
             return False
-        key = (self._channel_key(), tuple(inp.shape), inp.dtype)
+        key = self._key(_canonical(inp))
         if key in self._failed:
             return False
         capturing = torch.cuda.is_current_stream_capturing()
@@ -216,9 +239,14 @@ class B12xPcieAllReduce:
         self._plans[key] = plan
         return plan
 
+    def _key(self, inp: torch.Tensor) -> tuple:
+        # b12x binds a plan's graph resources to the exact shape and stride.
+        return (self._channel_key(), tuple(inp.shape), inp.stride(), inp.dtype)
+
     def all_reduce(self, inp: torch.Tensor) -> torch.Tensor | None:
         """The reduced tensor, or None to fall through to the next backend."""
-        key = (self._channel_key(), tuple(inp.shape), inp.dtype)
+        inp = _canonical(inp)
+        key = self._key(inp)
         plan = self._plan(inp, key)
         if plan is None:
             return None
