@@ -178,3 +178,32 @@ The coordinator process also runs in this scenario, co-located with the DP rank 
 </figure>
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
+
+## Cost-Based Prefill Hold
+
+In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. The prefill hold defers prefills while running them now would waste that stall, and releases them on every rank in the same, fuller step. It combines the ideas of TensorRT-LLM's ADP balance and SGLang's PrefillDelayer (ranks wait to prefill together) with vLLM's cost-based hold (the wait ends on price, from an online fit of the step cost, rather than after a fixed number of steps).
+
+Disabled by default. Enable it with `--enable-prefill-hold`:
+
+```bash
+vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
+                  --enable-prefill-hold
+```
+
+- `--prefill-hold-ttft-weight` (default `1.0`) is the main control. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+- `--prefill-hold-max-wait` (`T`, default `1.0` seconds) bounds each hold. It does not bound a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them.
+- DP rank 0 logs a summary every 30 s (`Prefill hold: cost=... deadline=... wait=... | decode ... mixed ...`), with the release reasons and the fitted step costs. `T` is binding when `deadline` is a sizeable share of `cost + deadline`.
+
+How it fits with the other prefill controls:
+
+- **One cost fit.** The hold prices steps with the same online fit as `VLLM_PREFILL_COST_FIT`, `VLLM_PREFILL_FILL_TARGET` and `VLLM_PREFILL_TPOT_TARGET_MS`. With the hold on, the merged steps of the DP group reach that fit every step on the hold's all-reduce instead of every `VLLM_PREFILL_COST_FIT_INTERVAL` steps. The group's smallest time-budget chunk cap is agreed on the same all-reduce, every step instead of every `--dp-sync-interval` steps. Without `VLLM_PREFILL_COST_FIT` the fit only prices the hold, and the configured chunk-sizing coefficients stay as they are.
+- **Pipeline parallelism** is supported. The hold counts every decoding request on a rank as stalled by a mixed microbatch, sizes a release by the decodes of the next microbatch and the PP microbatch cap, and releases on a microbatch no rank decodes in (for example a free step of `VLLM_PP_MICROBATCH_BALANCE=pack`).
+- **A single engine**, or the independent DP ranks of a dense model, holds on its own state without any all-reduce, so nearby arrivals prefill together while requests decode.
+- It cannot be combined with `--prefill-schedule-interval > 1` or `--prefill-compute-share`.
+
+Notes and limitations:
+
+- On a MoE DP group it performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
+- Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
+- Has no effect on prefill-only or decode-only instances of disaggregated serving.

@@ -746,6 +746,9 @@ class EngineArgs:
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
     prefill_schedule_interval: int = SchedulerConfig.prefill_schedule_interval
+    enable_prefill_hold: bool = SchedulerConfig.enable_prefill_hold
+    prefill_hold_ttft_weight: float = SchedulerConfig.prefill_hold_ttft_weight
+    prefill_hold_max_wait: float = SchedulerConfig.prefill_hold_max_wait
     prefill_compute_share: PrefillComputeShare | None = (
         SchedulerConfig.prefill_compute_share
     )
@@ -1880,6 +1883,18 @@ class EngineArgs:
             "--prefill-schedule-interval",
             **scheduler_kwargs["prefill_schedule_interval"],
         )
+        scheduler_group.add_argument(
+            "--enable-prefill-hold",
+            **scheduler_kwargs["enable_prefill_hold"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-ttft-weight",
+            **scheduler_kwargs["prefill_hold_ttft_weight"],
+        )
+        scheduler_group.add_argument(
+            "--prefill-hold-max-wait",
+            **scheduler_kwargs["prefill_hold_max_wait"],
+        )
         prefill_compute_share_kwargs = scheduler_kwargs["prefill_compute_share"]
         prefill_compute_share_kwargs.pop("choices", None)
         prefill_compute_share_kwargs["type"] = prefill_compute_share_type
@@ -2799,6 +2814,9 @@ class EngineArgs:
             scheduler_reserve_full_isl=self.scheduler_reserve_full_isl,
             watermark=self.watermark,
             prefill_schedule_interval=self.prefill_schedule_interval,
+            enable_prefill_hold=self.enable_prefill_hold,
+            prefill_hold_ttft_weight=self.prefill_hold_ttft_weight,
+            prefill_hold_max_wait=self.prefill_hold_max_wait,
             prefill_compute_share=self.prefill_compute_share,
             prefill_compute_half_life=self.prefill_compute_half_life,
             prefill_compute_decode_ms=self.prefill_compute_decode_ms,

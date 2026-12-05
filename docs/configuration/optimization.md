@@ -133,7 +133,10 @@ off by default; `VLLM_PREFILL_COMPUTE_SHARE`,
 `VLLM_PREFILL_COMPUTE_HALF_LIFE`, and `VLLM_PREFILL_COMPUTE_DECODE_MS` supply
 the same values from the environment. It requires
 `--prefill-schedule-interval 1` and is not supported with data parallelism
-greater than one.
+greater than one. With data parallelism, use `--enable-prefill-hold` instead
+(see [Cost-Based Prefill Hold](../serving/data_parallel_deployment.md#cost-based-prefill-hold)),
+which decides on every DP rank together and also works with pipeline
+parallelism.
 
 ## Parallelism Strategies
 

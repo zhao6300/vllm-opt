@@ -3050,19 +3050,33 @@ class DPEngineCoreProc(EngineCoreProc):
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
         if (fitter := getattr(self.scheduler, "cost_fit", None)) is not None:
+            # A no-op when the prefill hold carries the steps on its own rows.
             fitter.tick(self.dp_group, self.step_counter)
-        if self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0:
+        # A scheduler with per-step DP state (the prefill hold) forces the sync
+        # every step and rides on it.
+        scheduler_state = self.scheduler.collect_dp_state()
+        if scheduler_state is None and (
+            self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
+        ):
             return True
 
-        parallel_config = self.vllm_config.parallel_config
-        has_unfinished, pause_consensus = parallel_config.sync_dp_state(
-            self.dp_group,
-            has_unfinished=local_unfinished,
-            pending_pause=self.pending_pause,
+        has_unfinished, pause_consensus, scheduler_states = (
+            self.vllm_config.parallel_config.sync_dp_state(
+                self.dp_group,
+                has_unfinished=local_unfinished,
+                pending_pause=self.pending_pause,
+                scheduler_state=scheduler_state,
+            )
         )
-        # Same cadence as the sync above: one more small collective per DP
-        # interval, not per step.
-        self._align_prefill_cap_over_dp()
+        if scheduler_states is not None:
+            # Also agrees on the group's prefill cap, from the same rows.
+            self.scheduler.update_dp_state(
+                scheduler_states, all_idle=not has_unfinished
+            )
+        else:
+            # Same cadence as the sync above: one more small collective per DP
+            # interval, not per step.
+            self._align_prefill_cap_over_dp()
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

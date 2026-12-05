@@ -316,6 +316,32 @@ class SchedulerConfig:
     already-admitted prompt, so a long prompt can take up to N times as many
     steps to finish prefilling."""
 
+    enable_prefill_hold: bool = False
+    """Hold prefills while running them now would waste decode time, and
+    release them in fewer, fuller steps.
+
+    With DP attention + EP all ranks step in lockstep, so a prefill on any rank
+    slows every rank's decodes: the ranks then share their state on a per-step
+    DP all-reduce (overriding `dp_sync_interval`) and hold or release together.
+    A single engine, or a dense model's independent DP ranks, holds on its own
+    state. Each hold ends when its cost, priced with the online step cost fit,
+    exceeds the waiting requests' rent, or after `prefill_hold_max_wait`.
+    Works with pipeline parallelism. Cannot be combined with
+    `prefill_schedule_interval > 1` or `prefill_compute_share`."""
+
+    prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
+    """Weight of waiting requests' TTFT against running decodes' stall time
+    under `enable_prefill_hold`; the main control of how long prefills are
+    held. At 1.0 (the default), the hold targets end-to-end latency. Higher
+    values hold less (favouring TTFT, including at low arrival rates); lower
+    values hold longer (favouring ITL)."""
+
+    prefill_hold_max_wait: float = Field(default=1.0, gt=0)
+    """Longest a hold under `enable_prefill_hold` may last, in seconds. A
+    backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
+    that takes several steps to prefill can be held this long before each of
+    them."""
+
     prefill_compute_share: PrefillComputeShare | None = None
     """Target fraction of contended model-execution time assigned to prefill.
 
@@ -459,6 +485,9 @@ class SchedulerConfig:
             "scheduler_reserve_full_isl",
             "watermark",
             "prefill_schedule_interval",
+            "enable_prefill_hold",
+            "prefill_hold_ttft_weight",
+            "prefill_hold_max_wait",
             "prefill_compute_share",
             "prefill_compute_half_life",
             "prefill_compute_decode_ms",
@@ -515,6 +544,18 @@ class SchedulerConfig:
                     "max_num_prefill_tokens_per_step cannot exceed "
                     "max_num_batched_tokens"
                 )
+            if self.enable_prefill_hold:
+                raise ValueError(
+                    "enable_prefill_hold cannot be combined with "
+                    "prefill_compute_share: both decide when prefills are "
+                    "deferred"
+                )
+
+        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "prefill_schedule_interval > 1."
+            )
 
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
