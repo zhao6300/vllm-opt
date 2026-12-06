@@ -65,6 +65,7 @@ def _wrapper(monkeypatch) -> b12x.B12xPcieAllReduce:
     # A CPU stand-in: the eager stream is only recorded, never compared here.
     ar._eager_stream = object()
     ar._allowed_rows = frozenset({1, 2, 4})
+    ar._capture_rows = set()
     monkeypatch.setattr(b12x, "_agree", lambda group, ok: ok)
     return ar
 
@@ -143,3 +144,18 @@ def test_reject_reason_names_the_check(monkeypatch):
     assert "dtype" in ar._reject_reason(torch.randn(4, HIDDEN))
     ar.disabled = True
     assert ar._reject_reason(torch.randn(4, HIDDEN, dtype=bf16)) == "disabled"
+
+
+def test_rows_met_in_a_capture_scope_take_the_oneshot(monkeypatch):
+    # A rank whose config shows no capture sizes still serves the rows of the
+    # graphs it captured, in the capture and in later eager calls.
+    ar = _wrapper(monkeypatch)
+    ar._allowed_rows = None
+    import vllm.config as config_module
+
+    monkeypatch.setattr(config_module, "get_current_vllm_config_or_none", lambda: None)
+    assert not ar._rows_allowed(96)
+    ar._capture_key = "vllm_graph_1"
+    assert ar._rows_allowed(96)
+    ar._capture_key = None
+    assert ar._rows_allowed(96) and not ar._rows_allowed(97)

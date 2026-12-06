@@ -103,6 +103,8 @@ class B12xPcieAllReduce:
         self._capture_key: str | None = None
         self._eager_stream: torch.cuda.Stream | None = None
         self._allowed_rows: frozenset[int] | None = None
+        # Row counts of the all-reduces met inside graph_capture scopes.
+        self._capture_rows: set[int] = set()
 
         if not current_platform.is_cuda() or not (
             current_platform.is_device_capability_family(120)
@@ -171,6 +173,14 @@ class B12xPcieAllReduce:
         )
 
     def _rows_allowed(self, rows: int) -> bool:
+        """Rows of a CUDA graph's batch: met inside a `graph_capture` scope
+        (warmup and capture, which every rank runs alike), or a capture size of
+        the current config."""
+        if self._capture_key is not None:
+            self._capture_rows.add(rows)
+            return True
+        if rows in self._capture_rows:
+            return True
         if self._allowed_rows is None:
             from vllm.config import get_current_vllm_config_or_none
 
@@ -220,7 +230,7 @@ class B12xPcieAllReduce:
             return f"{nbytes} bytes (max {self.max_bytes}, multiple of 16)"
         rows = inp.numel() // int(inp.shape[-1])
         if not self._rows_allowed(rows):
-            allowed = sorted(self._allowed_rows or ())
+            allowed = sorted((self._allowed_rows or set()) | self._capture_rows)
             return f"{rows} rows not a capture size (allowed: {allowed or 'none yet'})"
         key = self._key(_canonical(inp))
         if key in self._failed:
