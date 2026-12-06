@@ -109,3 +109,23 @@ def test_canonical_view_keeps_memory_and_leaves_canonical_tensors_alone():
     assert b12x._canonical(batch) is batch
     flat = torch.randn(HIDDEN)
     assert b12x._canonical(flat) is flat
+
+
+def test_row_whitelist_waits_for_the_capture_sizes(monkeypatch):
+    # A call before the config's capture sizes are known must not leave the
+    # oneshot rejecting every row for the rest of the run.
+    ar = _wrapper(monkeypatch)
+    ar._allowed_rows = None
+    import vllm.config as config_module
+
+    monkeypatch.setattr(config_module, "get_current_vllm_config_or_none", lambda: None)
+    assert not ar._rows_allowed(4)
+    resolved = type(
+        "Config",
+        (),
+        {"compilation_config": type("C", (), {"cudagraph_capture_sizes": [4, 8]})},
+    )
+    monkeypatch.setattr(
+        config_module, "get_current_vllm_config_or_none", lambda: resolved
+    )
+    assert ar._rows_allowed(4) and not ar._rows_allowed(5)

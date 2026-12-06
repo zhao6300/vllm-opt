@@ -180,7 +180,13 @@ class B12xPcieAllReduce:
                 if config is not None
                 else None
             ) or ()
-            self._allowed_rows = frozenset(int(size) for size in sizes if size > 0)
+            allowed = frozenset(int(size) for size in sizes if size > 0)
+            if not allowed:
+                # A call before the capture sizes are known (no current config,
+                # or one not yet resolved) must not turn the oneshot off for
+                # good: look again on the next call.
+                return False
+            self._allowed_rows = allowed
         return rows in self._allowed_rows
 
     def _channel_key(self) -> str:
