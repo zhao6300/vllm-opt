@@ -731,6 +731,14 @@ DeepInfer 把 grammar 编译放到专用 SO 机器、与 decode 解耦。
   已改为把 scheduler 的判定随 metadata 传给 worker，单测 12 passed；
   线上 A/B 仍需重启，看 16384 TTFT 96 → 60–70 ms 与 decode 步长不回退
   （TIMING.md §5.7.2）
+- SM120 ragged indexer prefill 的 fused vs dense 微基准（2026-12-05）：
+  candidate source/consumer 在 ctx≥8k 有 1.4–3.3× 的 prefill 收益，source 在
+  ctx<8k 仍赢（1.28–1.99×），plain/consumer 在 ctx<8k 变慢（0.42–0.74×）。
+  开关 `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES`
+  （默认 0）已落地，source 绕过 MIN_KEYS/MIN_ROWS。线上 prefill 只占 18%、
+  decode 占 82%，当前瓶颈是 PP2 的 token_wait/recv_wait，所以 e2e 不变；
+  数字与方法见 `TIMING.md` §6.4，脚本
+  `benchmarks/kernels/benchmark_sm120_indexer_prefill.py`。
 
 ---
 

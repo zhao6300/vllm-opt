@@ -259,6 +259,7 @@ def _prefill_inputs(
         use_fp4_cache=use_fp4_cache,
         topk_tokens=512,
         candidate_blocks=None,
+        candidate_block_size=8,
         candidate_write=False,
     )
     inputs.update(overrides)
@@ -304,6 +305,84 @@ def test_prefill_rejects_candidate_roles():
     assert (
         sai._sm120_fused_indexer_topk_prefill_kwargs(
             **_prefill_inputs(candidate_blocks=candidates, candidate_write=True)
+        )
+        is None
+    )
+
+
+def test_prefill_accepts_the_candidate_source_and_consumer(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES", "1"
+    )
+    candidates = torch.empty(2048, 2048, dtype=torch.int32)
+    source = sai._sm120_fused_indexer_topk_prefill_kwargs(
+        **_prefill_inputs(candidate_blocks=candidates, candidate_write=True)
+    )
+    assert source is not None
+    assert source["candidate_block_size"] == 8
+    assert source["candidate_out"] is candidates
+    consumer = sai._sm120_fused_indexer_topk_prefill_kwargs(
+        **_prefill_inputs(candidate_blocks=candidates)
+    )
+    assert consumer is not None
+    assert consumer["candidate_block_size"] == 8
+    assert consumer["candidate_blocks"] is candidates
+
+
+def test_prefill_candidate_consumer_needs_topk_coverage(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES", "1"
+    )
+    # 32 blocks * 8 keys = 256 listed keys, fewer than top_k; the ragged form
+    # would return unlisted keys with -inf, which the index-only MLA cannot use.
+    candidates = torch.empty(2048, 32, dtype=torch.int32)
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(candidate_blocks=candidates)
+        )
+        is None
+    )
+
+
+def test_prefill_candidate_source_rejects_bad_block_size(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES", "1"
+    )
+    candidates = torch.empty(2048, 2048, dtype=torch.int32)
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(
+                candidate_blocks=candidates,
+                candidate_write=True,
+                candidate_block_size=32,
+            )
+        )
+        is None
+    )
+
+
+def test_prefill_candidate_source_skips_the_key_and_row_floors(monkeypatch):
+    monkeypatch.setenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES", "1"
+    )
+    candidates = torch.empty(4, 2048, dtype=torch.int32)
+    source = sai._sm120_fused_indexer_topk_prefill_kwargs(
+        **_prefill_inputs(
+            rows=4, keys=4096, candidate_blocks=candidates, candidate_write=True
+        )
+    )
+    assert source is not None
+    assert source["candidate_out"] is candidates
+    # The plain and consumer layers keep both floors.
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=4, keys=4096)
+        )
+        is None
+    )
+    assert (
+        sai._sm120_fused_indexer_topk_prefill_kwargs(
+            **_prefill_inputs(rows=4, keys=4096, candidate_blocks=candidates)
         )
         is None
     )

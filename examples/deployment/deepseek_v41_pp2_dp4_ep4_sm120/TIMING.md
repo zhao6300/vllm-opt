@@ -2639,6 +2639,70 @@ hist 599 / scan 1495 / scatter 239 / rank 598。`__syncthreads()` 的边际成�
   每个线程的命中数，等于对每行再扫一遍 logits（现在是两遍），分布式直方图
   拿不到索引序的 rank——实测路径上不可行，别再从这里开始。
 
+### 6.4 SM120 ragged prefill：candidate source/consumer 的 fused 收益（2026-12-05）
+
+目的：量化 FlashInfer SM120 的 ragged `dsa_indexer_det_topk(backend="sm120")`
+相对现网 dense 链（DeepGEMM `fp8_fp4_mqa_logits` + `select_candidate_blocks` /
+`apply_candidate_mask` + `top_k_per_row_prefill`）在 prefill 上的收益，并确认
+candidate source/consumer 是否值得从 dense 切到 fused。
+
+被测配置：RTX PRO 5000 72GB（SM120，110 SM），flashinfer 0.7.7+cu132，
+H=32、D=128、topk=512、C=2048、block_size=8、MXFP4；CUDA event 中位数，
+warmup 5 / iters 20。live server 同时占用 GPU，绝对数有噪声，但同一轮内
+fused/dense 交替测，排序稳定。复现：
+
+```bash
+.venv/bin/python benchmarks/kernels/benchmark_sm120_indexer_prefill.py \
+    --rows 128 --keys 65536 --role all
+```
+
+主表（ms，plain/source/consumer 各自 fused vs dense）：
+
+| T | ctx | fused plain | fused source | fused consumer | dense plain | dense source | dense consumer | source | consumer |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 64k | 0.155 | 0.174 | 0.177 | 0.399 | 0.469 | 0.412 | **2.69×** | **2.33×** |
+| 128 | 64k | 0.212 | 0.245 | 0.248 | 0.402 | 0.487 | 0.425 | **1.98×** | **1.72×** |
+| 512 | 64k | 0.548 | 0.650 | 0.663 | 0.924 | 1.199 | 1.020 | **1.85×** | **1.54×** |
+| 2048 | 64k | 1.850 | 2.227 | 2.285 | 2.653 | 3.632 | 3.229 | **1.63×** | **1.41×** |
+| 128 | 256k | 0.469 | 0.567 | 0.575 | 1.669 | 1.894 | 1.789 | **3.34×** | **3.11×** |
+| 512 | 256k | 1.550 | 1.920 | 1.958 | 3.901 | 4.744 | 4.442 | **2.47×** | **2.27×** |
+
+小 K 扫描（`MIN_KEYS=8192` 的 crossover；加速 <1 表示 fused 更慢）：
+
+| T | ctx | plain | source | consumer |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 0.50× | **1.99×** | 1.00× |
+| 1 | 1024 | 0.42× | **1.73×** | 0.87× |
+| 1 | 2048 | 0.53× | **1.70×** | 0.84× |
+| 1 | 4096 | 0.73× | **1.66×** | 0.87× |
+| 1 | 8192 | 1.15× | **1.68×** | 1.13× |
+| 16 | 4096 | 0.74× | **1.57×** | 0.88× |
+| 16 | 8192 | 1.20× | **1.60×** | 1.15× |
+| 64 | 8192 | 1.08× | **1.46×** | 1.02× |
+| 256 | 2048 | 0.47× | **1.33×** | 0.71× |
+| 256 | 8192 | 0.76× | **1.29×** | 0.74× |
+
+小行扫描（T=1..64、ctx=8k..64k）：source 1.56–4.28×、consumer 1.03–3.93×，
+两个 role 在所有点都不输；plain 在 ctx<8k 只有 0.42–0.74×。
+
+结论：
+
+- **candidate source/consumer 在 ctx≥8k 有 1.4–3.3× 的 prefill 收益**，长
+  context 最明显；ctx<8k 时 plain/consumer 变慢（0.42–0.74×），source 仍然赢
+  （1.28–1.99×，因为 dense source 的 `select_candidate_blocks` 本身贵）。
+- 开关：`VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES=1`
+  （默认 0，关闭时 candidate 仍走 dense，行为不变）。source 绕过
+  `MIN_KEYS`/`MIN_ROWS`，plain/consumer 保留两个门（2026-12-05 落地）。
+- **同分 tie-break 不同**：fused 用 “score 降序、block/key id 降序”，dense 用
+  `torch.topk`。随机 FP4 数据上 source 约 1/3 的行会在第 C 个 block 边界换一个
+  同分 block，consumer 偶尔换一个同分 key；真实数据同分少，但不是逐位相同。
+- **对 e2e 的影响可以忽略**：同一时期线上 prefill 只占 18%、decode 占 82%，
+  indexer prefill 又是 prefill 里的一小部分；当前步长瓶颈是 PP2 的
+  `token_wait`/`recv_wait`（§7.4、§10），不是 indexer。开这个开关后
+  `request_prefill_time` 可能略降，但总吞吐/TTFT 落在噪声里。
+- 需要 flashinfer 0.7.7+：ragged candidate 形式是 0.7.7 才有的；
+  `requirements/cuda.txt` 仍钉在 0.7.6.post1，重建 venv 前要先提版本。
+
 ## 7. kernel 级拆分：一次带 profiler 的重启（2026-11-22 已做）
 
 容器内无法附加 profiler（无 `CAP_SYS_PTRACE`、`ptrace_scope=1`、
