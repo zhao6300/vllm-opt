@@ -39,12 +39,12 @@ def test_chunk_bounds(num_tokens, weights, expected):
 @pytest.mark.parametrize("value", ["0.7", "0.7,0", "0.7,-0.3", "a,b"])
 def test_parse_split_rejects(value):
     with pytest.raises(ValueError):
-        parse_split(value)
+        parse_split("X", value)
 
 
 def test_parse_split():
-    assert parse_split("") is None
-    assert parse_split("0.7, 0.3") == (0.7, 0.3)
+    assert parse_split("X", "") is None
+    assert parse_split("X", "0.7, 0.3") == (0.7, 0.3)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

@@ -1064,7 +1064,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 and isinstance(z, torch.Tensor)
                 and chunked.applies(z.shape[0])
             ):
-                return chunked(z.shape[0], lambda a, b: self._wo_b_partial(z[a:b]))
+                return chunked(
+                    z.shape[0],
+                    lambda a, b: self._wo_b_partial(z[a:b]),
+                    chunked.wo_b_split,
+                )
             return self.wo_b(z)
         if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
             return self.gemm_rs.apply(z, self.wo_b)

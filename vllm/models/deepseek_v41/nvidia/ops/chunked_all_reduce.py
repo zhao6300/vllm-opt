@@ -41,16 +41,15 @@ def chunk_bounds(num_tokens: int, weights: tuple[float, ...]) -> list[tuple[int,
     return bounds
 
 
-def parse_split(value: str) -> tuple[float, ...] | None:
-    """`VLLM_DSV41_CHUNKED_AR_MOE_SPLIT`: comma-separated positive chunk
-    weights, at least two; empty for an even split."""
+def parse_split(name: str, value: str) -> tuple[float, ...] | None:
+    """The env `name`'s comma-separated positive chunk weights, at least two;
+    None (an even split) when empty."""
     if not value.strip():
         return None
     weights = tuple(float(w) for w in value.split(","))
     if len(weights) < 2 or any(w <= 0 for w in weights):
         raise ValueError(
-            "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT takes two or more positive weights, "
-            f"e.g. 0.7,0.3; got {value!r}"
+            f"{name} takes two or more positive weights, e.g. 0.7,0.3; got {value!r}"
         )
     return weights
 
@@ -60,9 +59,15 @@ class ChunkedAllReduce:
         self.min_tokens = envs.VLLM_DSV41_CHUNKED_AR_TOKENS
         self.num_chunks = max(2, envs.VLLM_DSV41_CHUNKED_AR_CHUNKS)
         self.even = (1.0,) * self.num_chunks
-        # The MoE produces more than its all-reduce moves, so a short last
-        # chunk leaves less exposed; None splits it like the other sites.
-        self.moe_split = parse_split(envs.VLLM_DSV41_CHUNKED_AR_MOE_SPLIT)
+        # None splits a site evenly. The MoE outlasts its all-reduce, so a short
+        # last chunk exposes less; wo_b's all-reduce outlasts its GEMM, so a
+        # short first chunk does.
+        self.moe_split = parse_split(
+            "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT", envs.VLLM_DSV41_CHUNKED_AR_MOE_SPLIT
+        )
+        self.wo_b_split = parse_split(
+            "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", envs.VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT
+        )
         self.stream = torch.cuda.Stream(
             priority=envs.VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY
         )
