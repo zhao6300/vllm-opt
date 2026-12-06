@@ -31,15 +31,19 @@ if [ -n "${SHARED_EXPERTS_STREAM_DECODE_TOKENS:-}" ]; then
     export VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD=$SHARED_EXPERTS_STREAM_DECODE_TOKENS
 fi
 MAX_MODEL_LEN=${MAX_MODEL_LEN:-131072}
-# Parallel layout. The defaults are the phase 1 deployment; the DBO A/B in
-# bench_overlap_ab.sh runs PP_SIZE=1 (DBO does not support PP). With
-# PP_SIZE=1 the layer partition is not set and GPU_ORDER=auto is skipped.
+# Parallel layout. The defaults are the phase 1 deployment. With PP_SIZE=1 the
+# layer partition is not set and GPU_ORDER=auto is skipped.
 PP_SIZE=${PP_SIZE:-2}
 TP_SIZE=${TP_SIZE:-1}
 DP_SIZE=${DP_SIZE:-4}
-# DBO=1 adds --enable-dbo (dual-batch overlap of one microbatch's collectives
-# with the other's compute). Needs PP_SIZE=1 and FULL decode CUDA graphs.
+# DBO=1 adds --enable-dbo: each step of at least DBO_DECODE_TOKENS (decode) or
+# DBO_PREFILL_TOKENS (with prefill) tokens splits in two, and each TP
+# all-reduce of one half runs while the other half computes
+# (all-reduce-overlap; DP_SIZE=1, any PP_SIZE). Decode steps replay a split
+# FULL CUDA graph; others split eagerly.
 DBO=${DBO:-0}
+DBO_DECODE_TOKENS=${DBO_DECODE_TOKENS:-}
+DBO_PREFILL_TOKENS=${DBO_PREFILL_TOKENS:-}
 # Per DP rank: the server admits up to 4 x MAX_NUM_SEQS concurrent requests.
 MAX_NUM_SEQS=${MAX_NUM_SEQS:-64}
 MAX_NUM_BATCHED_TOKENS=${MAX_NUM_BATCHED_TOKENS:-8192}
@@ -165,7 +169,13 @@ if [ "$DSPARK" = 1 ]; then
     fi
 fi
 if [ "$DBO" = 1 ]; then
-    args+=(--enable-dbo)
+    args+=(--enable-dbo --dbo-schedule all-reduce-overlap)
+    if [ -n "$DBO_DECODE_TOKENS" ]; then
+        args+=(--dbo-decode-token-threshold "$DBO_DECODE_TOKENS")
+    fi
+    if [ -n "$DBO_PREFILL_TOKENS" ]; then
+        args+=(--dbo-prefill-token-threshold "$DBO_PREFILL_TOKENS")
+    fi
 fi
 if [ "$ASYNC" = 1 ]; then
     args+=(--async-scheduling)

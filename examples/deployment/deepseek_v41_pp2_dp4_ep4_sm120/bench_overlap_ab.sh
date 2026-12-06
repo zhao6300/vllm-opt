@@ -9,12 +9,18 @@
 #                 trigger their PDL dependents early)
 #   idxq          VLLM_DSV41_INDEXER_Q_OVERLAP=1 (indexer queries on an aux
 #                 stream beside the Q chain)
-#   engram        VLLM_DSV41_ENGRAM_KV_LOOKAHEAD=1 (Engram wkv one layer early on
-#                 a side stream)
-#   all           all three
-#   nopp_base     PP_SIZE=1 TP_SIZE=$NOPP_TP, DBO off: the reference for
-#   nopp_dbo      the same with --enable-dbo, to size what DBO hides before
-#                 any work on DBO + PP
+#   engram        VLLM_DSV41_ENGRAM_KV_LOOKAHEAD=1 (Engram wkv GEMM one layer
+#                 early on a side stream)
+#   engram2       VLLM_DSV41_ENGRAM_KV_LOOKAHEAD=2 (also its row and output
+#                 all-gathers, on the side stream's own NCCL communicator)
+#   all           the first three flags
+#   dbo           --enable-dbo on the PP layout (all-reduce-overlap per stage)
+#   dbo_all       dbo with the three flags (ENGRAM_KV_LOOKAHEAD is off while a
+#                 step is split)
+#   nopp_base     PP_SIZE=1 TP_SIZE=$NOPP_TP, DBO off
+#   nopp_dbo      the same with --enable-dbo
+#
+# DBO_DECODE_TOKENS / DBO_PREFILL_TOKENS set the split thresholds (serve.sh).
 #
 # Every server logs the PP step profile (VLLM_PP_STEP_PROFILE_INTERVAL); compare
 # `step`, `execute`, `token_wait` and `recv_wait` next to the bench results.
@@ -43,7 +49,7 @@ OUTPUT_LEN=${OUTPUT_LEN:-512}
 export PP_SIZE=${PP_SIZE:-2}
 export TP_SIZE=${TP_SIZE:-4}
 export DP_SIZE=${DP_SIZE:-1}
-# Tensor parallel size of the no-PP DBO pair (all GPUs in one stage).
+# Tensor parallel size of the no-PP pair (all GPUs in one stage).
 NOPP_TP=${NOPP_TP:-$((PP_SIZE * TP_SIZE))}
 export VLLM_PP_STEP_PROFILE_INTERVAL=${VLLM_PP_STEP_PROFILE_INTERVAL:-200}
 mkdir -p "$RESULT_DIR"
@@ -54,7 +60,10 @@ CONFIGS=(
     "pdl 1 0 0 $PP_SIZE $TP_SIZE 0"
     "idxq 0 1 0 $PP_SIZE $TP_SIZE 0"
     "engram 0 0 1 $PP_SIZE $TP_SIZE 0"
+    "engram2 0 0 2 $PP_SIZE $TP_SIZE 0"
     "all 1 1 1 $PP_SIZE $TP_SIZE 0"
+    "dbo 0 0 0 $PP_SIZE $TP_SIZE 1"
+    "dbo_all 1 1 1 $PP_SIZE $TP_SIZE 1"
     "nopp_base 0 0 0 1 $NOPP_TP 0"
     "nopp_dbo 0 0 0 1 $NOPP_TP 1"
 )

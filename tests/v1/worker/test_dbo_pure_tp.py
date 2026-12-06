@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DBO under pure tensor parallelism (one DP rank, no EP), without GPUs."""
+"""DBO under tensor parallelism on one DP rank, without GPUs."""
 
 import threading
 from types import SimpleNamespace
@@ -44,15 +44,24 @@ def test_merge_keeps_none_and_intermediate_tensors():
     assert merged["hidden_states"].shape == (4, 4)
 
 
-def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
+def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None, sp_moe=False, pp=1):
     # An explicit backend skips the GPU count check: CI may run this on one GPU.
     return ParallelConfig(
         tensor_parallel_size=tp,
         data_parallel_size=dp,
+        pipeline_parallel_size=pp,
         enable_expert_parallel=ep,
         enable_dbo=dbo,
         dbo_schedule=schedule,
         distributed_executor_backend="mp",
+        **(
+            dict(
+                all2all_backend="allgather_reducescatter",
+                enable_sequence_parallel_moe=True,
+            )
+            if sp_moe
+            else {}
+        ),
     )
 
 
@@ -61,7 +70,8 @@ def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
     [
         (4, 1, False, "all-reduce-overlap"),
         (4, 2, False, "dispatch-combine-overlap"),
-        (4, 1, True, "dispatch-combine-overlap"),
+        # one DP rank: the expert-parallel MoE output is a TP all-reduce
+        (4, 1, True, "all-reduce-overlap"),
         (1, 1, False, "dispatch-combine-overlap"),
     ],
 )
@@ -69,7 +79,7 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
 
 
-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True), dict(tp=1)])
+@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(ep=True, sp_moe=True), dict(tp=1)])
 def test_all_reduce_overlap_rejected_outside_pure_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
@@ -80,12 +90,12 @@ def test_explicit_dbo_schedule_is_kept():
     assert config.dbo_schedule == "dispatch-combine-overlap"
 
 
-def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
+def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False, pp=1):
     return SimpleNamespace(
         model_config=SimpleNamespace(
             is_multimodal_model=mm, is_encoder_decoder=enc_dec, is_hybrid=False
         ),
-        parallel_config=_parallel_config(tp, dp, ep),
+        parallel_config=_parallel_config(tp, dp, ep, pp=pp),
         lora_config=None,
         speculative_config=object() if spec else None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
@@ -99,9 +109,12 @@ def _config(tp=4, dp=1, ep=False, spec=False, mm=False, enc_dec=False):
         # pure TP: the vision encoder runs outside the split
         (dict(mm=True), None),
         (dict(spec=True, mm=True), None),
+        (dict(mm=True, ep=True), None),
+        # each pipeline stage splits on its own
+        (dict(pp=2, ep=True), None),
         # anything that is not pure TP keeps the old restrictions
         (dict(mm=True, dp=2), "multimodal"),
-        (dict(mm=True, ep=True), "multimodal"),
+        (dict(pp=2, dp=2), "pipeline parallelism"),
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),

@@ -418,7 +418,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
     VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
-    VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: bool = False
+    VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3031,12 +3031,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DSV41_INDEXER_Q_OVERLAP": lambda: bool(
         int(os.getenv("VLLM_DSV41_INDEXER_Q_OVERLAP", "0"))
     ),
-    # ENGRAM_KV_LOOKAHEAD: before the layer that precedes an Engram layer,
-    # gather that Engram's rows and run its wkv GEMM on a side stream, so it
-    # overlaps the preceding layer. Collectives stay on the main stream in
-    # layer order. FULL CUDA graph capture only.
-    "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: bool(
-        int(os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0"))
+    # ENGRAM_KV_LOOKAHEAD: before the layer that precedes an Engram layer, run
+    # that Engram's wkv on a side stream, so it overlaps the preceding layer.
+    # 1: only the GEMM moves; the row and output all-gathers stay on the main
+    # stream. 2: the row gather, GEMM and output gather all move, the gathers
+    # on the side stream's own NCCL communicator. FULL CUDA graph capture only.
+    "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: int(
+        os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

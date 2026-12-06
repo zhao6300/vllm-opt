@@ -100,7 +100,7 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 from vllm.utils.multi_stream_utils import capturing_full_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
 from ..common.engram import (
     Engram,
@@ -829,6 +829,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     # Aux hidden states (DSpark/EAGLE-3 target layers) captured on an upstream
     # PP stage travel in the PP payload; the last stage prepends them to its own.
     supports_aux_hidden_states_over_pp = True
+    # Under DBO, each microbatch's Engram lookback windows (set by the model
+    # state, which fills them).
+    ubatch_lookback_token_ids: tuple[torch.Tensor, ...] = ()
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         super()._set_aux_hidden_state_layers(layers)
@@ -958,6 +961,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "DeepSeek V4 MegaMoE currently requires expert parallel. "
                 "Enable it with --enable-expert-parallel, or pick a different "
                 "moe backend."
+            )
+        if (
+            self.use_sequence_parallel
+            and self.parallel_config.use_ubatching
+            and self.parallel_config.dbo_schedule == "all-reduce-overlap"
+        ):
+            raise ValueError(
+                "dbo_schedule=all-reduce-overlap overlaps the TP all-reduces, "
+                "which DeepSeek-V4.1 sequence parallelism (MegaMoE backends) "
+                "replaces. Pick a different moe backend or disable --enable-dbo."
             )
         self.vocab_size = config.vocab_size
         self.hc_eps = config.hc_eps
@@ -1115,12 +1128,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # this stream beside the layer before it (`_start_engram_kv`).
         self.engram_kv_stream: torch.cuda.Stream | None = None
         self.engram_kv_done: torch.cuda.Event | None = None
+        self.engram_kv_gather = False
         if envs.VLLM_DSV41_ENGRAM_KV_LOOKAHEAD and any(
             getattr(layer, "engram", None) is not None
             for layer in islice(self.layers, self.start_layer, self.end_layer)
         ):
             self.engram_kv_stream = torch.cuda.Stream()
             self.engram_kv_done = torch.cuda.Event()
+            pynccl_comm = getattr(
+                get_tp_group().device_communicator, "pynccl_comm", None
+            )
+            # Its all-gathers get their own communicator, so they never share
+            # one with the main stream's collectives. Collective over TP.
+            self.engram_kv_gather = (
+                envs.VLLM_DSV41_ENGRAM_KV_LOOKAHEAD >= 2
+                and pynccl_comm is not None
+                and not pynccl_comm.disabled
+            )
+            if self.engram_kv_gather:
+                pynccl_comm.bind_stream(self.engram_kv_stream)
         # SM80 and SM90 gather the Engram columns, and the logits (in the
         # causal LM), with the Lamport kernel of columns.py.
         self.column_gathers = False
@@ -1320,6 +1346,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             attn_metadata = get_forward_context().attn_metadata
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
+            if self.ubatch_lookback_token_ids and dbo_enabled():
+                lookback_token_ids = self.ubatch_lookback_token_ids[
+                    dbo_current_ubatch_id()
+                ]
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 assert self.engram_swa_prefix is not None
                 swa_metadata = typing.cast(
@@ -1586,6 +1616,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             and engram_hashes is not None
             and 0 < positions.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
             and capturing_full_cudagraph()
+            # Under DBO the other microbatch already overlaps it.
+            and not dbo_enabled()
         )
 
     def _start_engram_kv(self, idx: int, engram_hashes: torch.Tensor) -> None:
@@ -1598,6 +1630,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             engram_hashes[:, engram.layer_hash_index],
             self.engram_kv_stream,
             self.engram_kv_done,
+            gather=self.engram_kv_gather and engram._gather_columns is None,
         )
 
     def _collapse(
