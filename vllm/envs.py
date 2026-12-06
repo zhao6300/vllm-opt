@@ -3088,7 +3088,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", ""
     ),
     # Log, once per reason and shape, why the b12x PCIe oneshot all-reduce
-    # passed an all-reduce on to the next backend (NCCL). For diagnosis only.
+    # passed an all-reduce on to the next backend (NCCL), and the current
+    # config's capture sizes when it finds none. For diagnosis only.
     "VLLM_B12X_PCIE_LOG_REJECTS": lambda: bool(
         int(os.getenv("VLLM_B12X_PCIE_LOG_REJECTS", "0"))
     ),

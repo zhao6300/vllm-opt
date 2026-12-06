@@ -24,6 +24,7 @@ takes a different collective than its peers would hang them.
 """
 
 import os
+import threading
 from contextlib import contextmanager
 from typing import Any
 
@@ -192,6 +193,17 @@ class B12xPcieAllReduce:
             ) or ()
             allowed = frozenset(int(size) for size in sizes if size > 0)
             if not allowed:
+                if envs.VLLM_B12X_PCIE_LOG_REJECTS:
+                    compilation = getattr(config, "compilation_config", None)
+                    logger.info_once(
+                        "b12x PCIe all-reduce found no capture sizes in the "
+                        "current config (config=%s, thread=%s, "
+                        "cudagraph_capture_sizes=%s, cudagraph_mode=%s).",
+                        None if config is None else type(config).__name__,
+                        threading.current_thread().name,
+                        getattr(compilation, "cudagraph_capture_sizes", None),
+                        getattr(compilation, "cudagraph_mode", None),
+                    )
                 # A call before the capture sizes are known (no current config,
                 # or one not yet resolved) must not turn the oneshot off for
                 # good: look again on the next call.
