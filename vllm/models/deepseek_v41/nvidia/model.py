@@ -41,7 +41,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -119,6 +119,7 @@ from ..common.pipeline import (
 )
 from ..common.pipeline_sharing import PipelineSharing
 from .ops.b12x_mhc import b12x_mhc_enabled, b12x_mhc_pre_delayed
+from .ops.chunked_all_reduce import ChunkedAllReduce
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     ampere_mhc_max_tokens,
@@ -230,6 +231,32 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         assert shared_output is not None
         assert isinstance(routed, UnfinalizedMoEOutput)
         return MoEOutput(routed=routed, shared_output=shared_output)
+
+    @property
+    def can_skip_all_reduce(self) -> bool:
+        """Whether `forward_partial` applies: the output is one late TP
+        all-reduce of routed plus shared output."""
+        if self.use_native_mega_moe or not self.reduce_results:
+            return False
+        runner = typing.cast(MoERunner, self.experts)
+        return (
+            not self.use_sequence_parallel
+            and not runner.moe_config.moe_parallel_config.use_all2all_kernels
+            and not runner._fused_output_is_reduced
+            # A transform may reduce the routed output early instead.
+            and runner.routed_output_transform is None
+        )
+
+    def forward_partial(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+    ) -> torch.Tensor:
+        """`forward` without its TP all-reduce (`can_skip_all_reduce`)."""
+        moe_config = typing.cast(MoERunner, self.experts).moe_config
+        moe_config.skip_final_all_reduce = True
+        try:
+            return self(hidden_states, input_ids)
+        finally:
+            moe_config.skip_final_all_reduce = False
 
 
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
@@ -377,6 +404,10 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    # Set by the model (VLLM_DSV41_CHUNKED_AR_TOKENS) when the MoE output is
+    # one late TP all-reduce.
+    chunked_all_reduce: ChunkedAllReduce | None = None
+
     def __init__(
         self,
         vllm_config,
@@ -783,6 +814,19 @@ class DeepseekV4DecoderLayer(nn.Module):
         if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
+        elif (
+            (chunked := self.chunked_all_reduce) is not None
+            and chunked.applies(x.shape[0])
+            # The MoE kernel, picked when the weights load, may reduce itself.
+            and self.ffn.can_skip_all_reduce
+        ):
+            h, ids = x, input_ids
+            x = chunked(
+                h.shape[0],
+                lambda a, b: self.ffn.forward_partial(
+                    h[a:b], None if ids is None else ids[a:b]
+                ),
+            )
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
@@ -1124,6 +1168,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
+        self._init_chunked_all_reduce(vllm_config)
         # VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: an Engram layer's wkv GEMM runs on
         # this stream beside the layer before it (`_start_engram_kv`).
         self.engram_kv_stream: torch.cuda.Stream | None = None
@@ -1604,6 +1649,34 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
+
+    def _init_chunked_all_reduce(self, vllm_config: VllmConfig) -> None:
+        """Chunk large batches' wo_b and MoE outputs against their TP
+        all-reduces (VLLM_DSV41_CHUNKED_AR_TOKENS)."""
+        if (
+            self.use_sequence_parallel
+            or self.fuse_mhc_all_reduce
+            or self.parallel_config.use_ubatching
+        ):
+            return
+        chunked = ChunkedAllReduce.create(get_tensor_model_parallel_world_size())
+        if chunked is None:
+            return
+        # Captured routed experts are written per row of the whole batch.
+        chunk_moe = not vllm_config.aux_output_config.enable_return_routed_experts
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer = typing.cast(DeepseekV4DecoderLayer, layer)
+            if layer.attn.wo_b.reduce_results:
+                layer.attn.chunked_all_reduce = chunked
+            # `forward` checks the rest once the MoE kernel is picked.
+            if chunk_moe and not layer.ffn.use_native_mega_moe:
+                layer.chunked_all_reduce = chunked
+        logger.info_once(
+            "DSV4.1: wo_b and MoE outputs of %d+ tokens overlap their "
+            "all-reduces in %d chunks.",
+            chunked.min_tokens,
+            chunked.num_chunks,
+        )
 
     def _engram_kv_lookahead(
         self, positions: torch.Tensor, engram_hashes: torch.Tensor | None

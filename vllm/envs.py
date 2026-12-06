@@ -419,6 +419,8 @@ if TYPE_CHECKING:
     VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
     VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
     VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
+    VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
+    VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3038,6 +3040,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on the side stream's own NCCL communicator. FULL CUDA graph capture only.
     "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: int(
         os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
+    ),
+    # CHUNKED_AR_TOKENS: batches of at least this many tokens produce the
+    # attention output projection (wo_b) and the MoE output in
+    # CHUNKED_AR_CHUNKS row chunks, each chunk's TP all-reduce running on a
+    # side stream while the next chunk is produced. 0 disables it.
+    "VLLM_DSV41_CHUNKED_AR_TOKENS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_TOKENS", "0")
+    ),
+    "VLLM_DSV41_CHUNKED_AR_CHUNKS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_CHUNKS", "2")
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

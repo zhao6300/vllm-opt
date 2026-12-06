@@ -47,6 +47,9 @@ if TYPE_CHECKING:
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
     )
+    from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
+        ChunkedAllReduce,
+    )
     from vllm.v1.attention.backends.mla.sparse_swa import (
         DeepseekSparseSWAMetadata,
     )
@@ -659,6 +662,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
         self.gemm_rs: GemmRsAr | None = None
+        # Set by the NVIDIA model (VLLM_DSV41_CHUNKED_AR_TOKENS) when wo_b
+        # reduces its results.
+        self.chunked_all_reduce: ChunkedAllReduce | None = None
         # Set by the NVIDIA decoder layer from _shard_fused_wqa_wkv.
         self.shard_fused_wqa_wkv = False
 
@@ -1035,6 +1041,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             gemm_rs.warn_incompatible_projection()
 
+    def _wo_b_partial(self, z: torch.Tensor) -> torch.Tensor:
+        """`wo_b` without its TP all-reduce."""
+        reduce_results, self.wo_b.reduce_results = self.wo_b.reduce_results, False
+        try:
+            return self.wo_b(z)
+        finally:
+            self.wo_b.reduce_results = reduce_results
+
     def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         """Apply `wo_b`; with GEMM-RS bound, also reduce-scatter the result.
 
@@ -1044,6 +1058,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         unreduced TP partial.
         """
         if self.gemm_rs is None:
+            chunked = self.chunked_all_reduce
+            if (
+                chunked is not None
+                and isinstance(z, torch.Tensor)
+                and chunked.applies(z.shape[0])
+            ):
+                return chunked(z.shape[0], lambda a, b: self._wo_b_partial(z[a:b]))
             return self.wo_b(z)
         if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
             return self.gemm_rs.apply(z, self.wo_b)
