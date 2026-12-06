@@ -222,3 +222,42 @@ def test_all_reduce_uses_device_communicator_outside_a_microbatch(
     monkeypatch.setattr(parallel_state, "_TP", group if is_tp_group else None)
     x = torch.ones(2)
     assert torch.equal(group._all_reduce_out_place(x), x + 1)
+
+
+def test_failing_microbatch_stops_its_sibling(monkeypatch):
+    # A microbatch that raises must not leave its sibling parked on a hand-off
+    # (the step would hang); the sibling fails at its next hand-off instead.
+    stream = object()
+    monkeypatch.setattr(ubatching, "current_stream", lambda: stream)
+    monkeypatch.setattr(ubatching.forward_context, "_forward_context", None)
+    barrier = threading.Barrier(3)
+    ctxs = ubatching.make_ubatch_contexts(
+        num_micro_batches=2,
+        compute_stream=stream,
+        comm_stream=stream,
+        forward_contexts=[object(), object()],  # type: ignore[list-item]  # stand-ins
+        ready_barrier=barrier,
+        schedule="all-reduce-overlap",
+    )
+    errors: dict[int, BaseException] = {}
+
+    def run(ctx):
+        try:
+            with ctx:
+                if ctx.id == 1:
+                    raise ValueError("out of memory")
+                ctx.yield_()
+        except BaseException as e:  # noqa: BLE001
+            errors[ctx.id] = e
+
+    threads = [threading.Thread(target=run, args=(ctx,)) for ctx in ctxs]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    ctxs[0].cpu_wait_event.set()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert isinstance(errors[1], ValueError)
+    assert isinstance(errors[0], RuntimeError)
+    assert not ubatching.dbo_enabled()

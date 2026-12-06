@@ -31,8 +31,14 @@ class UBatchContext:
         gpu_compute_done_event: torch.Event,
         schedule: str | None = "default",
         token_offset: int = 0,
+        cpu_events: list[threading.Event] | None = None,
+        aborted: threading.Event | None = None,
     ):
         self.id = id
+        # Every microbatch's wait event and the run's abort flag, so a failing
+        # microbatch can wake the others instead of leaving them parked.
+        self.cpu_events = cpu_events or [cpu_wait_event, cpu_signal_event]
+        self.aborted = aborted or threading.Event()
         self.comm_stream = comm_stream
         self.compute_stream = compute_stream
         self.forward_context = forward_context
@@ -51,23 +57,42 @@ class UBatchContext:
         _THREAD_ID_TO_CONTEXT[threading.get_ident()] = self.id
         _CURRENT_CONTEXTS[self.id] = self
         # _NUM_UBATCHES is set in make_ubatch_contexts
-        self.ready_barrier.wait()
-
-        self.cpu_wait_event.wait()
-        self.cpu_wait_event.clear()
+        try:
+            self.ready_barrier.wait()
+            self.cpu_wait_event.wait()
+            self.cpu_wait_event.clear()
+            self._check_aborted()
+        except BaseException:
+            self._unregister()
+            raise
         self._restore_context()
         # Assume we want to start on the compute stream
         self.update_stream(self.compute_stream)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        global _CURRENT_CONTEXTS, _THREAD_ID_TO_CONTEXT
-        _CURRENT_CONTEXTS[self.id] = None
-        del _THREAD_ID_TO_CONTEXT[threading.get_ident()]
+        self._unregister()
+        if exc_type is not None:
+            self.abort()
+            return False
         self.maybe_run_recv_hook()
         self.cpu_signal_event.set()
         self.cpu_wait_event.clear()
         return False
+
+    def _unregister(self):
+        _CURRENT_CONTEXTS[self.id] = None
+        del _THREAD_ID_TO_CONTEXT[threading.get_ident()]
+
+    def abort(self):
+        """Wake every microbatch of the run; each one fails at its next hand-off."""
+        self.aborted.set()
+        for event in self.cpu_events:
+            event.set()
+
+    def _check_aborted(self):
+        if self.aborted.is_set():
+            raise RuntimeError(f"Microbatch {self.id} stopped: a sibling failed")
 
     def _restore_context(self):
         forward_context._forward_context = self.forward_context
@@ -100,6 +125,7 @@ class UBatchContext:
         self.cpu_signal_event.set()
         self.cpu_wait_event.wait()
         self.cpu_wait_event.clear()
+        self._check_aborted()
         self._restore_context()
 
     def switch_to_comm(self):
@@ -237,6 +263,7 @@ def make_ubatch_contexts(
     Create a context manager for micro-batching synchronization.
     """
     cpu_events = [threading.Event() for _ in range(num_micro_batches)]
+    aborted = threading.Event()
     gpu_comm_done_events = [torch.Event() for _ in range(num_micro_batches)]
     gpu_compute_done_events = [torch.Event() for _ in range(num_micro_batches)]
 
@@ -254,6 +281,8 @@ def make_ubatch_contexts(
             gpu_compute_done_event=gpu_compute_done_events[i],
             schedule=schedule,
             token_offset=token_offsets[i] if token_offsets else 0,
+            cpu_events=cpu_events,
+            aborted=aborted,
         )
         ctxs.append(ctx)
 

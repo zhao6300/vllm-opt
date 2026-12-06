@@ -435,8 +435,9 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
-        # all-reduce-overlap: the split is a local decision. A FULL graph batch
-        # takes its microbatched twin, or stays whole; others split eagerly.
+        # all-reduce-overlap: the split is a local decision. A FULL decode batch
+        # takes its microbatched twin, an eager batch splits eagerly, and any
+        # other graph batch stays whole: a split would run it eagerly.
         if (
             allow_ubatching
             and parallel_config is not None
@@ -461,7 +462,7 @@ def dispatch_cg_and_sync_dp(
                     and 2 * num_tokens >= ubatch_desc.num_tokens
                 ):
                     batch_desc = ubatch_desc
-            else:
+            elif batch_desc.cg_mode == CUDAGraphMode.NONE:
                 batch_desc = BatchExecutionDescriptor(
                     cg_mode=CUDAGraphMode.NONE,
                     num_tokens=num_tokens,
