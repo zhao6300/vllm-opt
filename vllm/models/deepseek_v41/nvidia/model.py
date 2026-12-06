@@ -1685,9 +1685,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 layer.chunked_all_reduce = chunked
         logger.info_once(
             "DSV4.1: wo_b, MoE and Engram outputs of %d+ tokens overlap their "
-            "TP collectives in %d chunks.",
+            "TP collectives in %d chunks (side stream priority %d).",
             chunked.min_tokens,
             chunked.num_chunks,
+            chunked.stream.priority,
         )
 
     def _engram_kv_lookahead(

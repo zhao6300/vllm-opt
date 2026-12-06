@@ -421,6 +421,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
     VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
     VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
+    VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3051,6 +3052,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_DSV41_CHUNKED_AR_CHUNKS": lambda: int(
         os.getenv("VLLM_DSV41_CHUNKED_AR_CHUNKS", "2")
+    ),
+    # CUDA priority of the CHUNKED_AR side stream (lower is higher; values past
+    # the device's range clamp to it, so -1 is enough for the highest on most
+    # GPUs). A higher priority lets its collective kernels take the SMs a wave
+    # of the main stream's GEMM frees, instead of waiting for the whole GEMM.
+    "VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY", "0")
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

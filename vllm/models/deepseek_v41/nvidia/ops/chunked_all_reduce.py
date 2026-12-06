@@ -28,7 +28,9 @@ class ChunkedAllReduce:
     def __init__(self) -> None:
         self.min_tokens = envs.VLLM_DSV41_CHUNKED_AR_TOKENS
         self.num_chunks = max(2, envs.VLLM_DSV41_CHUNKED_AR_CHUNKS)
-        self.stream = torch.cuda.Stream()
+        self.stream = torch.cuda.Stream(
+            priority=envs.VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY
+        )
         # Its all-reduces get their own NCCL communicator, so they never share
         # one with the current stream's collectives. Collective over TP.
         pynccl_comm = getattr(get_tp_group().device_communicator, "pynccl_comm", None)
