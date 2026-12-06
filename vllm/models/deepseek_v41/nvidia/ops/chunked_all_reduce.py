@@ -35,12 +35,6 @@ class ChunkedAllReduce:
         if pynccl_comm is not None and not pynccl_comm.disabled:
             pynccl_comm.bind_stream(self.stream)
 
-    @classmethod
-    def create(cls, tp_size: int) -> "ChunkedAllReduce | None":
-        if envs.VLLM_DSV41_CHUNKED_AR_TOKENS <= 0 or tp_size == 1:
-            return None
-        return cls()
-
     def applies(self, num_tokens: int) -> bool:
         # Under DBO the all-reduces already overlap the other microbatch.
         return num_tokens >= self.min_tokens and not dbo_enabled()

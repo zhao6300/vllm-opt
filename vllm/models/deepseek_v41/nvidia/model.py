@@ -1653,15 +1653,25 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     def _init_chunked_all_reduce(self, vllm_config: VllmConfig) -> None:
         """Chunk large batches' wo_b and MoE outputs against their TP
         all-reduces (VLLM_DSV41_CHUNKED_AR_TOKENS)."""
-        if (
-            self.use_sequence_parallel
-            or self.fuse_mhc_all_reduce
-            or self.parallel_config.use_ubatching
-        ):
+        if envs.VLLM_DSV41_CHUNKED_AR_TOKENS <= 0:
             return
-        chunked = ChunkedAllReduce.create(get_tensor_model_parallel_world_size())
-        if chunked is None:
+        blockers = [
+            reason
+            for reason, applies in (
+                ("TP=1", get_tensor_model_parallel_world_size() == 1),
+                ("sequence parallelism", self.use_sequence_parallel),
+                ("the fused mHC all-reduce", self.fuse_mhc_all_reduce),
+                ("DBO / microbatching", self.parallel_config.use_ubatching),
+            )
+            if applies
+        ]
+        if blockers:
+            logger.warning_once(
+                "VLLM_DSV41_CHUNKED_AR_TOKENS is set but stays off: %s.",
+                ", ".join(blockers),
+            )
             return
+        chunked = ChunkedAllReduce()
         # Captured routed experts are written per row of the whole batch.
         chunk_moe = not vllm_config.aux_output_config.enable_return_routed_experts
         for layer in islice(self.layers, self.start_layer, self.end_layer):
