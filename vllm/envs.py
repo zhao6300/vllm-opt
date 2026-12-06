@@ -3042,9 +3042,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
     ),
     # CHUNKED_AR_TOKENS: batches of at least this many tokens produce the
-    # attention output projection (wo_b) and the MoE output in
-    # CHUNKED_AR_CHUNKS row chunks, each chunk's TP all-reduce running on a
-    # side stream while the next chunk is produced. 0 disables it.
+    # attention output projection (wo_b), the MoE output and the Engram wkv
+    # in CHUNKED_AR_CHUNKS row chunks, each chunk's TP collective (all-reduce,
+    # or Engram's all-gathers) running on a side stream beside another
+    # chunk's compute. 0 disables it.
     "VLLM_DSV41_CHUNKED_AR_TOKENS": lambda: int(
         os.getenv("VLLM_DSV41_CHUNKED_AR_TOKENS", "0")
     ),

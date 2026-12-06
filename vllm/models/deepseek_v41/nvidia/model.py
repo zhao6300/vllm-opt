@@ -1668,12 +1668,14 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             layer = typing.cast(DeepseekV4DecoderLayer, layer)
             if layer.attn.wo_b.reduce_results:
                 layer.attn.chunked_all_reduce = chunked
+            if layer.engram is not None:
+                layer.engram.chunked_all_reduce = chunked
             # `forward` checks the rest once the MoE kernel is picked.
             if chunk_moe and not layer.ffn.use_native_mega_moe:
                 layer.chunked_all_reduce = chunked
         logger.info_once(
-            "DSV4.1: wo_b and MoE outputs of %d+ tokens overlap their "
-            "all-reduces in %d chunks.",
+            "DSV4.1: wo_b, MoE and Engram outputs of %d+ tokens overlap their "
+            "TP collectives in %d chunks.",
             chunked.min_tokens,
             chunked.num_chunks,
         )
