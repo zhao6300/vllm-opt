@@ -89,10 +89,12 @@ def create_sm_control_context(
         and parallel_config.enable_dbo
         and parallel_config.all2all_backend == "deepep_high_throughput"
     )
-    if rocm_deepep_ht_dbo:
+    if rocm_deepep_ht_dbo or parallel_config.dbo_schedule == "all-reduce-overlap":
         # On ROCm, reserving CUs for DeepEP HT communication under DBO
         # corrupts DP+EP generation accuracy. Keep the backend active, but
         # leave all CUs visible to the compute and communication kernels.
+        # The TP all-reduces take no SM budget, and capping DeepGEMM would
+        # break schedule metadata built for every SM (the sparse indexer's).
         comm_sms = 0
 
     set_comm_sms = lambda sms: None
