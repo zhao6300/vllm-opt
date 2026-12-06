@@ -422,6 +422,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
     VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
     VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
+    VLLM_DSV41_CHUNKED_AR_MOE_SPLIT: str = ""
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3059,6 +3060,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # of the main stream's GEMM frees, instead of waiting for the whole GEMM.
     "VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY": lambda: int(
         os.getenv("VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY", "0")
+    ),
+    # Chunk weights of the MoE output under CHUNKED_AR, e.g. "0.7,0.3": the MoE
+    # takes longer than its all-reduce, so a short last chunk leaves less of it
+    # exposed. Empty: CHUNKED_AR_CHUNKS even chunks, as at the other sites.
+    "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT": lambda: os.getenv(
+        "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT", ""
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.
