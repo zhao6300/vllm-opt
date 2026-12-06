@@ -3,8 +3,12 @@
 适用于 PP2 × TP4 × DP1 + EP，PCIe 上的 b12x all-reduce，以及实验分支上的
 `VLLM_DSV41_CHUNKED_AR_TOKENS`（wo_b、MoE、Engram 分块）和 DBO。目标是回答一个问题：
 **为什么开了重叠没有变快**。kernel 时长的汇总表回答不了这个问题，因为它不区分
-"和计算同时跑"和"挡在关键路径上"。这里按 step 计算每张 GPU 上通信被计算盖住了
-多少。
+"和计算同时跑"和"挡在关键路径上"。这里在一个时间窗口内，计算每张 GPU 上通信被计算
+盖住了多少。
+
+脚本不把 GPU 上的 kernel 按 step 对应到 CPU 侧的 NVTX range：async scheduling 下
+GPU 比 CPU 落后几十 ms，加上 CUDA graph 和多进程，这种对应关系在真实 trace 里不成立。
+所以 prefill 和 decode 要分开抓，各自对整个窗口做统计。
 
 ## 1. 先列出要验证的假设
 
@@ -42,9 +46,9 @@ nsys profile \
   看不到里面的 kernel 和 stream。
 - `--profiler-config '{"profiler":"cuda"}'` 让 worker 在开始和结束时调用
   `cudaProfilerStart` / `cudaProfilerStop`，并把每个 step 标成一个 NVTX range：
-  `execute_context_<请求数>(<token 数>)_generation_<请求数>(<token 数>)`。分析脚本
-  靠这个名字挑出 prefill step。Rust 前端只有在设置了 profiler 时，才会注册
-  `/start_profile` 和 `/stop_profile` 这两个路由。
+  `execute_context_<请求数>(<token 数>)_generation_<请求数>(<token 数>)`。在 GUI 里
+  可以按这个名字找到 step，但它标的是 CPU 时间，GPU 上的执行会晚几十 ms。Rust 前端
+  只有在设置了 profiler 时，才会注册 `/start_profile` 和 `/stop_profile` 这两个路由。
 - 可选：加 `--gpu-metrics-devices=all`（需要权限）可以看到 PCIe 吞吐和 SM 活跃度。
   copy engine 有没有在搬数据，从 PCIe 吞吐这一行最容易看出来。
 
@@ -61,8 +65,9 @@ vllm bench serve --model $MODEL --port 8000 --dataset-name random \
 curl -X POST localhost:8000/stop_profile
 ```
 
-停掉 server 后才会写出 `.nsys-rep` 文件。prefill 和混合负载（`--random-output-len 512`、
-`--max-concurrency 16`）建议分两次抓。
+停掉 server 后才会写出 `.nsys-rep` 文件。prefill 和 decode 必须分开抓：decode 用
+短 prompt、长输出（如 `--random-input-len 128 --random-output-len 512
+--max-concurrency 16`），并在请求的 prefill 都做完以后再 `start_profile`。
 
 ### 2.3 导出
 
@@ -74,27 +79,37 @@ nsys stats -r cuda_gpu_kern_sum,cuda_gpu_mem_time_sum --format csv \
 
 ## 3. 分析
 
-### 3.1 按 step 统计重叠（脚本）
+### 3.1 统计窗口内的重叠（脚本）
 
 ```bash
-python nsys_overlap_report.py dsv41_base.sqlite    --min-ctx-tokens 2048
-python nsys_overlap_report.py dsv41_chunked.sqlite --min-ctx-tokens 2048
+python nsys_overlap_report.py dsv41_base.sqlite
+python nsys_overlap_report.py dsv41_chunked.sqlite
+# 只看一段，单位为秒，从第一个 GPU 活动算起：
+python nsys_overlap_report.py dsv41_chunked.sqlite --start 0.5 --end 2.5
 ```
 
-脚本对每张 GPU 输出所选 step 的平均值（单位 ms）：
+脚本对每张 GPU 输出窗口内的总量（单位 ms）：
 
 | 列 | 含义 |
 |---|---|
-| `wall` | 这个 step 在这张 GPU 上从第一个 kernel 开始到最后一个结束 |
+| `span` | 这张 GPU 在窗口内从第一个 kernel 开始到最后一个结束 |
 | `compute` | 非通信 kernel 的时间并集 |
 | `comm` | 通信 kernel（NCCL、b12x、all-gather 等）和 PtoP 拷贝的时间并集 |
 | `overlap` | 通信和计算同时进行的时间 |
 | `exposed` | `comm - overlap`，即通信挡在关键路径上的时间 |
 | `idle` | 什么都没在跑（CPU 发射慢、等 PP、等事件） |
 
-脚本还会输出每条 stream 的忙碌时间和占比最高的 kernel。分块的 side stream 是
-b12x 或 NCCL kernel 集中、但几乎没有 GEMM 的那条。如果默认的通信正则没覆盖
-b12x 的 Quant/Dequant kernel（看 top kernel 的名字），用 `--comm-regex` 补上。
+脚本还会输出每条 stream 的忙碌时间和占比最高的 kernel（被算作通信的标 `[c]`），
+以及所有被算作通信的 kernel 名字。分块的 side stream 是通信 kernel 集中、但几乎
+没有 GEMM 的那条。
+
+**先核对分类，再看数字。** 默认正则只把 NCCL、`b12xcomm*`、custom all-reduce、
+all-reduce / all-gather / reduce-scatter、FlagLaunch 和 PtoP 拷贝算作通信。
+b12x 也有 GEMM、mHC、MoE 等计算 kernel，正则写成 `b12x` 会把它们误算成通信。
+看 "kernels counted as comm" 这份列表：
+- 有计算 kernel 混进来，就收紧 `--comm-regex`；
+- b12x 的 Quant/Dequant 这类通信路径上的 kernel 没在列表里，就把它们的实际名字
+  加进 `--comm-regex`。
 
 ### 3.2 怎么对照假设
 
@@ -104,6 +119,7 @@ b12x 的 Quant/Dequant kernel（看 top kernel 的名字），用 `--comm-regex`
 | chunked 的 `overlap` 和 base 差不多，接近 0 | H1 或 H2，再看 3.3 的时间线区分 |
 | 同一 stage 4 张卡的 `compute` 差距接近 `exposed` | H4：先解决负载不均 |
 | `idle` 远大于 `exposed` | H5：瓶颈在 CPU 或 PP，通信重叠帮不上 |
+| PP1 的 `compute` 比 PP0 小一个数量级 | 两个 stage 各有 20 层，计算量应该接近。先核对分类（上一节），再判断是不是 PP 等待 |
 
 ### 3.3 时间线（GUI）
 
