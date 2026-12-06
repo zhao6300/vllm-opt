@@ -1688,7 +1688,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             "TP collectives in %d chunks (side stream priority %d).",
             chunked.min_tokens,
             chunked.num_chunks,
-            chunked.stream.priority,
+            envs.VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY,
         )
 
     def _engram_kv_lookahead(
