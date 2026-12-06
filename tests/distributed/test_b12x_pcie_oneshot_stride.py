@@ -135,7 +135,11 @@ def test_reject_reason_names_the_check(monkeypatch):
     # The reasons VLLM_B12X_PCIE_LOG_REJECTS logs: each check names itself.
     ar = _wrapper(monkeypatch)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    assert "rows not a capture size" in ar._reject_reason(torch.randn(3, HIDDEN))
-    assert "bytes" in ar._reject_reason(torch.randn(4, 1 << 18))
+    bf16 = torch.bfloat16
+    assert "rows not a capture size" in ar._reject_reason(
+        torch.randn(3, HIDDEN, dtype=bf16)
+    )
+    assert "bytes" in ar._reject_reason(torch.randn(4, 1 << 18, dtype=bf16))
+    assert "dtype" in ar._reject_reason(torch.randn(4, HIDDEN))
     ar.disabled = True
-    assert ar._reject_reason(torch.randn(4, HIDDEN)) == "disabled"
+    assert ar._reject_reason(torch.randn(4, HIDDEN, dtype=bf16)) == "disabled"
