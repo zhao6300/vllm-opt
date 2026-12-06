@@ -139,11 +139,166 @@ b12x 也有 GEMM、mHC、MoE 等计算 kernel，正则写成 `b12x` 会把它们
    都要跑一次需要 SM 的同步 kernel。所以即使 copy 能并行，SM 抢不到时整体还是串行的。
 4. 4 个 rank 的同一次 all-reduce：FlagLaunch 越长，说明这个 rank 到得越早，在等别人。
 
+#### 3.3.1 终端时间线（不打开 GUI）
+
+从 sqlite 里按 `deviceId` 和 `streamId` 取 kernel，按 `start` 排序，标出通信/计算，
+就能在终端打印同样的时间线：
+
+```python
+import sqlite3
+db = sqlite3.connect("run.sqlite")
+names = dict(db.execute("SELECT id, value FROM StringIds"))
+rows = db.execute(
+    "SELECT start, end, streamId, demangledName FROM CUPTI_ACTIVITY_KIND_KERNEL "
+    "WHERE deviceId = 0 ORDER BY start"
+).fetchall()
+# 找第一条和计算 GEMM 时间重叠的 b12xcomm kernel，以它为原点打印窗口
+```
+
+一个真实的 16K prefill（fresh seed，2 个 8192-token step）窗口，gpu0：
+
+| 相对时间 (µs) | 时长 (µs) | stream | 类别 | kernel |
+| --- | --- | --- | --- | --- |
+| -11.9 | 14.9 | s23 | comp | mxfp8_quantize |
+| 0.0 | 23.0 | s75 | COMM | b12x DMA QuantLaunch |
+| 0.3 | 207.2 | s23 | comp | cudnn blockScaleMatMul（第 2 块 producer） |
+| 191.6 | 195.0 | s75 | COMM | b12x DMA FlagLaunch（第 1 块传输） |
+| 386.8 | 24.8 | s75 | COMM | b12x DMA DequantAddQuant |
+| 411.9 | 22.0 | s75 | COMM | b12x DMA QuantLaunch |
+| 434.2 | 82.0 | s75 | COMM | b12x DMA FlagLaunch |
+| … | | s75 | COMM | 之后约 600 µs 的 DMA，s23 上没有 compute |
+
+读法：
+
+- 第 1 块的 DMA（QuantLaunch 23 µs + FlagLaunch 195 µs）和第 2 块的 GEMM（207 µs）
+  基本完全重叠——copy engine 在搬数据，SM 在算。这是 28% `overlap` 的来源。
+- 第 2 块（最后一块）的 DMA 在 GEMM 结束后才跑，主 stream 上没有 compute 可以
+  重叠——**最后一块的 all-reduce 结构性暴露**。
+- 所以 2 块只能藏掉一半；`AllGather` 是 Engram 的分块 gather（在 side stream 上），
+  暴露的是第一块的 heads gather；SM120 上 mHC 边界没有 all-reduce
+  （`supports_mhc_all_reduce` 只认 SM90 TP8 / SM100 TP4）。
+
+**抓取陷阱：** 同一个 `--seed` 的 warmup 和测量会让测量命中 prefix cache，prefill
+只新算几百个 token，trace 里一个 DMA 都没有。抓之前用 fresh seed，并在 iteration
+日志里确认 `8192 context tokens`（而不是 `5 context tokens`）。
+
+#### 3.3.2 分块 all-reduce 的实测上限
+
+同一 16K prefill（2 个 8192-token step）的几次对照：
+
+| 配置 | PP0 comm | PP0 overlap | PP0 exposed |
+| --- | --- | --- | --- |
+| `CHUNKED_AR_CHUNKS=2`，priority 0 | 224–248 ms | 63–69 ms (27–29%) | 160–179 ms |
+| 同上，`STREAM_PRIORITY=-1` | 231–255 ms | 67–72 ms (27–29%) | 164–183 ms |
+| 同上，去掉 `i8_ring`（BF16 wire） | 291–315 ms | 77–82 ms (26–27%) | 212–234 ms |
+| 同上，MoE split `0.7,0.3`（BF16 wire） | 290–307 ms | 87–91 ms (29–31%) | 199–218 ms |
+
+几点结论：
+
+- **提高 side stream 优先级没有净收益。** 高优先级让 ring 的几步挤进了 GEMM 的
+  执行期间，但个别 `blockScaleMatMul` 从 207 µs 涨到 247 µs；整段 trace 的
+  `blockScaleMatMul` 平均只从 261.1 µs 变到 264.1 µs（+1%），最大 1.77 → 2.31 ms。
+  overlap 比例不变，保持默认 0。
+- **28% 是“只在 producer GEMM 内部切块”的结构上限。** wo_b 每块的 all-reduce 约
+  800–970 µs，能重叠的 GEMM 只有 200–250 µs；相邻 ring 步之间约 30 µs 的空隙是
+  rank 同步延迟。
+- **`i8_ring` vs BF16：** 去掉 `i8_ring` 后 DMA 少掉 Quant/Dequant 两个 SM kernel，
+  但数据量翻倍，DMA 总时长 ~800 → ~970 µs，comm 慢 ~25%。速度上保留 `i8_ring`，
+  精度上 BF16 无损。
+- **`AllGather` 不是独立暴露项：** 它在 side stream 上，是 Engram 的分块 gather
+  （16 个 kernel、约 37 ms），暴露的是第一块的 heads gather。
+- **SM120 没有 mHC 边界的 all-reduce：** `supports_mhc_all_reduce` 只认 SM90 TP8 /
+  SM100 TP4；mHC 前面那次 all-reduce 是 wo_b 或 MoE 的最后一块。
+- **MoE split `0.7,0.3` 有小幅收益：** 最后一块从 50% 缩到 30%，overlap 从
+  77–82 ms 涨到 87–91 ms，exposed 从 212–234 ms 降到 199–218 ms（约 2% prefill
+  span）。`VLLM_DSV41_CHUNKED_AR_MOE_SPLIT` 只作用于 MoE，wo_b 仍是 even split；
+  更极端的 `0.85,0.15` 可以再试，但第一块太大时第一块的 all-reduce 可能盖不住。
+- **PP1 的 comm 不是分块 all-reduce：** 95% 是 `ncclDevKernel_SendRecv`
+  （411–421 ms，stage 1 等 stage 0 的激活），另有 8–97 ms 的 b12x oneshot
+  （rank 间等待）和 12–14 ms 的 AllGather；chunked AR 只作用在 PP0。
+
+要再明显降低 PP0 prefill，只剩“层内流水”（第 k 块做 all-reduce 时第 k−1 块已在算
+mHC/MoE），需要改 `DeepseekV4DecoderLayer.forward` 的 prefill 路径，且只对 PP0 有效。
+
+#### 3.3.3 decode 窗口：PP0/PP1 的 backend 不对称
+
+decode 负载（32 req × 512 out、c=16、19.1 s）下，把 PP1 的 comm 按正则拆开：
+
+| 只算 | PP1 comm | overlap | exposed |
+| --- | --- | --- | --- |
+| TP 通信（AllReduce/AllGather/oneshot） | 2.9–3.5 s | ~0.3 ms (0%) | 2.9–3.5 s (100%) |
+| PP 接收（SendRecv） | 1.1–1.3 s | ~1.7 ms (0%) | 1.1–1.3 s (100%) |
+
+PP1 的 comm ≈ 70% TP all-reduce + 30% PP 接收，两者都完全暴露；PP0 的 SendRecv
+反而 96% 被计算盖住。
+
+backend 计数：
+
+| | PP0 (dev0–3) | PP1 (dev4–7) |
+| --- | --- | --- |
+| `ncclDevKernel_AllReduce` | 36,041 个，2.9–3.7 s，max 33.7 ms | 1,714 个，0.33–0.79 s |
+| `b12xcommpcie_oneshot` | **0 个** | 38,887 个，2.2–2.4 s |
+| `b12xcommpcie_dma` | 4,576 个 | 0 |
+
+**PP0 的 decode all-reduce 全部走 NCCL，PP1 的全部走 b12x oneshot。** PP0 的 NCCL
+比 PP1 的 oneshot 慢 ~30–50%，尾部也长（max 33.7 ms vs 2.4–5.5 ms）。decode 的行数
+都在 `cudagraph_capture_sizes` 里，所以不是白名单问题，而是 oneshot 的 stream/capture
+亲和性：PP0 的 decode 图捕获时没进 oneshot 的 capture scope（或 eager stream 被
+prefill 的 side stream 占住），退回 NCCL。
+
+oneshot 时长分布（PP1）：
+
+| | min | p50 | p90 | max |
+| --- | --- | --- | --- | --- |
+| dev4 | 6.7 µs | 36.1 µs | 135.8 µs | 2368 µs |
+| dev5 | 6.8 µs | 36.1 µs | 145.8 µs | 4056 µs |
+| dev6 | 7.0 µs | 35.2 µs | 147.0 µs | 5402 µs |
+| dev7 | 6.8 µs | 34.8 µs | 149.3 µs | 5520 µs |
+
+p50 只有 36 µs，oneshot 本身很快；p90 136–149 µs、max 2.4–5.5 ms 的尾巴是在等最慢
+的 rank（H4）。
+
+结论：
+
+- PP1 的瓶颈是 PP 流水（stage 1 等 stage 0），不是 all-reduce；
+- oneshot 的长尾是 rank 等待，不是 kernel 慢；
+- **PP0 的 NCCL 是一个可修的浪费**：让 PP0 也进 oneshot，decode 的 all-reduce 时间
+  可能从 2.9–3.7 s 降到 2.2–2.4 s（-30%），对 decode TPOT 有直接收益。下一步查
+  `GroupCoordinator.graph_capture` 在 PP0/PP1 上的调用顺序，或让 oneshot 的 eager
+  stream 不依赖第一次调用的 stream。
+
 ### 3.4 rank 负载
 
 对比 3.1 输出里同一 stage 4 张卡的 `compute`，以及 3.3 里同一层 MoE GEMM 在 4 张卡
 上的时长。EP 下各 rank 的 MoE 计算量取决于路由，差距大时，all-reduce 的等待
 （算进 FlagLaunch）就会变长。
+
+### 3.5 链路上限（busbw）
+
+判断 all-reduce 还有没有空间，先测链路本身。本机：
+
+- PCIe：Gen5 x16（`nvidia-smi --query-gpu=pcie.link.gen.current,pcie.link.width.current`）；
+- 拓扑：TP 组 0–3 是 NODE（同一 NUMA 节点），跨 stage 0–3↔4–7 是 SYS
+  （`nvidia-smi topo -m`）。
+
+32 MiB all-reduce 的 busbw（`busbw = 2(n-1)/n · N / t`）：
+
+| 实现 | 时间 | busbw |
+| --- | --- | --- |
+| NCCL（`torch.distributed`，TP 组 0–3） | 1348.8 µs/iter | 37.3 GB/s |
+| b12x DMA（copy engine PtoP，trace 实测） | 10.5 MB / 188.3 µs | 55.7 GB/s |
+
+结论：
+
+- b12x 的 55.7 GB/s 是 Gen5 x16 理论值（~63 GB/s）的 88%，**已经在链路上限**；
+- NCCL 只有 37.3 GB/s（~59%），SM 驱动的 ring 效率低于 copy engine 的 b12x；
+- 所以 b12x 的实现没有明显损失；想再快只能减少数据量（`i8_ring` 有损压缩，comm 快
+  ~25%），或者减少 all-reduce 的次数/边界；
+- 反过来说，PP0 的 decode all-reduce 走 NCCL 比 b12x 多 ~45% 时间，换回 b12x 是
+  decode 侧更值得的优化。
+
+`nccl-tests` 未安装；`torch.distributed` 的等价测试可以在服务空闲窗口跑，测得的 NCCL
+值可能因服务占用略低。
 
 ## 4. 根据结论选下一步
 
