@@ -129,3 +129,13 @@ def test_row_whitelist_waits_for_the_capture_sizes(monkeypatch):
         config_module, "get_current_vllm_config_or_none", lambda: resolved
     )
     assert ar._rows_allowed(4) and not ar._rows_allowed(5)
+
+
+def test_reject_reason_names_the_check(monkeypatch):
+    # The reasons VLLM_B12X_PCIE_LOG_REJECTS logs: each check names itself.
+    ar = _wrapper(monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    assert "rows not a capture size" in ar._reject_reason(torch.randn(3, HIDDEN))
+    assert "bytes" in ar._reject_reason(torch.randn(4, 1 << 18))
+    ar.disabled = True
+    assert ar._reject_reason(torch.randn(4, HIDDEN)) == "disabled"

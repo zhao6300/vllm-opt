@@ -425,6 +425,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
     VLLM_DSV41_CHUNKED_AR_MOE_SPLIT: str = ""
     VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT: str = ""
+    VLLM_B12X_PCIE_LOG_REJECTS: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3085,6 +3086,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-reduces the larger it is. Empty: CHUNKED_AR_CHUNKS even chunks.
     "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT": lambda: os.getenv(
         "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", ""
+    ),
+    # Log, once per reason and shape, why the b12x PCIe oneshot all-reduce
+    # passed an all-reduce on to the next backend (NCCL). For diagnosis only.
+    "VLLM_B12X_PCIE_LOG_REJECTS": lambda: bool(
+        int(os.getenv("VLLM_B12X_PCIE_LOG_REJECTS", "0"))
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

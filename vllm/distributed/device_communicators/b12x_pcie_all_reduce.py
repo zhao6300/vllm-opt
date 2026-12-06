@@ -193,33 +193,53 @@ class B12xPcieAllReduce:
         return self._capture_key if self._capture_key is not None else _EAGER_CHANNEL
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        if self.disabled or not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
-            return False
+        reason = self._reject_reason(inp)
+        if reason is not None and envs.VLLM_B12X_PCIE_LOG_REJECTS:
+            # One line per reason and shape: says why an all-reduce keeps NCCL.
+            logger.info_once(
+                "b12x PCIe all-reduce keeps NCCL for shape %s stride %s "
+                "(capturing=%s, channel=%s): %s",
+                tuple(inp.shape),
+                inp.stride(),
+                torch.cuda.is_current_stream_capturing(),
+                self._channel_key(),
+                reason,
+            )
+        return reason is None
+
+    def _reject_reason(self, inp: torch.Tensor) -> str | None:
+        """Why `inp` cannot take the oneshot, or None when it can."""
+        if self.disabled:
+            return "disabled"
+        if not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
+            return f"device/dtype {inp.device}/{inp.dtype}"
         if inp.dim() == 0 or not inp.is_contiguous():
-            return False
+            return "0-dim or non-contiguous"
         nbytes = inp.numel() * inp.element_size()
         if nbytes == 0 or nbytes > self.max_bytes or nbytes % 16:
-            return False
-        if not self._rows_allowed(inp.numel() // int(inp.shape[-1])):
-            return False
+            return f"{nbytes} bytes (max {self.max_bytes}, multiple of 16)"
+        rows = inp.numel() // int(inp.shape[-1])
+        if not self._rows_allowed(rows):
+            allowed = sorted(self._allowed_rows or ())
+            return f"{rows} rows not a capture size (allowed: {allowed or 'none yet'})"
         key = self._key(_canonical(inp))
         if key in self._failed:
-            return False
+            return "plan preparation failed earlier"
         capturing = torch.cuda.is_current_stream_capturing()
         if self._capture_key is None and not capturing:
             # The eager channel is stream-affine; other streams keep NCCL.
             stream = torch.cuda.current_stream(self.device)
             if self._eager_stream is not None and stream != self._eager_stream:
-                return False
+                return "eager call on a stream other than the eager channel's"
         if key in self._plans:
-            return True
+            return None
         if capturing:
             logger.warning_once(
                 "b12x PCIe all-reduce met a shape without a prepared plan during "
                 "CUDA graph capture; that all-reduce keeps NCCL."
             )
-            return False
-        return True
+            return "no prepared plan during capture"
+        return None
 
     def _plan(self, inp: torch.Tensor, key: tuple) -> Any | None:
         plan = self._plans.get(key)
