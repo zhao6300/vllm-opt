@@ -367,30 +367,35 @@ def _check_attention_dp(vllm_config: VllmConfig, shares_pipeline_caches: bool) -
     """Reject what `attention_dp_pp_ranks` cannot run with yet."""
     spec = vllm_config.speculative_config
     parallel_config = vllm_config.parallel_config
-    # The speculator on the last stage then drafts each rank's requests alone.
-    drafts_per_rank = (
-        parallel_config.pipeline_parallel_size - 1
+    blockers = []
+    if (
+        spec is not None
+        and parallel_config.pipeline_parallel_size - 1
         in parallel_config.attention_dp_pp_ranks
-    )
-    blockers = [
+    ):
+        # The speculator on the last stage drafts each rank's requests alone.
+        blockers = [
+            f"{reason} on an attention-DP last stage"
+            for reason, applies in (
+                (
+                    f"DSpark as the speculator (got {spec.method!r})",
+                    spec.method != "dspark",
+                ),
+                (
+                    f"greedy drafts (got {spec.draft_sample_method!r})",
+                    spec.draft_sample_method != "greedy",
+                ),
+                ("no watermarking", vllm_config.watermark_config is not None),
+                (
+                    "no --enable-batch-sharded-sampling",
+                    bool(parallel_config.enable_batch_sharded_sampling),
+                ),
+            )
+            if applies
+        ]
+    blockers += [
         reason
         for reason, applies in (
-            (
-                (
-                    "DSpark as the speculator, with greedy drafts, no draft "
-                    "top-k, watermarking or batch-sharded sampling, on an "
-                    "attention-DP last stage"
-                ),
-                spec is not None
-                and drafts_per_rank
-                and (
-                    spec.method != "dspark"
-                    or spec.draft_sample_method != "greedy"
-                    or spec.dspark_draft_topk is not None
-                    or vllm_config.watermark_config is not None
-                    or bool(parallel_config.enable_batch_sharded_sampling)
-                ),
-            ),
             (
                 "no adaptive verification",
                 spec is not None and spec.enable_adaptive_verification,

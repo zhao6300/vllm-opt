@@ -194,4 +194,4 @@ stage 0, rank r:
   - drafter 的 embedding 和 lm_head 是 TP 切词表的（lm_head 与 target 共用）：进去前 all-gather 4 个 rank 的行，算完取回本 rank 的行（`gather_rows`，方案 b）。Markov head 是复制的，不受影响。
   - 草稿 token 最后 all-gather 一次，按 `req_inv` 还原成 batch 顺序。
   - 没有请求的 rank 用替身请求参与：它的 block table 行是 null block，DFlash 的 kernel 不会往 null block 写 KV；它的草稿被丢掉。
-- **限制（启动时检查）：** 最后一个 stage 开 attention DP 时，speculator 只能是 DSpark，草稿采样为 greedy，不支持 `dspark_draft_topk`、watermark、batch-sharded sampling；其它限制同前。
+- **限制（启动时检查）：** 最后一个 stage 开 attention DP 时，speculator 只能是 DSpark，草稿采样为 greedy，不支持 watermark、batch-sharded sampling；其它限制同前。报错信息会列出具体是哪一项和实际的值。
