@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -101,6 +101,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.ubatching import dbo_current_ubatch_id
 
+from ..common.attention_dp import AttentionDP, is_attention_dp_stage
 from ..common.engram import (
     Engram,
     EngramBatch,
@@ -326,8 +327,45 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     return (
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-        and (moe_needs_token_sharded_input or parallel_config.data_parallel_size > 1)
+        and (
+            moe_needs_token_sharded_input
+            or parallel_config.data_parallel_size > 1
+            or is_attention_dp_stage(vllm_config)
+        )
     )
+
+
+def _check_attention_dp(vllm_config: VllmConfig, shares_pipeline_caches: bool) -> None:
+    """Reject what `attention_dp_pp_ranks` cannot run with yet."""
+    spec = vllm_config.speculative_config
+    blockers = [
+        reason
+        for reason, applies in (
+            (
+                "--enforce-eager (CUDA graphs are not supported yet)",
+                vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE,
+            ),
+            (
+                "no adaptive verification",
+                spec is not None and spec.enable_adaptive_verification,
+            ),
+            (
+                "no specialized decode",
+                specialized_decode_config(vllm_config) is not None
+                or records_decode_metadata(vllm_config),
+            ),
+            ("no cross-stage cache sharing or relay", shares_pipeline_caches),
+            (
+                "no MegaMoE",
+                vllm_config.kernel_config.moe_backend in MEGA_MOE_BACKENDS,
+            ),
+        )
+        if applies
+    ]
+    if blockers:
+        raise NotImplementedError(
+            "DeepSeek-V4.1 attention_dp_pp_ranks needs: " + "; ".join(blockers) + "."
+        )
 
 
 def _shard_fused_wqa_wkv(vllm_config: VllmConfig) -> bool:
@@ -403,6 +441,10 @@ class DeepseekV4DecoderLayer(nn.Module):
             ampere_mhc_max_tokens() if self.ampere_mhc else MHC_OVERLAP_MAX_TOKENS
         )
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        attention_dp = is_attention_dp_stage(vllm_config)
+        # Whether attention runs on the gathered sequence-parallel rows; with
+        # attention DP it runs on this rank's rows alone.
+        self.sp_attention = self.use_sequence_parallel and not attention_dp
 
         self.engram: Engram | None = None
         if engram_layout is not None:
@@ -429,6 +471,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             topk_indices_buffer=topk_indices_buffer,
             aux_stream_list=aux_stream_list,
             candidate_block_buffer=candidate_block_buffer,
+            disable_tp=attention_dp,
         )
         if self.use_sequence_parallel or fuse_mhc_all_reduce:
             self.attn.wo_b.reduce_results = False
@@ -462,7 +505,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             from vllm.utils.deep_gemm import is_deep_gemm_supported
 
             max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-            if self.use_sequence_parallel:
+            if self.sp_attention:
                 tp_size = vllm_config.parallel_config.tensor_parallel_size
                 max_tokens = (max_tokens + tp_size - 1) // tp_size
             if is_deep_gemm_supported():
@@ -748,13 +791,13 @@ class DeepseekV4DecoderLayer(nn.Module):
             if capture_previous_aux:
                 previous_aux = aux
 
-        if self.use_sequence_parallel:
+        if self.sp_attention:
             x = sp_all_gather(x)[: positions.shape[0]]
 
         x = self.attn(positions, x, None)
         # With GEMM-RS bound, the attention output is already this rank's
         # sequence-parallel shard (see DeepseekV4Attention._wo_b_proj).
-        if self.use_sequence_parallel and self.attn.gemm_rs is None:
+        if self.sp_attention and self.attn.gemm_rs is None:
             x = sp_reduce_scatter(x)
 
         if mhc_stream is not None:
@@ -958,11 +1001,17 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "Enable it with --enable-expert-parallel, or pick a different "
                 "moe backend."
             )
+        self.attention_dp: AttentionDP | None = None
         if vllm_config.parallel_config.attention_dp_pp_ranks:
-            # TODO: the scheduler, block table and model sides land next.
-            raise NotImplementedError(
-                "DeepSeek-V4.1 attention_dp_pp_ranks is not implemented yet."
+            _check_attention_dp(
+                vllm_config, needs_relay or self.pipeline_sharing is not None
             )
+            if is_attention_dp_stage(vllm_config):
+                self.attention_dp = AttentionDP(
+                    get_tp_group().world_size,
+                    get_tp_group().rank_in_group,
+                    vllm_config.scheduler_config.max_num_batched_tokens,
+                )
         self.vocab_size = config.vocab_size
         self.hc_eps = config.hc_eps
         self.hc_mult = config.hc_mult
@@ -990,6 +1039,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         self.fuse_mhc_all_reduce = (
             (mhc_overlap or ampere_mhc_overlap) and fused_all_reduce
         ) or ampere_all_reduce
+        assert self.attention_dp is None or not self.fuse_mhc_all_reduce
         if use_ampere_mhc():
             prepare_ampere_mhc(config.hidden_size)
         if self.fuse_mhc_all_reduce:
@@ -1066,7 +1116,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         # GEMM-RS uses NCCL symmetric-memory multicast, which requires all TP
         # ranks to belong to one NVLink domain. Collective: run before layers.
-        self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
+        self.run_gemm_rs = maybe_init_gemm_rs(
+            vllm_config, self.use_sequence_parallel and self.attention_dp is None
+        )
 
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
@@ -1104,6 +1156,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 )
                 if first_reader is not None:
                     first_reader.always_gathers_compressed_kv = True
+        if self.attention_dp is not None:
+            for layer in islice(self.layers, self.start_layer, self.end_layer):
+                if (engram := getattr(layer, "engram", None)) is not None:
+                    engram.attention_dp = self.attention_dp
         batch_cls = EngramBatch
         if engram_config and engram_config.peer_group_store is not None:
             from .ops.engram_pool import PoolEngramBatch as batch_cls
@@ -1300,6 +1356,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.use_native_mega_moe:
             input_ids = input_ids.to(torch.int64)
 
+        full_num_tokens = positions.shape[0]
+        attention_dp_step = (
+            self.attention_dp.begin(full_num_tokens, positions.device)
+            if self.attention_dp is not None
+            else None
+        )
+
         # Engram n-gram hashes for the whole (flattened) batch, computed once
         # on the full token stream — before any sequence-parallel sharding —
         # and consumed by the engram layers (1 and 14) below. Profile runs
@@ -1315,10 +1378,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
-                assert self.engram_swa_prefix is not None
-                swa_metadata = typing.cast(
-                    "DeepseekSparseSWAMetadata", attn_metadata[self.engram_swa_prefix]
-                )
+                if attention_dp_step is not None:
+                    # Attention DP's metadata holds this rank's requests only.
+                    query_start_loc = attention_dp_step.query_start_loc
+                else:
+                    assert self.engram_swa_prefix is not None
+                    query_start_loc = typing.cast(
+                        "DeepseekSparseSWAMetadata",
+                        attn_metadata[self.engram_swa_prefix],
+                    ).query_start_loc
+                assert query_start_loc is not None
                 # Image-span tokens are dead: they break n-grams (hash op
                 # takes True=dead) and their gate is zeroed (Engram.forward
                 # takes True=keep).
@@ -1331,7 +1400,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 engram_hashes = self.engram_hash(
                     input_ids,
                     positions,
-                    swa_metadata.query_start_loc,
+                    query_start_loc,
                     image_mask,
                     lookback_token_ids,
                     image_sentinel_mask(lookback_token_ids),
@@ -1357,15 +1426,21 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 gathered_hashes[:, engram.layer_hash_index]
                             )
 
-        full_num_tokens = positions.shape[0]
+        if attention_dp_step is not None and attention_dp_step.num_reqs == 0:
+            # This rank attends no request: attention runs as in profile runs.
+            get_forward_context().attn_metadata = None  # type: ignore[assignment]
         if self.use_sequence_parallel:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
-                forward_context.is_padding = sp_padding_mask(
-                    forward_context.is_padding, hidden_states
+                forward_context.is_padding = (
+                    sp_padding_mask(forward_context.is_padding, hidden_states)
+                    if attention_dp_step is None
+                    else attention_dp_step.local_padding(forward_context.is_padding)
                 )
-            hidden_states = sp_shard(hidden_states)
-            input_ids = sp_shard(input_ids)
+            hidden_states = self._sp_shard(hidden_states)
+            input_ids = self._sp_shard(input_ids)
+            if attention_dp_step is not None:
+                positions = attention_dp_step.shard(positions)
 
         local_input_ids = input_ids
         if (
@@ -1391,7 +1466,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             assert intermediate_tensors is not None
             pre_mix = intermediate_tensors["pre_mix"]
             if self.use_sequence_parallel:
-                pre_mix = sp_shard(pre_mix)
+                pre_mix = self._sp_shard(pre_mix)
         aux_hidden_by_layer: dict[int, torch.Tensor] = {}
         if self.decoder_replay_start == self.start_layer:
             # A later PP stage that starts at the last KV source replays from its
@@ -1448,8 +1523,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if not get_pp_group().is_last_rank:
             # PP transport expects tensors replicated across TP ranks.
             if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+                hidden_states = self._sp_gather(hidden_states, full_num_tokens)
+                pre_mix = self._sp_gather(pre_mix, full_num_tokens)
             # Aux id L is layer L's attention input, i.e. layer L-1's output,
             # so the stage owning layer L-1 captures it (the stage-end aux in
             # _collapse). Middle stages relay upstream slots (PPHandler).
@@ -1478,8 +1553,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # before gathering to reduce communication.
         if self._mtp_hidden_buffer is not None:
             if self.use_sequence_parallel:
-                hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
-                pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
+                hidden_states = self._sp_gather(hidden_states, full_num_tokens)
+                pre_mix = self._sp_gather(pre_mix, full_num_tokens)
             num_tokens = hidden_states.shape[0]
             self._mtp_hidden_buffer[:num_tokens].copy_(hidden_states.flatten(1))
 
@@ -1491,10 +1566,24 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         hidden_states = self.norm(hidden_states)
         if self.use_sequence_parallel and self._mtp_hidden_buffer is None:
             # Without MTP, gather only the collapsed and normalized hidden states.
-            hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
+            hidden_states = self._sp_gather(hidden_states, full_num_tokens)
         if len(aux_hidden_states) > 0:
             return hidden_states, aux_hidden_states
         return hidden_states
+
+    def _sp_shard(self, x: torch.Tensor) -> torch.Tensor:
+        """This rank's sequence-parallel rows of the stage's batch rows `x`."""
+        if self.attention_dp is None:
+            return sp_shard(x)
+        assert self.attention_dp.step is not None
+        return self.attention_dp.step.shard(x)
+
+    def _sp_gather(self, x: torch.Tensor, num_tokens: int) -> torch.Tensor:
+        """The stage's `num_tokens` batch rows from every rank's rows `x`."""
+        if self.attention_dp is None:
+            return sp_all_gather(x)[:num_tokens]
+        assert self.attention_dp.step is not None
+        return self.attention_dp.step.gather(x)
 
     def _mega_gate_metadata(
         self, input_ids: torch.Tensor | None
@@ -1552,7 +1641,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
                 if self.use_sequence_parallel:
-                    previous_aux = sp_all_gather(previous_aux)[:full_num_tokens]
+                    previous_aux = self._sp_gather(previous_aux, full_num_tokens)
                 aux_hidden_by_layer[idx] = previous_aux
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
@@ -1576,7 +1665,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)
             if self.use_sequence_parallel:
-                final_aux = sp_all_gather(final_aux)[:full_num_tokens]
+                final_aux = self._sp_gather(final_aux, full_num_tokens)
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
 
@@ -2107,6 +2196,10 @@ class DeepseekV41LLMForCausalLM(
     @property
     def decoder_replay_layers(self) -> DecoderReplayLayers | None:
         return self.model.decoder_replay_layers
+
+    @property
+    def attention_dp(self) -> AttentionDP | None:
+        return self.model.attention_dp
 
     def forward(
         self,

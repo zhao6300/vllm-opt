@@ -27,7 +27,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
 
 import numpy as np
 import torch
@@ -65,6 +65,9 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+
+if TYPE_CHECKING:
+    from .attention_dp import AttentionDP
 
 logger = init_logger(__name__)
 
@@ -1733,6 +1736,9 @@ class Engram(nn.Module):
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.
     _gather_columns: Callable[[torch.Tensor], torch.Tensor] | None = None
+    # Set by the model on an attention-DP stage: the sequence-parallel rows are
+    # then picked by its step's row indices instead of an even chunk.
+    attention_dp: "AttentionDP | None" = None
 
     def __init__(
         self,
@@ -1882,8 +1888,10 @@ class Engram(nn.Module):
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
         """Gather heads, returning only local tokens when SP is enabled."""
         rows = self._ready_rows(hash_ids.shape[0])
+        step = self.attention_dp.step if self.attention_dp is not None else None
         if self.embed_tokens.tp_size == 1:
-            return rows[:, : self.embed_tokens.n_hash_cols]
+            rows = rows[:, : self.embed_tokens.n_hash_cols]
+            return rows if step is None else step.shard(rows)
         if self._gather_columns is not None:
             dim = rows.shape[-1]
             rows = self._gather_columns(rows.flatten(1)).unflatten(1, (-1, dim))
@@ -1892,6 +1900,11 @@ class Engram(nn.Module):
             tp_size = self.embed_tokens.tp_size
             num_tokens, local_heads, dim = rows.shape
             gathered = tensor_model_parallel_all_gather(rows, dim=0)
+            if step is not None:
+                # [rank][token][local heads] -> this rank's tokens, every head.
+                local = gathered.view(tp_size, num_tokens, local_heads, dim)
+                local = local.index_select(1, step.row_idx).transpose(0, 1)
+                return local.flatten(1, 2)[:, : self.embed_tokens.n_hash_cols]
             chunk = (num_tokens + tp_size - 1) // tp_size
             out = rows.new_empty((chunk, self.embed_tokens.n_hash_cols, dim))
             _engram_select_rows(
@@ -1922,7 +1935,14 @@ class Engram(nn.Module):
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
-        if self.use_sequence_parallel:
+        if self.attention_dp is not None:
+            step = self.attention_dp.step
+            assert step is not None
+            num_kv_tokens = step.row_idx.shape[0]
+            assert hidden_states.shape[0] == num_kv_tokens
+            if token_mask is not None:
+                token_mask = step.shard(token_mask)
+        elif self.use_sequence_parallel:
             tp_size = get_tensor_model_parallel_world_size()
             tp_rank = get_tensor_model_parallel_rank()
             shard_size = (num_kv_tokens + tp_size - 1) // tp_size

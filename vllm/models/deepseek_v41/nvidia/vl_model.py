@@ -47,6 +47,7 @@ from vllm.models.deepseek_v4.common.vision import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.utils.tensor_schema import TensorSchema, TensorShape
 
+from ..common.attention_dp import AttentionDP
 from ..common.mm_preprocess import (
     IMAGE_PLACEHOLDER,
     DeepseekV4VLDummyInputsBuilder,
@@ -312,6 +313,10 @@ class DeepseekV41ForCausalLM(
     @property
     def decoder_replay_layers(self) -> DecoderReplayLayers | None:
         return self.language_model.decoder_replay_layers
+
+    @property
+    def attention_dp(self) -> AttentionDP | None:
+        return self.language_model.attention_dp
 
     def forward(
         self,

@@ -12,6 +12,7 @@ from vllm.compilation.breakable_cudagraph import is_breakable_cudagraph_enabled
 from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_pcp_group, get_pp_group
 from vllm.forward_context import BatchDescriptor, DPMetadata, create_forward_context
+from vllm.models.deepseek_v41.common.attention_dp import AttentionDP
 from vllm.models.deepseek_v41.decoder_replay_layers import (
     DecoderReplayLayers,
     ReplayBatch,
@@ -324,10 +325,15 @@ class DeepseekV41ModelState(DefaultModelState):
             self._skip_tail_min_remaining = _skip_tail_min_remaining(
                 vllm_config, layers.window
             )
+        self.attention_dp: AttentionDP | None = getattr(model, "attention_dp", None)
+        # Attention DP: each live request's shard.
+        self._attn_shards: dict[str, int] = {}
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
+        if self.attention_dp is not None:
+            self._attn_shards[new_req_data.req_id] = new_req_data.attn_shard
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
@@ -337,6 +343,10 @@ class DeepseekV41ModelState(DefaultModelState):
                     or params.prompt_logprob_token_ids is not None
                 )
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
+
+    def remove_request(self, req_id: str) -> None:
+        super().remove_request(req_id)
+        self._attn_shards.pop(req_id, None)
 
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
@@ -386,6 +396,18 @@ class DeepseekV41ModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        if self.attention_dp is not None:
+            # This rank attends its own requests only; the model gathers the
+            # rest of the stage's rows back from the other ranks.
+            input_batch, block_tables, slot_mappings = self.attention_dp.prepare(
+                input_batch,
+                [self._attn_shards.get(req_id) for req_id in input_batch.req_ids],
+                block_tables,
+                slot_mappings,
+                PAD_SLOT_ID,
+            )
+            if input_batch.num_reqs == 0:
+                return {}
         if self._replay is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay = (

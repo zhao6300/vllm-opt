@@ -113,7 +113,7 @@ stage 0, rank r:
 
 - hash 仍然在整个 batch 上算（需要整 batch 的 SWA metadata 和 lookback），然后按 `row_idx_r` 取出本地那部分。
 - `Engram.embed` / `forward` 里"每个 rank 取 ceil(T/tp) 行"的等分逻辑，改成按本地索引取行。
-- cpu_offload 的 lookup 只查本地那部分 token，主机读取量变为 1/4，对 PP0 decode 的长尾可能有帮助。
+- Engram 表按 head 在 TP rank 间切分，所以每个 rank 仍要为整个 batch 查自己那部分 head，cpu_offload 的主机读取量不变（和现在的 SP 路径一样）。
 
 ### 6.5 CUDA graph（决策点 2）
 
@@ -164,3 +164,15 @@ stage 0, rank r:
 | 4 | 模型：子 batch、按索引选行和补齐、TP1 attention、MoE 走 EP4、Engram |
 | 5 | CUDA graph 方案 A |
 | 6 | prefix caching |
+
+### 第 4 步的实现说明
+
+- 入口：`vllm/models/deepseek_v41/common/attention_dp.py`。`DeepseekV41ModelState.prepare_attn` 调 `AttentionDP.prepare` 构造本 rank 的子 batch（按索引选请求）、本地 block table 和 slot mapping，并为下一次前向记下 `AttnDPStep`（`row_idx`、`inv_idx`、本地 padding）。模型前向里 `_sp_shard` / `_sp_gather` 在 stage S 上按这两个索引选行和还原。
+- 每个 rank 的本地行数 `L` = 各 shard token 数的最大值，各 rank 用同样的主机数据算出，不需要通信。MoE 的 all-gather 是 `R×L` 行：请求集中在一个 shard 时，其它 rank 的行全是 padding。
+- 某个 rank 这一步没有请求时，它的 attention 按 profile 路径执行（输出 0，不写 KV），其余部分照常参与集合通信。
+- dummy batch（warmup / profile，没有 KV）在每个 rank 上都按"整个 batch 都在本 rank"执行，这样显存 profile 覆盖最坏情况（一个 shard 拿到整步的 token）。
+- 暂时的限制：
+  - 需要 `--enforce-eager`，CUDA graph 在第 5 步支持；
+  - stage S 上没有 decoder SWA bounded replay（SP 路径本来就不支持）；
+  - 不支持 adaptive verification、specialized decode、MegaMoE、跨 stage 的 cache 共享 / relay。
+- stage S 的 attention 用全部 head（SM120 上是 FlashInfer 的 head 数特化）；FlashInfer 没有这个特化时启动会直接报错。

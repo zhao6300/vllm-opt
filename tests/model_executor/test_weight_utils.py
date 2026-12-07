@@ -48,6 +48,16 @@ def test_attention_sink_loader_shapes(
         assert torch.equal(param, expected)
 
 
+def test_attention_sink_without_tp_loads_every_head(monkeypatch):
+    """An attention-DP rank's sink holds every head whatever its TP rank."""
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(weight_utils, "get_tensor_model_parallel_rank", lambda: 3)
+    sink = weight_utils.make_attention_sink(16, torch.float32, disable_tp=True)
+    checkpoint = torch.arange(8, dtype=torch.float32)
+    sink.weight_loader(sink, checkpoint)
+    assert torch.equal(sink, torch.cat((checkpoint, torch.full((8,), -torch.inf))))
+
+
 @pytest.mark.parametrize(
     "checkpoint_shape,runtime_shape,error",
     [
