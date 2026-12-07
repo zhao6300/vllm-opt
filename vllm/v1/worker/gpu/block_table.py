@@ -48,6 +48,7 @@ class BlockTables:
         slot_mapping_enabled: list[bool] | None = None,
         dcp_sharded: list[bool] | None = None,
         sliding_window_reach: list[int] | None = None,
+        attn_shard: tuple[int, int] | None = None,
     ):
         self.block_sizes = block_sizes
         self.max_num_reqs = max_num_reqs
@@ -107,7 +108,37 @@ class BlockTables:
             self.num_kv_cache_groups, self.max_num_batched_tokens, self.device
         )
 
+        # Attention DP (KVCacheConfig.holds_one_attn_shard): this rank keeps the
+        # KV of one request shard, (shard, shard size), whose scheduler block
+        # ids it stores shifted to its own range; the other shards' requests
+        # get null rows and PAD slots.
+        self.attn_shard = attn_shard
+        self.req_owned: UvaBackedTensor | None = None
+        if attn_shard is not None:
+            self.req_owned = UvaBackedTensor(self.max_num_reqs, dtype=torch.int32)
+            self._req_shard = [0] * self.max_num_reqs
+
         self.init_block_table_layout_tensors()
+
+    def local_block_ids(self, block_ids: list[int]) -> list[int]:
+        """`block_ids` of this rank's request shard in its local id space; all
+        of them without attention DP."""
+        if self.attn_shard is None:
+            return block_ids
+        shard, size = self.attn_shard
+        base = shard * size
+        return [b - base for b in block_ids if base < b < base + size]
+
+    def _localize(
+        self, req_index: int, block_ids: tuple[list[int], ...]
+    ) -> tuple[list[int], ...]:
+        assert self.attn_shard is not None
+        shard, size = self.attn_shard
+        if self._req_shard[req_index] != shard:
+            return tuple([0] * len(ids) for ids in block_ids)
+        # The null block (0) stays the local null block.
+        base = shard * size
+        return tuple([b - base if b else 0 for b in ids] for ids in block_ids)
 
     def _make_ptr_tensor(self, x: Iterable[torch.Tensor]) -> torch.Tensor:
         # NOTE(woosuk): Use uint64 instead of int64 to cover all possible addresses.
@@ -140,7 +171,16 @@ class BlockTables:
         req_index: int,
         new_block_ids: tuple[list[int], ...],
         overwrite: bool,
+        attn_shard: int = 0,
     ) -> None:
+        """Append a request's scheduler block ids; `attn_shard` (its request
+        shard under attention DP) is taken with the first (overwriting) write."""
+        if self.attn_shard is not None:
+            if overwrite:
+                self._req_shard[req_index] = attn_shard
+                assert self.req_owned is not None
+                self.req_owned.np[req_index] = attn_shard == self.attn_shard[0]
+            new_block_ids = self._localize(req_index, new_block_ids)
         for i in range(self.num_kv_cache_groups):
             start = self.num_blocks.np[i, req_index] if not overwrite else 0
             block_ids = new_block_ids[i]
@@ -157,6 +197,8 @@ class BlockTables:
             self.num_blocks.np[i, req_index] = end
 
     def apply_staged_writes(self) -> None:
+        if self.req_owned is not None:
+            self.req_owned.copy_to_uva()
         if self.num_kv_cache_groups == 0:
             return
         if self.num_kv_cache_groups == 1:
@@ -267,9 +309,11 @@ class BlockTables:
             self.block_sizes_tensor,
             self.slot_mapping_enabled,
             self.dcp_sharded,
+            self.req_owned.gpu if self.req_owned is not None else self.dcp_sharded,
             slot_mappings,
             slot_mappings.stride(0),
             self.cp_rank,
+            CHECK_OWNER=self.req_owned is not None,
             CP_SIZE=self.cp_size,
             CP_INTERLEAVE=self.cp_interleave,
             PAD_ID=PAD_SLOT_ID,
@@ -359,9 +403,11 @@ def _compute_slot_mappings_kernel(
     block_sizes,  # [num_kv_cache_groups]
     slot_mapping_enabled,  # [num_kv_cache_groups]
     dcp_sharded,  # [num_kv_cache_groups]
+    req_owned,  # [max_num_reqs], read when CHECK_OWNER
     slot_mappings_ptr,  # [num_kv_cache_groups, max_num_tokens]
     slot_mappings_stride,
     cp_rank,
+    CHECK_OWNER: tl.constexpr,
     CP_SIZE: tl.constexpr,
     CP_INTERLEAVE: tl.constexpr,
     PAD_ID: tl.constexpr,
@@ -394,6 +440,11 @@ def _compute_slot_mappings_kernel(
     # idx_mapping == -1 marks a dummy (or CUDA-graph padding) request that owns
     # no blocks: never read its block-table row and emit PAD for its tokens.
     is_real_req = req_state_idx >= 0
+    if CHECK_OWNER:
+        # Attention DP: another rank keeps this request's KV.
+        is_real_req &= (
+            tl.load(req_owned + req_state_idx, mask=is_real_req, other=0) != 0
+        )
     start_idx = tl.load(query_start_loc + batch_idx)
     end_idx = tl.load(query_start_loc + batch_idx + 1)
     for i in range(start_idx, end_idx, TRITON_BLOCK_SIZE):

@@ -526,3 +526,40 @@ def test_larger_draft_batch_uses_null_kpool_slots(
     else:
         slots = compute_slots()
     assert slots.tolist() == [24, 9, 42, 19, 36, -1, -1, -1]
+
+
+def test_attention_dp_rank_keeps_only_its_request_shard():
+    """Under attention DP (`attention_dp_pp_ranks`) a rank holds one request
+    shard: its own requests' scheduler block ids land shifted into its local
+    range (the null block stays the null block), another shard's requests get
+    null rows and PAD slots, and block zeroing only sees its own blocks."""
+    device = torch.device("cuda")
+    # Rank 1 of 4 shards of 8 blocks: it owns scheduler ids 9..15.
+    block_tables = BlockTables(
+        block_sizes=[4],
+        max_num_reqs=2,
+        max_num_batched_tokens=16,
+        max_num_blocks_per_group=[4],
+        device=device,
+        attn_shard=(1, 8),
+    )
+    block_tables.append_block_ids(0, ([9, 0, 11],), overwrite=True, attn_shard=1)
+    block_tables.append_block_ids(1, ([17, 18],), overwrite=True, attn_shard=2)
+    block_tables.append_block_ids(0, ([12],), overwrite=False)
+    block_tables.apply_staged_writes()
+    torch.accelerator.synchronize()
+
+    assert block_tables.block_tables[0].gpu[0, :4].tolist() == [1, 0, 3, 4]
+    assert block_tables.block_tables[0].gpu[1, :2].tolist() == [0, 0]
+
+    query_start_loc = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    positions = torch.tensor([0, 1, 0, 1], dtype=torch.int64, device=device)
+    slots = block_tables.compute_slot_mappings(
+        torch.tensor([0, 1], dtype=torch.int32, device=device),
+        query_start_loc,
+        positions,
+        num_tokens_padded=4,
+    )
+    assert slots[0].tolist() == [1 * 4 + 0, 1 * 4 + 1, PAD_SLOT_ID, PAD_SLOT_ID]
+
+    assert block_tables.local_block_ids([8, 9, 15, 16, 3]) == [1, 7]

@@ -49,6 +49,7 @@ from vllm.distributed.aux_output_connector.worker import (
 from vllm.distributed.parallel_state import (
     get_dcp_group,
     get_pp_group,
+    get_tp_group,
     single_pp_stage,
 )
 from vllm.forward_context import BatchDescriptor, set_forward_context
@@ -810,6 +811,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
             cp_interleave=self.cp_interleave,
+            # Attention DP: this TP rank keeps only its request shard's blocks.
+            attn_shard=(get_tp_group().rank_in_group, self.kv_cache_config.num_blocks)
+            if self.kv_cache_config.holds_one_attn_shard
+            else None,
         )
         if self.pcp_manager is not None:
             self.pcp_manager.set_block_tables(self.block_tables)
@@ -1397,7 +1402,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     req_id, mrope_position_delta
                 )
             self.block_tables.append_block_ids(
-                req_index, new_req_data.block_ids, overwrite=True
+                req_index,
+                new_req_data.block_ids,
+                overwrite=True,
+                attn_shard=new_req_data.attn_shard,
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
@@ -1440,11 +1448,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # stale NaN/data from corrupting attention or SSM computation.
         if scheduler_output.new_block_ids_to_zero:
             assert self.kv_block_zeroer is not None
-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            self.kv_block_zeroer.zero_block_ids(
+                self.block_tables.local_block_ids(
+                    scheduler_output.new_block_ids_to_zero
+                )
+            )
 
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
+            # Only prefix caching copies blocks, which attention DP rejects.
+            assert self.block_tables.attn_shard is None
             copy_kv_cache_blocks_inplace(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
