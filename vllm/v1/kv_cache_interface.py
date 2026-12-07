@@ -862,6 +862,16 @@ class KVCacheConfig:
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
 
+    attn_shards: int = 1
+    """Request shards the scheduler's block ids split into, for pipeline stages
+    with attention data parallel (`attention_dp_pp_ranks`): the scheduler's
+    shard r owns ids [r * n, (r + 1) * n), n = its num_blocks / attn_shards,
+    and each request takes blocks from one shard. 1: no sharding."""
+
+    holds_one_attn_shard: bool = False
+    """Whether this worker keeps only its TP rank's shard of the scheduler's
+    blocks (an attention-DP stage); num_blocks is then the shard's size."""
+
     pipeline_stages: tuple[KVCacheStage, ...] = ()
     """The KV cache of every pipeline stage, by PP rank, resolved by the engine
     core so that both halves of a KV connector see every stage."""

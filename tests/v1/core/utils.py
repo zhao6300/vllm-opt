@@ -103,6 +103,7 @@ def create_scheduler(
     encoder_cache_size: int | None = None,
     prefix_cache_retention_interval: int | None = None,
     enable_logging_iteration_details: bool = False,
+    attn_shards: int = 1,
 ) -> Scheduler | AsyncScheduler:
     """Create scheduler under test.
 
@@ -255,6 +256,7 @@ def create_scheduler(
             else []
         ),
         prefix_cache_retention_interval=prefix_cache_retention_interval,
+        attn_shards=attn_shards,
     )
     cache_config.num_gpu_blocks = num_blocks
     if scheduler_cls is None:

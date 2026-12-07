@@ -1407,13 +1407,16 @@ class Scheduler(SchedulerInterface):
 
                     # The request cannot be scheduled.
                     # Preempt the lowest-priority request.
+                    # Only a victim on the request's KV shard frees blocks it
+                    # can use (one shard unless attention DP splits the pool).
+                    candidates = self._preemption_candidates(request)
                     if self.policy == SchedulingPolicy.PRIORITY:
                         preempted_req = max(
-                            self.running,
+                            candidates,
                             key=lambda r: (r.priority, r.arrival_time),
                         )
                     else:
-                        preempted_req = self.running[-1]
+                        preempted_req = candidates[-1]
 
                     # A deferred free will not help with immediate allocation.
                     if not self._request_blocks_can_be_freed(preempted_req):
@@ -1474,8 +1477,12 @@ class Scheduler(SchedulerInterface):
                                     num_scheduled_encoder_inputs -= len(
                                         preempted_encoder_inputs
                                     )
+                    elif preempted_req is self.running[-1]:
+                        self.running.pop()
                     else:
-                        preempted_req = self.running.pop()
+                        # FCFS on one request shard: the shard's last running
+                        # request, which runs after this one (or is this one).
+                        self.running.remove(preempted_req)
 
                     self._preempt_request(
                         preempted_req,
@@ -2620,6 +2627,14 @@ class Scheduler(SchedulerInterface):
                 EngineCoreOutput(req.request_id, [], finish_reason=FinishReason.LENGTH)
             )
         self.dropped_streaming_updates.clear()
+
+    def _preemption_candidates(self, request: Request) -> list[Request]:
+        """The running requests whose preemption frees blocks `request` can
+        take: all of them, or under attention DP those on its request shard."""
+        if self.kv_cache_manager.block_pool.num_shards == 1:
+            return self.running
+        # allocate_slots just set it, even for a request that held no blocks.
+        return [r for r in self.running if r.attn_shard == request.attn_shard]
 
     def _make_cached_request_data(
         self,

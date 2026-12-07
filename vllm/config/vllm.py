@@ -1641,6 +1641,7 @@ class VllmConfig:
                 ),
                 ("no LoRA", self.lora_config is not None),
                 ("no KV transfer", self.kv_transfer_config is not None),
+                ("no HiSparse", self.attention_config.hisparse_config is not None),
             )
             if applies
         ]

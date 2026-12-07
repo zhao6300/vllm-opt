@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import weakref
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -135,6 +136,7 @@ class BlockPool:
         metrics_collector: KVCacheMetricsCollector | None = None,
         num_hash_lookahead_tokens: int = 0,
         medium: str = MEDIUM_GPU,
+        num_shards: int = 1,
     ):
         assert isinstance(num_gpu_blocks, int) and num_gpu_blocks > 0
         self.num_gpu_blocks = num_gpu_blocks
@@ -150,7 +152,27 @@ class BlockPool:
         # Free block queue that constructs and manipulates a doubly linked
         # list of free blocks (including eviction candidates when caching is
         # enabled).
-        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        self.num_shards = num_shards
+        self.shard_queues: list[FreeKVCacheBlockQueue] = []
+        # The shard `attn_shard` allocates from; None outside of it.
+        self._active_shard: int | None = None
+        if num_shards == 1:
+            self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        else:
+            # Request shards (attention DP): each takes its own id range. A
+            # worker holding one shard maps the range's first block to its local
+            # null block, so only shard 0's (the null block below) is usable.
+            assert num_gpu_blocks % num_shards == 0
+            self.shard_size = num_gpu_blocks // num_shards
+            self.shard_queues = [
+                FreeKVCacheBlockQueue(
+                    self.blocks[
+                        r * self.shard_size + (r > 0) : (r + 1) * self.shard_size
+                    ]
+                )
+                for r in range(num_shards)
+            ]
+            self.free_block_queue = self.shard_queues[0]
 
         # Cache for block lookup
         self.cached_block_hash_to_block: BlockHashToBlockMap = BlockHashToBlockMap(
@@ -670,6 +692,30 @@ class BlockPool:
             # `num_tokens` only applies to the first (primary) insertion.
             self._insert_block_hash(block_hash, dst_block, num_tokens=num_tokens)
 
+    @contextmanager
+    def attn_shard(self, shard: int) -> Iterator[None]:
+        """Allocate from request shard `shard`, and count only its free blocks."""
+        if self.num_shards == 1:
+            yield
+            return
+        previous = self._active_shard
+        self._active_shard = shard
+        self.free_block_queue = self.shard_queues[shard]
+        try:
+            yield
+        finally:
+            self._active_shard = previous
+            self.free_block_queue = self.shard_queues[previous or 0]
+
+    def shard_of(self, block: KVCacheBlock) -> int:
+        return block.block_id // self.shard_size if self.num_shards > 1 else 0
+
+    def _queue_of(self, block: KVCacheBlock) -> FreeKVCacheBlockQueue:
+        """The free queue `block` returns to: its request shard's."""
+        if self.num_shards == 1:
+            return self.free_block_queue
+        return self.shard_queues[self.shard_of(block)]
+
     def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
         """Get new blocks from the free block pool.
 
@@ -682,6 +728,9 @@ class BlockPool:
             A list of new block.
 
         """
+        assert self.num_shards == 1 or self._active_shard is not None, (
+            "a sharded pool allocates inside attn_shard()"
+        )
         if num_blocks > self.get_num_free_blocks():
             raise ValueError(f"Cannot get {num_blocks} free blocks from the pool")
 
@@ -738,7 +787,11 @@ class BlockPool:
             self._reuse_watchers[block.block_id] = on_reuse
             if block.ref_cnt == 0:
                 released.append(block)
-        self.free_block_queue.append_n(released)
+        if self.num_shards == 1:
+            self.free_block_queue.append_n(released)
+        else:
+            for block in released:
+                self._queue_of(block).append(block)
 
     def deprioritize_blocks(self, blocks: Iterable[KVCacheBlock]) -> None:
         """Deprioritize free blocks so they are evicted after uncached blocks
@@ -747,12 +800,13 @@ class BlockPool:
         Blocks still referenced (`ref_cnt > 0`) or not in the free queue are
         left unchanged.
         """
-        moved: list[KVCacheBlock] = []
+        moved: dict[int, list[KVCacheBlock]] = {}
         for block in blocks:
             if block.ref_cnt == 0 and block.prev_free_block is not None:
-                self.free_block_queue.remove(block)
-                moved.append(block)
-        self.free_block_queue.insert_before_cached(moved)
+                self._queue_of(block).remove(block)
+                moved.setdefault(self.shard_of(block), []).append(block)
+        for shard_blocks in moved.values():
+            self._queue_of(shard_blocks[0]).insert_before_cached(shard_blocks)
 
     def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
@@ -792,7 +846,7 @@ class BlockPool:
             # ref_cnt=0 means this block is in the free list (i.e. eviction
             # candidate), so remove it.
             if block.ref_cnt == 0:
-                self.free_block_queue.remove(block)
+                self._queue_of(block).remove(block)
             block.ref_cnt += 1
             if self.metrics_collector:
                 self.metrics_collector.on_block_accessed(block)
@@ -837,6 +891,16 @@ class BlockPool:
                     # FIFO reuse of cached blocks for LRU eviction behavior.
                     blocks_to_evict_last.append(block)
 
+        if self.num_shards > 1:
+            # Each block returns to its own request shard's queue.
+            for r, queue in enumerate(self.shard_queues):
+                queue.prepend_n(
+                    [b for b in blocks_to_evict_first if self.shard_of(b) == r]
+                )
+                queue.append_n(
+                    [b for b in blocks_to_evict_last if self.shard_of(b) == r]
+                )
+            blocks_to_evict_first = blocks_to_evict_last = []
         # Blocks to reuse first are prepended to the front of the free queue.
         self.free_block_queue.prepend_n(blocks_to_evict_first)
         # Blocks to reuse last are appended to the end of the free queue.
@@ -875,7 +939,8 @@ class BlockPool:
 
         """
         num_used_blocks = self.num_gpu_blocks - self.get_num_free_blocks()
-        if num_used_blocks != 1:  # The null block is always marked as used
+        # Each request shard's null block is always marked as used.
+        if num_used_blocks != self.num_shards:
             logger.warning(
                 "Failed to reset prefix cache because some "
                 "blocks (%d) are not freed yet",
@@ -908,12 +973,15 @@ class BlockPool:
         return True
 
     def get_num_free_blocks(self) -> int:
-        """Get the number of free blocks in the pool.
+        """Get the number of free blocks in the pool: in the active request
+        shard inside `attn_shard`, in all of them outside it.
 
         Returns:
             The number of free blocks.
 
         """
+        if self.num_shards > 1 and self._active_shard is None:
+            return sum(queue.num_free_blocks for queue in self.shard_queues)
         return self.free_block_queue.num_free_blocks
 
     def get_num_uncached_free_blocks(self, limit: int) -> int:
@@ -933,8 +1001,8 @@ class BlockPool:
             The KV cache usage (between 0.0 and 1.0).
 
         """
-        # Subtract 1 to account for null block.
-        total_gpu_blocks = self.num_gpu_blocks - 1
+        # Subtract each request shard's null block.
+        total_gpu_blocks = self.num_gpu_blocks - self.num_shards
         if not total_gpu_blocks:
             return 0
         return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)

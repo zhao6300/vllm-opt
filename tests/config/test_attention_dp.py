@@ -66,6 +66,7 @@ def _vllm_config(architecture="DeepseekV41ForCausalLM", prefix_caching=False):
         cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
         lora_config=None,
         kv_transfer_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
 
 

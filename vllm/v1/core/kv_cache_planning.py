@@ -1471,25 +1471,36 @@ def get_kv_cache_configs(
     # Change the num_blocks of each rank to the smallest among all ranks.
     # We also need to shrink the tensor size proportionally to avoid
     # allocating unused memory.
+    num_shards, holds_one_shard = _attn_shard_layout(vllm_config, len(kv_cache_configs))
+    # A worker holding one shard serves num_shards times its own blocks.
     min_num_blocks = min(
-        kv_cache_config.num_blocks for kv_cache_config in kv_cache_configs
+        kv_cache_config.num_blocks * (num_shards if holds_one else 1)
+        for kv_cache_config, holds_one in zip(kv_cache_configs, holds_one_shard)
     )
+    min_num_blocks -= min_num_blocks % num_shards
     for i, kv_cache_config in enumerate(kv_cache_configs):
-        if kv_cache_config.num_blocks == min_num_blocks:
-            continue
-        # Re-plan with exactly the smallest rank's block count, so strides and
-        # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
-        )
+        num_blocks = min_num_blocks // (num_shards if holds_one_shard[i] else 1)
+        if kv_cache_config.num_blocks != num_blocks:
+            # Re-plan with exactly the smallest rank's block count, so strides
+            # and offsets stay consistent with the shrunken allocation.
+            kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                num_blocks,
+            )
 
-    for kv_cache_config in kv_cache_configs:
-        kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
-            kv_cache_config.kv_cache_groups,
-            vllm_config.parallel_config.tensor_parallel_size,
-            vllm_config.parallel_config.decode_context_parallel_size,
+    for kv_cache_config, holds_one in zip(kv_cache_configs, holds_one_shard):
+        kv_cache_config.attn_shards = num_shards
+        kv_cache_config.holds_one_attn_shard = holds_one
+        # A rank holding one shard shares no KV with the other TP ranks.
+        kv_cache_config.kv_tp_replicas = (
+            1
+            if holds_one
+            else kv_cache_groups_tp_replicas(
+                kv_cache_config.kv_cache_groups,
+                vllm_config.parallel_config.tensor_parallel_size,
+                vllm_config.parallel_config.decode_context_parallel_size,
+            )
         )
 
     # Every worker receives the scheduler's new_block_ids_to_zero.
@@ -1498,6 +1509,23 @@ def get_kv_cache_configs(
         cfg.needs_kv_cache_zeroing = needs_kv_cache_zeroing
 
     return kv_cache_configs
+
+
+def _attn_shard_layout(
+    vllm_config: VllmConfig, num_workers: int
+) -> tuple[int, list[bool]]:
+    """The scheduler's request shard count, and whether each worker (ordered by
+    PP rank, then TP rank) keeps only its TP rank's shard: the workers of the
+    `attention_dp_pp_ranks` stages, one shard per TP rank."""
+    parallel_config = vllm_config.parallel_config
+    stages = parallel_config.attention_dp_pp_ranks
+    if not stages:
+        return 1, [False] * num_workers
+    workers_per_stage = num_workers // parallel_config.pipeline_parallel_size
+    assert workers_per_stage == parallel_config.tensor_parallel_size
+    return workers_per_stage, [
+        i // workers_per_stage in stages for i in range(num_workers)
+    ]
 
 
 def resolve_mamba_block_size(

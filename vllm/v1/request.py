@@ -224,6 +224,9 @@ class Request:
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # The KV request shard this request takes blocks from under attention
+        # DP (`attention_dp_pp_ranks`), picked while it holds no blocks.
+        self.attn_shard = 0
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

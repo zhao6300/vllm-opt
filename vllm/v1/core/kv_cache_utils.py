@@ -1175,9 +1175,12 @@ def generate_scheduler_kv_cache_config(
     kv_cache_configs: list[KVCacheConfig],
 ) -> KVCacheConfig:
     """Generate the KV cache configuration for the scheduler."""
-    assert all(
-        [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
-    )
+    # A worker holding one request shard serves `attn_shards` times its blocks.
+    num_blocks = [
+        cfg.num_blocks * (cfg.attn_shards if cfg.holds_one_attn_shard else 1)
+        for cfg in kv_cache_configs
+    ]
+    assert all(n == num_blocks[0] for n in num_blocks)
     assert all(
         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
         for cfg in kv_cache_configs
@@ -1185,6 +1188,8 @@ def generate_scheduler_kv_cache_config(
     # Worker configs share scheduler geometry and the resolved zeroing
     # decision, so use an arbitrary one to initialize the scheduler.
     cfg = copy.deepcopy(kv_cache_configs[0])
+    cfg.num_blocks = num_blocks[0]
+    cfg.holds_one_attn_shard = False
     return cfg
 
 

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import functools
 import itertools
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import Concatenate, Literal, ParamSpec, TypeVar, overload
 
 from vllm.distributed.kv_events import BlockStored, KVCacheEvent
 from vllm.logger import init_logger
@@ -129,6 +130,28 @@ class KVCacheBlocks:
         return KVCacheBlocks(tuple(() for _ in range(len(self.blocks))))
 
 
+P = ParamSpec("P")
+T = TypeVar("T")
+
+
+def _in_request_shard(
+    method: Callable[Concatenate["KVCacheManager", Request, P], T],
+) -> Callable[Concatenate["KVCacheManager", Request, P], T]:
+    """Run a request's block allocation inside its request shard (see
+    `KVCacheManager.request_shard`) when the pool is split into shards."""
+
+    @functools.wraps(method)
+    def wrapper(
+        self: "KVCacheManager", request: Request, *args: P.args, **kwargs: P.kwargs
+    ) -> T:
+        if self.block_pool.num_shards == 1:
+            return method(self, request, *args, **kwargs)
+        with self.block_pool.attn_shard(self.request_shard(request)):
+            return method(self, request, *args, **kwargs)
+
+    return wrapper
+
+
 class KVCacheManager:
     def __init__(
         self,
@@ -216,7 +239,10 @@ class KVCacheManager:
         # Watermark: minimum number of KV cache blocks to keep free when
         # admitting waiting/preempted requests, to avoid frequent preemptions.
         assert watermark >= 0.0, "watermark must be non-negative"
-        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
+        # Per request shard: a request takes blocks from one shard only.
+        self.watermark_blocks = int(
+            watermark * kv_cache_config.num_blocks / kv_cache_config.attn_shards
+        )
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
@@ -425,6 +451,21 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
+    def request_shard(self, request: Request) -> int:
+        """The request shard `request` allocates from: while it holds no blocks
+        (new, or preempted), the one with the most free blocks."""
+        pool = self.block_pool
+        if not any(
+            manager.req_to_blocks.get(request.request_id)
+            for manager in self.coordinator.single_type_managers
+        ):
+            request.attn_shard = max(
+                range(pool.num_shards),
+                key=lambda r: pool.shard_queues[r].num_free_blocks,
+            )
+        return request.attn_shard
+
+    @_in_request_shard
     def allocate_slots(
         self,
         request: Request,

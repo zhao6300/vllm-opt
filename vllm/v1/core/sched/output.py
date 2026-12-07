@@ -56,6 +56,9 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # Attention DP only: the request shard its block ids belong to; see
+    # Request.attn_shard.
+    attn_shard: int = 0
 
     @classmethod
     def from_request(
@@ -82,6 +85,7 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            attn_shard=request.attn_shard,
         )
 
     def __setstate__(self, state: dict) -> None:
