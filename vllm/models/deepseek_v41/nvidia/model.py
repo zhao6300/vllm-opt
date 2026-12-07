@@ -10,7 +10,7 @@ import torch
 import torch.nn as nn
 
 import vllm.envs as envs
-from vllm.config import CUDAGraphMode, VllmConfig
+from vllm.config import VllmConfig
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
     get_pcp_group,
@@ -341,10 +341,6 @@ def _check_attention_dp(vllm_config: VllmConfig, shares_pipeline_caches: bool) -
     blockers = [
         reason
         for reason, applies in (
-            (
-                "--enforce-eager (CUDA graphs are not supported yet)",
-                vllm_config.compilation_config.cudagraph_mode != CUDAGraphMode.NONE,
-            ),
             (
                 "no adaptive verification",
                 spec is not None and spec.enable_adaptive_verification,
@@ -1008,9 +1004,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if is_attention_dp_stage(vllm_config):
                 self.attention_dp = AttentionDP(
+                    vllm_config,
                     get_tp_group().world_size,
                     get_tp_group().rank_in_group,
-                    vllm_config.scheduler_config.max_num_batched_tokens,
                 )
         self.vocab_size = config.vocab_size
         self.hc_eps = config.hc_eps
@@ -1358,7 +1354,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
 
         full_num_tokens = positions.shape[0]
         attention_dp_step = (
-            self.attention_dp.begin(full_num_tokens, positions.device)
+            self.attention_dp.begin(full_num_tokens)
             if self.attention_dp is not None
             else None
         )
@@ -1426,9 +1422,6 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                                 gathered_hashes[:, engram.layer_hash_index]
                             )
 
-        if attention_dp_step is not None and attention_dp_step.num_reqs == 0:
-            # This rank attends no request: attention runs as in profile runs.
-            get_forward_context().attn_metadata = None  # type: ignore[assignment]
         if self.use_sequence_parallel:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()

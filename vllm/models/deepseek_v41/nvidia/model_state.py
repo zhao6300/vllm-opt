@@ -344,6 +344,18 @@ class DeepseekV41ModelState(DefaultModelState):
                 )
             ) or self.vllm_config.aux_output_config.enable_return_routed_experts
 
+    def get_cudagraph_num_tokens(
+        self, num_scheduled_tokens: dict[str, int], num_tokens: int
+    ) -> int | None:
+        if self.attention_dp is None:
+            return num_tokens
+        # A graph holds a fixed number of rows per rank (see attention_dp.py).
+        return self.attention_dp.cudagraph_num_tokens(
+            [self._attn_shards.get(req_id) for req_id in num_scheduled_tokens],
+            list(num_scheduled_tokens.values()),
+            num_tokens,
+        )
+
     def remove_request(self, req_id: str) -> None:
         super().remove_request(req_id)
         self._attn_shards.pop(req_id, None)
@@ -405,9 +417,9 @@ class DeepseekV41ModelState(DefaultModelState):
                 block_tables,
                 slot_mappings,
                 PAD_SLOT_ID,
+                cudagraph_mode,
+                for_capture,
             )
-            if input_batch.num_reqs == 0:
-                return {}
         if self._replay is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay = (

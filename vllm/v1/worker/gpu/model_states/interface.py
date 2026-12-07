@@ -164,6 +164,14 @@ class ModelState(ABC):
         """
         return AttentionCGSupport.ALWAYS, None
 
+    def get_cudagraph_num_tokens(
+        self, num_scheduled_tokens: dict[str, int], num_tokens: int
+    ) -> int | None:
+        """The tokens to pick a CUDA graph for a batch of `num_tokens` with
+        (more when the model's graphs constrain more than the token count), or
+        None to run the batch eagerly."""
+        return num_tokens
+
     def preprocess_state(
         self,
         input_batch: InputBatch,

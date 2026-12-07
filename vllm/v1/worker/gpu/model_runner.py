@@ -1995,15 +1995,18 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
 
+        graph_num_toks = self.model_state.get_cudagraph_num_tokens(
+            scheduler_output.num_scheduled_tokens, num_toks
+        )
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
             num_reqs,
-            num_toks,
+            num_toks if graph_num_toks is None else graph_num_toks,
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
             max_query_len=max_query_len,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or graph_num_toks is None,
             num_active_loras=num_active_loras,
             parallel_config=self.parallel_config,
             allow_ubatching=(
