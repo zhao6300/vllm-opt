@@ -60,10 +60,11 @@ def test_invalid_layouts_are_rejected(overrides, reason):
         _parallel_config(**overrides)
 
 
-def _vllm_config(architecture="DeepseekV41ForCausalLM"):
+def _vllm_config(architecture="DeepseekV41ForCausalLM", kv_offloading_size=None):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(attention_dp_pp_ranks=[0]),
         model_config=SimpleNamespace(architecture=architecture),
+        cache_config=SimpleNamespace(kv_offloading_size=kv_offloading_size),
         lora_config=None,
         kv_transfer_config=None,
         attention_config=SimpleNamespace(hisparse_config=None),
@@ -73,6 +74,13 @@ def _vllm_config(architecture="DeepseekV41ForCausalLM"):
 def test_other_models_are_rejected():
     with pytest.raises(ValueError, match="DeepseekV41ForCausalLM"):
         VllmConfig._verify_attention_dp(_vllm_config("LlamaForCausalLM"))
+
+
+def test_kv_offloading_is_rejected():
+    """--kv-offloading-size adds its KV connector after these checks run, so
+    the check must look at the offloading size itself."""
+    with pytest.raises(ValueError, match="KV offloading"):
+        VllmConfig._verify_attention_dp(_vllm_config(kv_offloading_size=64))
 
 
 def test_supported_model_passes():

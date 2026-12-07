@@ -1636,7 +1636,12 @@ class VllmConfig:
                     architecture != "DeepseekV41ForCausalLM",
                 ),
                 ("no LoRA", self.lora_config is not None),
-                ("no KV transfer", self.kv_transfer_config is not None),
+                # Offloading sets up its KV connector only after these checks.
+                (
+                    "no KV transfer or KV offloading",
+                    self.kv_transfer_config is not None
+                    or self.cache_config.kv_offloading_size is not None,
+                ),
                 ("no HiSparse", self.attention_config.hisparse_config is not None),
             )
             if applies
