@@ -958,6 +958,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "Enable it with --enable-expert-parallel, or pick a different "
                 "moe backend."
             )
+        if vllm_config.parallel_config.attention_dp_pp_ranks:
+            # TODO: the scheduler, block table and model sides land next.
+            raise NotImplementedError(
+                "DeepSeek-V4.1 attention_dp_pp_ranks is not implemented yet."
+            )
         self.vocab_size = config.vocab_size
         self.hc_eps = config.hc_eps
         self.hc_mult = config.hc_mult

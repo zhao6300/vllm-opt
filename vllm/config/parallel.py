@@ -381,6 +381,15 @@ class ParallelConfig:
     The model must shard its inputs and set FusedMoE's is_sequence_parallel.
     """
 
+    attention_dp_pp_ranks: list[int] = Field(default_factory=list)
+    """Pipeline stages whose attention runs data parallel across their TP ranks:
+    each rank attends a disjoint subset of the batch's requests with unsharded
+    attention weights and keeps KV cache only for those requests, while the
+    MoE runs expert parallel over all of the stage's tokens. The other stages
+    keep tensor-parallel attention. Requires expert parallelism, one DP rank,
+    `--all2all-backend allgather_reducescatter` and a model that supports it
+    (DeepSeek-V4.1). Empty (default): every stage is tensor parallel."""
+
     max_parallel_loading_workers: int | None = Field(default=None, ge=1)
     """Maximum number of parallel loading workers when loading model
     sequentially in multiple batches. To avoid RAM OOM when using tensor
@@ -1432,6 +1441,9 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
+        if self.attention_dp_pp_ranks:
+            self._verify_attention_dp()
+
         pure_tp = (
             self.tensor_parallel_size > 1
             and self.data_parallel_size == 1
@@ -1448,6 +1460,41 @@ class ParallelConfig:
             )
 
         return self
+
+    def _verify_attention_dp(self) -> None:
+        """Check the parallel layout `attention_dp_pp_ranks` needs, and let the
+        MoE take its token-sharded input with one DP rank."""
+        ranks = self.attention_dp_pp_ranks
+        last = self.pipeline_parallel_size - 1
+        blockers = [
+            reason
+            for reason, applies in (
+                ("duplicate stages", len(set(ranks)) != len(ranks)),
+                (
+                    f"stages in 0..{last - 1} (not the last, sampling stage)",
+                    any(not 0 <= r < last for r in ranks),
+                ),
+                ("tensor parallelism of at least 2", self.tensor_parallel_size < 2),
+                ("--enable-expert-parallel", not self.enable_expert_parallel),
+                ("one DP rank", self.data_parallel_size != 1),
+                (
+                    "--all2all-backend allgather_reducescatter",
+                    self.all2all_backend != "allgather_reducescatter",
+                ),
+                (
+                    "no context parallelism",
+                    self.decode_context_parallel_size != 1
+                    or self.prefill_context_parallel_size != 1,
+                ),
+                ("no DBO or microbatching", self.use_ubatching),
+            )
+            if applies
+        ]
+        if blockers:
+            raise ValueError(
+                f"attention_dp_pp_ranks={ranks} needs: {'; '.join(blockers)}."
+            )
+        self.enable_sequence_parallel_moe = True
 
     def reconfigure_for_independent_dp_rank(self) -> None:
         """Reconfigure for a single independent non-MoE DP rank."""

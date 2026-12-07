@@ -1619,6 +1619,36 @@ class VllmConfig:
             warn_watermarking_override()
         return True
 
+    def _verify_attention_dp(self) -> None:
+        """The model and features `parallel_config.attention_dp_pp_ranks` needs
+        beyond the parallel layout (checked by ParallelConfig)."""
+        ranks = self.parallel_config.attention_dp_pp_ranks
+        if not ranks:
+            return
+        architecture = (
+            self.model_config.architecture if self.model_config is not None else None
+        )
+        blockers = [
+            reason
+            for reason, applies in (
+                (
+                    f"DeepseekV41ForCausalLM (got {architecture})",
+                    architecture != "DeepseekV41ForCausalLM",
+                ),
+                (
+                    "--no-enable-prefix-caching (not supported yet)",
+                    bool(self.cache_config.enable_prefix_caching),
+                ),
+                ("no LoRA", self.lora_config is not None),
+                ("no KV transfer", self.kv_transfer_config is not None),
+            )
+            if applies
+        ]
+        if blockers:
+            raise ValueError(
+                f"attention_dp_pp_ranks={ranks} needs: {'; '.join(blockers)}."
+            )
+
     def _resolve_and_verify_engram_config(self) -> None:
         """Resolve defaults and validate n-gram embedding settings."""
         model_config = self.model_config
@@ -1747,6 +1777,7 @@ class VllmConfig:
         self.try_verify_and_update_config()
         self._reject_mismatched_float_kv_cache()
         self._resolve_and_verify_engram_config()
+        self._verify_attention_dp()
 
         self._check_supports_watermarking()
         # Models may have supplied their own DCP defaults above; anything still

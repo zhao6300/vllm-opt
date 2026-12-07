@@ -1,6 +1,6 @@
 # 设计：DeepSeek-V4.1 按 PP stage 选择 attention DP（stage attention DP）
 
-状态：草案，待确认。代码实现等第 9 节的决策点确认之后再开始。
+状态：已确认（见第 9 节），按第 10 节分步实现。
 
 ## 1. 目标
 
@@ -146,10 +146,21 @@ stage 0, rank r:
 - **负载均衡**：请求固定在一个 shard 上，长 prompt 集中到某个 shard 时，其它 rank 要等它。
 - **维护**：和上游合并时，第 5 节那些核心文件容易冲突。
 
-## 9. 待确认
+## 9. 已确认的决策
 
-1. S = stage 0？
-2. CUDA graph 用方案 A（会改 `cudagraph_utils.py`）？
-3. 同意修改第 5 节和 6.1 列出的核心文件？
-4. PP0 每张卡的权重显存是多少？
-5. 第一版是否可以不支持 prefix caching（开开关时强制关闭），先把机制跑通，之后再加？
+1. S = stage 0。
+2. CUDA graph 用方案 A（会改 `cudagraph_utils.py`）。
+3. 同意修改第 5 节和 6.1 列出的核心文件。
+4. 显存：实现时根据启动日志再评估。
+5. prefix caching 放到最后单独提交。在那之前，开开关时如果 prefix caching 也开着，启动时直接报错。
+
+## 10. 提交顺序
+
+| 步骤 | 内容 |
+|---|---|
+| 1 | 配置开关 `--attention-dp-pp-ranks` 和启动检查；模型侧在实现完成前直接拒绝 |
+| 2 | 调度器和 KV：按 shard 的 block id 区间、分配、抢占、`NewRequestData.attn_shard` |
+| 3 | worker block table：id 换算、slot 掩码、zeroer 过滤 |
+| 4 | 模型：子 batch、按索引选行和补齐、TP1 attention、MoE 走 EP4、Engram |
+| 5 | CUDA graph 方案 A |
+| 6 | prefix caching |

@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""`attention_dp_pp_ranks` takes only layouts it can run: a non-last pipeline
+stage of an expert-parallel TP group on one DP rank, with the all-gather /
+reduce-scatter MoE, which it then lets run on token-sharded input."""
+
+from types import SimpleNamespace
+
+import pytest
+
+from vllm.config import ParallelConfig, VllmConfig
+from vllm.engine.arg_utils import EngineArgs
+from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+pytestmark = pytest.mark.cpu_test
+
+
+def _parallel_config(**overrides) -> ParallelConfig:
+    kwargs = dict(
+        pipeline_parallel_size=2,
+        tensor_parallel_size=4,
+        enable_expert_parallel=True,
+        all2all_backend="allgather_reducescatter",
+        attention_dp_pp_ranks=[0],
+        # An explicit backend skips the GPU count check.
+        distributed_executor_backend="mp",
+    )
+    kwargs.update(overrides)
+    return ParallelConfig(**kwargs)
+
+
+def test_default_is_off():
+    config = ParallelConfig(distributed_executor_backend="mp")
+    assert config.attention_dp_pp_ranks == []
+    assert not config.enable_sequence_parallel_moe
+
+
+def test_valid_layout_enables_sequence_parallel_moe():
+    config = _parallel_config()
+    assert config.enable_sequence_parallel_moe
+    assert config.use_sequence_parallel_moe
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reason"),
+    [
+        (dict(attention_dp_pp_ranks=[1]), "not the last"),
+        (dict(attention_dp_pp_ranks=[0, 0]), "duplicate"),
+        (dict(tensor_parallel_size=1), "tensor parallelism"),
+        (dict(enable_expert_parallel=False), "expert-parallel"),
+        (dict(data_parallel_size=2), "one DP rank"),
+        (dict(all2all_backend="deepep_low_latency"), "allgather_reducescatter"),
+        (dict(decode_context_parallel_size=2), "context parallelism"),
+        (dict(enable_dbo=True), "DBO"),
+    ],
+)
+def test_invalid_layouts_are_rejected(overrides, reason):
+    with pytest.raises(ValueError, match=reason):
+        _parallel_config(**overrides)
+
+
+def _vllm_config(architecture="DeepseekV41ForCausalLM", prefix_caching=False):
+    return SimpleNamespace(
+        parallel_config=SimpleNamespace(attention_dp_pp_ranks=[0]),
+        model_config=SimpleNamespace(architecture=architecture),
+        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
+        lora_config=None,
+        kv_transfer_config=None,
+    )
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "reason"),
+    [
+        (dict(architecture="LlamaForCausalLM"), "DeepseekV41ForCausalLM"),
+        (dict(prefix_caching=True), "prefix-caching"),
+    ],
+)
+def test_model_and_features_are_checked(kwargs, reason):
+    with pytest.raises(ValueError, match=reason):
+        VllmConfig._verify_attention_dp(_vllm_config(**kwargs))
+
+
+def test_supported_model_passes():
+    VllmConfig._verify_attention_dp(_vllm_config())
+
+
+def test_cli_flag_reaches_engine_args():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    args = parser.parse_args(["--attention-dp-pp-ranks", "0"])
+    assert EngineArgs.from_cli_args(args).attention_dp_pp_ranks == [0]
