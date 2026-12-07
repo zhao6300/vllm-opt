@@ -19,6 +19,7 @@ mod output_log;
 mod pause;
 mod profile;
 pub(super) mod render;
+mod route_log;
 mod server_info;
 mod sleep;
 mod tokenize;
@@ -40,6 +41,7 @@ use tracing::{info, warn};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::route_log::LoggedRouter;
 use crate::state::AppState;
 
 const SCALE_OUT_DISABLED_MESSAGE: &str =
@@ -129,7 +131,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
-    let mut router = Router::new()
+    let mut router = LoggedRouter::new()
         // Health & monitoring
         .route("/health", get(health::health))
         .route("/health_generate", get(health::health_generate))
@@ -222,10 +224,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     } else {
         info!("{SCALE_OUT_DISABLED_MESSAGE}");
         for (path, _) in scale_out_routes {
-            router = router.route(path, post(disabled_scale_out));
+            router = router.disabled_route(path, post(disabled_scale_out));
         }
         for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(disabled_scale_out));
+            router = router.disabled_route(path, post(disabled_scale_out));
         }
     }
 
