@@ -41,7 +41,7 @@ from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
 )
-from vllm.model_executor.layers.fused_moe.runner.moe_runner import _unpack
+from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization import QuantizationConfig
@@ -98,8 +98,9 @@ from vllm.models.deepseek_v41.nvidia.flashmla import DeepseekV4FlashMLAAttention
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
+from vllm.utils.multi_stream_utils import capturing_full_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
-from vllm.v1.worker.ubatching import dbo_current_ubatch_id
+from vllm.v1.worker.ubatching import dbo_current_ubatch_id, dbo_enabled
 
 from ..common.attention_dp import AttentionDP, is_attention_dp_stage
 from ..common.engram import (
@@ -119,6 +120,7 @@ from ..common.pipeline import (
 )
 from ..common.pipeline_sharing import PipelineSharing
 from .ops.b12x_mhc import b12x_mhc_enabled, b12x_mhc_pre_delayed
+from .ops.chunked_all_reduce import ChunkedAllReduce
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     ampere_mhc_max_tokens,
@@ -230,6 +232,32 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         assert shared_output is not None
         assert isinstance(routed, UnfinalizedMoEOutput)
         return MoEOutput(routed=routed, shared_output=shared_output)
+
+    @property
+    def can_skip_all_reduce(self) -> bool:
+        """Whether `forward_partial` applies: the output is one late TP
+        all-reduce of routed plus shared output."""
+        if self.use_native_mega_moe or not self.reduce_results:
+            return False
+        runner = typing.cast(MoERunner, self.experts)
+        return (
+            not self.use_sequence_parallel
+            and not runner.moe_config.moe_parallel_config.use_all2all_kernels
+            and not runner._fused_output_is_reduced
+            # A transform may reduce the routed output early instead.
+            and runner.routed_output_transform is None
+        )
+
+    def forward_partial(
+        self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
+    ) -> torch.Tensor:
+        """`forward` without its TP all-reduce (`can_skip_all_reduce`)."""
+        moe_config = typing.cast(MoERunner, self.experts).moe_config
+        moe_config.skip_final_all_reduce = True
+        try:
+            return self(hidden_states, input_ids)
+        finally:
+            moe_config.skip_final_all_reduce = False
 
 
 def _select_dsv4_attn_cls(vllm_config: VllmConfig) -> type[DeepseekV4Attention]:
@@ -410,6 +438,10 @@ def maybe_init_gemm_rs(vllm_config: VllmConfig, use_sequence_parallel: bool) -> 
 
 
 class DeepseekV4DecoderLayer(nn.Module):
+    # Set by the model (VLLM_DSV41_CHUNKED_AR_TOKENS) when the MoE output is
+    # one late TP all-reduce.
+    chunked_all_reduce: ChunkedAllReduce | None = None
+
     def __init__(
         self,
         vllm_config,
@@ -821,6 +853,20 @@ class DeepseekV4DecoderLayer(nn.Module):
         if self.fuse_mhc_all_reduce and self.ffn.defers_finalize(x.shape[0]):
             # The next layer's first boundary finalizes it with the all-reduce.
             x = self.ffn.forward_unfinalized(x, input_ids)
+        elif (
+            (chunked := self.chunked_all_reduce) is not None
+            and chunked.applies(x.shape[0])
+            # The MoE kernel, picked when the weights load, may reduce itself.
+            and self.ffn.can_skip_all_reduce
+        ):
+            h, ids = x, input_ids
+            x = chunked(
+                h.shape[0],
+                lambda a, b: self.ffn.forward_partial(
+                    h[a:b], None if ids is None else ids[a:b]
+                ),
+                chunked.moe_split,
+            )
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
@@ -867,6 +913,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
     # Aux hidden states (DSpark/EAGLE-3 target layers) captured on an upstream
     # PP stage travel in the PP payload; the last stage prepends them to its own.
     supports_aux_hidden_states_over_pp = True
+    # Under DBO, each microbatch's Engram lookback windows (set by the model
+    # state, which fills them).
+    ubatch_lookback_token_ids: tuple[torch.Tensor, ...] = ()
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         super()._set_aux_hidden_state_layers(layers)
@@ -996,6 +1045,16 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "DeepSeek V4 MegaMoE currently requires expert parallel. "
                 "Enable it with --enable-expert-parallel, or pick a different "
                 "moe backend."
+            )
+        if (
+            self.use_sequence_parallel
+            and self.parallel_config.use_ubatching
+            and self.parallel_config.dbo_schedule == "all-reduce-overlap"
+        ):
+            raise ValueError(
+                "dbo_schedule=all-reduce-overlap overlaps the TP all-reduces, "
+                "which DeepSeek-V4.1 sequence parallelism (MegaMoE backends) "
+                "replaces. Pick a different moe backend or disable --enable-dbo."
             )
         self.attention_dp: AttentionDP | None = None
         if vllm_config.parallel_config.attention_dp_pp_ranks:
@@ -1167,6 +1226,30 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             ],
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
+        self._init_chunked_all_reduce(vllm_config)
+        # VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: an Engram layer's wkv GEMM runs on
+        # this stream beside the layer before it (`_start_engram_kv`).
+        self.engram_kv_stream: torch.cuda.Stream | None = None
+        self.engram_kv_done: torch.cuda.Event | None = None
+        self.engram_kv_gather = False
+        if envs.VLLM_DSV41_ENGRAM_KV_LOOKAHEAD and any(
+            getattr(layer, "engram", None) is not None
+            for layer in islice(self.layers, self.start_layer, self.end_layer)
+        ):
+            self.engram_kv_stream = torch.cuda.Stream()
+            self.engram_kv_done = torch.cuda.Event()
+            pynccl_comm = getattr(
+                get_tp_group().device_communicator, "pynccl_comm", None
+            )
+            # Its all-gathers get their own communicator, so they never share
+            # one with the main stream's collectives. Collective over TP.
+            self.engram_kv_gather = (
+                envs.VLLM_DSV41_ENGRAM_KV_LOOKAHEAD >= 2
+                and pynccl_comm is not None
+                and not pynccl_comm.disabled
+            )
+            if self.engram_kv_gather:
+                pynccl_comm.bind_stream(self.engram_kv_stream)
         # SM80 and SM90 gather the Engram columns, and the logits (in the
         # causal LM), with the Lamport kernel of columns.py.
         self.column_gathers = False
@@ -1373,6 +1456,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             attn_metadata = get_forward_context().attn_metadata
             if isinstance(attn_metadata, list):
                 attn_metadata = attn_metadata[dbo_current_ubatch_id()]
+            if self.ubatch_lookback_token_ids and dbo_enabled():
+                lookback_token_ids = self.ubatch_lookback_token_ids[
+                    dbo_current_ubatch_id()
+                ]
             if isinstance(attn_metadata, dict) and self.engram_hash.ensure_cache():
                 if attention_dp_step is not None:
                     # Attention DP's metadata holds this rank's requests only.
@@ -1612,7 +1699,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # hidden states are read back from there instead of recomputed.
         full_num_tokens = positions.shape[0]
         mega_gate_metadata = self._mega_gate_metadata(input_ids)
+        lookahead = self._engram_kv_lookahead(positions, engram_hashes)
         for idx in layer_ids:
+            if lookahead and idx + 1 in layer_ids:
+                self._start_engram_kv(idx + 1, engram_hashes)
             hidden_states, residual, post_mix, res_mix, pre_mix, previous_aux = (
                 self.layers[idx](
                     hidden_states,
@@ -1636,9 +1726,89 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 if self.use_sequence_parallel:
                     previous_aux = self._sp_gather(previous_aux, full_num_tokens)
                 aux_hidden_by_layer[idx] = previous_aux
+        if lookahead:
+            # Every early wkv is consumed by its layer; join any that was not,
+            # so a capture never ends with the side stream forked.
+            for idx in layer_ids:
+                engram = getattr(self.layers[idx], "engram", None)
+                if engram is not None and engram._early_kv is not None:
+                    torch.cuda.current_stream().wait_event(engram._early_kv[3])
+                    engram._early_kv = None
         assert residual is not None and post_mix is not None
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
+
+    def _init_chunked_all_reduce(self, vllm_config: VllmConfig) -> None:
+        """Chunk large batches' wo_b and MoE outputs against their TP
+        all-reduces (VLLM_DSV41_CHUNKED_AR_TOKENS)."""
+        if envs.VLLM_DSV41_CHUNKED_AR_TOKENS <= 0:
+            return
+        blockers = [
+            reason
+            for reason, applies in (
+                ("TP=1", get_tensor_model_parallel_world_size() == 1),
+                ("sequence parallelism", self.use_sequence_parallel),
+                ("the fused mHC all-reduce", self.fuse_mhc_all_reduce),
+                ("DBO / microbatching", self.parallel_config.use_ubatching),
+            )
+            if applies
+        ]
+        if blockers:
+            logger.warning_once(
+                "VLLM_DSV41_CHUNKED_AR_TOKENS is set but stays off: %s.",
+                ", ".join(blockers),
+            )
+            return
+        chunked = ChunkedAllReduce()
+        # Captured routed experts are written per row of the whole batch.
+        chunk_moe = not vllm_config.aux_output_config.enable_return_routed_experts
+        for layer in islice(self.layers, self.start_layer, self.end_layer):
+            layer = typing.cast(DeepseekV4DecoderLayer, layer)
+            if layer.attn.wo_b.reduce_results:
+                layer.attn.chunked_all_reduce = chunked
+            if layer.engram is not None:
+                layer.engram.chunked_all_reduce = chunked
+            # `forward` checks the rest once the MoE kernel is picked.
+            if chunk_moe and not layer.ffn.use_native_mega_moe:
+                layer.chunked_all_reduce = chunked
+        logger.info_once(
+            "DSV4.1: wo_b, MoE and Engram outputs of %d+ tokens overlap their "
+            "TP collectives in %d chunks (MoE split %s, wo_b split %s, side "
+            "stream priority %d).",
+            chunked.min_tokens,
+            chunked.num_chunks,
+            chunked.moe_split or "even",
+            chunked.wo_b_split or "even",
+            envs.VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY,
+        )
+
+    def _engram_kv_lookahead(
+        self, positions: torch.Tensor, engram_hashes: torch.Tensor | None
+    ) -> bool:
+        """Whether `_run_layers` starts each Engram layer's wkv one layer
+        early (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD). Only while capturing a FULL
+        graph: the side stream forks before a layer and joins in the next."""
+        return (
+            self.engram_kv_stream is not None
+            and engram_hashes is not None
+            and 0 < positions.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
+            and capturing_full_cudagraph()
+            # Under DBO the other microbatch already overlaps it.
+            and not dbo_enabled()
+        )
+
+    def _start_engram_kv(self, idx: int, engram_hashes: torch.Tensor) -> None:
+        engram = getattr(self.layers[idx], "engram", None)
+        if engram is None:
+            return
+        assert self.engram_kv_stream is not None and self.engram_kv_done is not None
+        # The same column view the layer passes to its Engram's forward.
+        engram.start_kv(
+            engram_hashes[:, engram.layer_hash_index],
+            self.engram_kv_stream,
+            self.engram_kv_done,
+            gather=self.engram_kv_gather and engram._gather_columns is None,
+        )
 
     def _collapse(
         self,

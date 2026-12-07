@@ -65,6 +65,7 @@ def _wrapper(monkeypatch) -> b12x.B12xPcieAllReduce:
     # A CPU stand-in: the eager stream is only recorded, never compared here.
     ar._eager_stream = object()
     ar._allowed_rows = frozenset({1, 2, 4})
+    ar._capture_rows = set()
     monkeypatch.setattr(b12x, "_agree", lambda group, ok: ok)
     return ar
 
@@ -109,3 +110,52 @@ def test_canonical_view_keeps_memory_and_leaves_canonical_tensors_alone():
     assert b12x._canonical(batch) is batch
     flat = torch.randn(HIDDEN)
     assert b12x._canonical(flat) is flat
+
+
+def test_row_whitelist_waits_for_the_capture_sizes(monkeypatch):
+    # A call before the config's capture sizes are known must not leave the
+    # oneshot rejecting every row for the rest of the run.
+    ar = _wrapper(monkeypatch)
+    ar._allowed_rows = None
+    import vllm.config as config_module
+
+    monkeypatch.setattr(config_module, "get_current_vllm_config_or_none", lambda: None)
+    assert not ar._rows_allowed(4)
+    resolved = type(
+        "Config",
+        (),
+        {"compilation_config": type("C", (), {"cudagraph_capture_sizes": [4, 8]})},
+    )
+    monkeypatch.setattr(
+        config_module, "get_current_vllm_config_or_none", lambda: resolved
+    )
+    assert ar._rows_allowed(4) and not ar._rows_allowed(5)
+
+
+def test_reject_reason_names_the_check(monkeypatch):
+    # The reasons VLLM_B12X_PCIE_LOG_REJECTS logs: each check names itself.
+    ar = _wrapper(monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    bf16 = torch.bfloat16
+    assert "rows not a capture size" in ar._reject_reason(
+        torch.randn(3, HIDDEN, dtype=bf16)
+    )
+    assert "bytes" in ar._reject_reason(torch.randn(4, 1 << 18, dtype=bf16))
+    assert "dtype" in ar._reject_reason(torch.randn(4, HIDDEN))
+    ar.disabled = True
+    assert ar._reject_reason(torch.randn(4, HIDDEN, dtype=bf16)) == "disabled"
+
+
+def test_rows_met_in_a_capture_scope_take_the_oneshot(monkeypatch):
+    # A rank whose config shows no capture sizes still serves the rows of the
+    # graphs it captured, in the capture and in later eager calls.
+    ar = _wrapper(monkeypatch)
+    ar._allowed_rows = None
+    import vllm.config as config_module
+
+    monkeypatch.setattr(config_module, "get_current_vllm_config_or_none", lambda: None)
+    assert not ar._rows_allowed(96)
+    ar._capture_key = "vllm_graph_1"
+    assert ar._rows_allowed(96)
+    ar._capture_key = None
+    assert ar._rows_allowed(96) and not ar._rows_allowed(97)

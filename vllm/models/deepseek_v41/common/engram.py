@@ -27,7 +27,7 @@ import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import TYPE_CHECKING, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import numpy as np
 import torch
@@ -65,8 +65,13 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
 
 if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
+        ChunkedAllReduce,
+    )
+
     from .attention_dp import AttentionDP
 
 logger = init_logger(__name__)
@@ -1598,6 +1603,16 @@ def _engram_unpack_fp8_kernel(
     tl.store(scales + layer * scales_stride + offset, scale)
 
 
+def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether `a` and `b` view the same elements of the same storage."""
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
+
+
 class EngramBatch:
     """Stage every Engram layer's WKV input as MXFP8 with one exchange."""
 
@@ -1732,6 +1747,11 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    # `start_kv`'s result: (hash_ids, wkv input, wkv output, done event, whether
+    # the output is gathered).
+    _early_kv: tuple[torch.Tensor, Any, torch.Tensor, torch.cuda.Event, bool] | None = (
+        None
+    )
     # A model's own TP all-gather of a 2-D tensor's last dimension for the
     # TP-sharded heads and wkv output (set_column_gather); None uses the TP
     # group's.
@@ -1739,6 +1759,8 @@ class Engram(nn.Module):
     # Set by the model on an attention-DP stage: the sequence-parallel rows are
     # then picked by its step's row indices instead of an even chunk.
     attention_dp: "AttentionDP | None" = None
+    # Set by the NVIDIA model (VLLM_DSV41_CHUNKED_AR_TOKENS).
+    chunked_all_reduce: "ChunkedAllReduce | None" = None
 
     def __init__(
         self,
@@ -1830,7 +1852,8 @@ class Engram(nn.Module):
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        rows = self.staged_rows[: hash_ids.shape[0]]
+        start = dbo_current_ubatch_token_offset()
+        rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
@@ -1873,7 +1896,9 @@ class Engram(nn.Module):
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
             return _gather_engram_rows(staged, num_tokens)
-        return self.staged_rows[:num_tokens]
+        # Microbatches stage their rows at their own token offset.
+        start = dbo_current_ubatch_token_offset()
+        return self.staged_rows[start : start + num_tokens]
 
     def set_column_gather(self, gather: Callable[[torch.Tensor], torch.Tensor]) -> None:
         """All-gather the TP-sharded heads and wkv output with `gather` (a
@@ -1927,10 +1952,22 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
-        if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+        early, self._early_kv = self._early_kv, None
+        if early is not None:
+            # Join even a result for other rows, so the side stream never
+            # stays forked from a capture.
+            torch.cuda.current_stream().wait_event(early[3])
+        if early is not None and _same_view(early[0], hash_ids):
+            kv = early[2]
+            if not early[4] and self.wkv.gather_output and self.wkv.tp_size > 1:
+                kv = tensor_model_parallel_all_gather(kv)
         else:
-            kv = self.wkv(self.embed(hash_ids).flatten(-2))
+            chunked_kv = self._chunked_kv(hash_ids)
+            kv = (
+                self.wkv(self._wkv_input(hash_ids))
+                if chunked_kv is None
+                else chunked_kv
+            )
         if self._gather_columns is not None:
             kv = self._gather_columns(kv)
         num_kv_tokens = hash_ids.shape[0]
@@ -1953,6 +1990,96 @@ class Engram(nn.Module):
                 token_mask = token_mask[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+
+    def _wkv_input(self, hash_ids: torch.Tensor) -> Any:
+        if self._batch is not None:
+            return self._batch.wkv_input(self, hash_ids.shape[0])
+        return self.embed(hash_ids).flatten(-2)
+
+    def start_kv(
+        self,
+        hash_ids: torch.Tensor,
+        stream: torch.cuda.Stream,
+        done: torch.cuda.Event,
+        gather: bool = False,
+    ) -> None:
+        """Run this layer's wkv for `hash_ids` on `stream`, ahead of its
+        `forward` with the same `hash_ids` tensor (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD).
+
+        Without `gather`, the row gather and its collectives run here on the
+        current stream, in layer order; only the local GEMM moves to `stream`,
+        and `forward` runs the output all-gather `wkv` would have. With
+        `gather`, everything runs on `stream`, whose collectives must have a
+        communicator of their own (`PyNcclCommunicator.bind_stream`).
+        """
+        wkv_input = None if gather else self._wkv_input(hash_ids)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if gather:
+                wkv_input = self._wkv_input(hash_ids)
+            kv = self.wkv(wkv_input) if gather else self._wkv_local(wkv_input)
+            done.record()
+        # The input stays referenced until `forward` has joined the GEMM.
+        self._early_kv = (hash_ids, wkv_input, kv, done, gather)
+
+    def _wkv_local(self, wkv_input: Any) -> torch.Tensor:
+        """`wkv` without its output all-gather: this rank's columns."""
+        gather_output, self.wkv.gather_output = self.wkv.gather_output, False
+        try:
+            return self.wkv(wkv_input)
+        finally:
+            self.wkv.gather_output = gather_output
+
+    def _chunked_kv(self, hash_ids: torch.Tensor) -> torch.Tensor | None:
+        """`self.wkv(self._wkv_input(hash_ids))` with both TP all-gathers (the
+        heads, then the wkv output) run chunk by chunk on the chunked stream,
+        each beside another chunk's GEMM; None where that does not apply."""
+        chunked = self.chunked_all_reduce
+        num_tokens = hash_ids.shape[0]
+        if (
+            chunked is None
+            or not chunked.applies(num_tokens)
+            or self.embed_tokens.tp_size == 1
+            or self.embed_tokens.dp_size > 1
+            or self.use_sequence_parallel
+            or self._gather_columns is not None
+            or self._batch is not None
+            or not self.wkv.gather_output
+        ):
+            return None
+        rows = self._ready_rows(num_tokens)
+        main, side = torch.cuda.current_stream(), chunked.stream
+        bounds = chunked.chunks(num_tokens)
+        out = rows.new_empty((num_tokens, self.wkv.output_size))
+        side.wait_stream(main)
+        # Side-stream inputs and outputs stay referenced until the join.
+        heads: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+        partials = []
+
+        def gather_heads(start: int, stop: int) -> None:
+            with torch.cuda.stream(side):
+                gathered = tensor_model_parallel_all_gather(rows[start:stop], dim=1)
+                ready = torch.cuda.Event()
+                ready.record()
+            heads.append((gathered[:, : self.embed_tokens.n_hash_cols], ready))
+
+        # The side stream gathers chunk i + 1's heads before chunk i's output,
+        # so the GEMM of chunk i + 1 does not wait for that output gather.
+        gather_heads(*bounds[0])
+        for i, (start, stop) in enumerate(bounds):
+            if i + 1 < len(bounds):
+                gather_heads(*bounds[i + 1])
+            gathered, ready = heads[i]
+            main.wait_event(ready)
+            partial = self._wkv_local(gathered.flatten(-2))
+            done = torch.cuda.Event()
+            done.record()
+            side.wait_event(done)
+            with torch.cuda.stream(side):
+                out[start:stop].copy_(tensor_model_parallel_all_gather(partial))
+            partials.append(partial)
+        main.wait_stream(side)
+        return out
 
     def _post_wkv(
         self,

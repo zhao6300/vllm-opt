@@ -337,10 +337,18 @@ class FlashInferExperts(mk.FusedMoEExpertsModular):
             assert self.w1_scale is not None and self.w2_scale is not None, (
                 "w1_scale and w2_scale must not be None for FlashInferExperts"
             )
+            a1_gscale = self.a1_gscale
+            if a1q_scale is not None and a1_gscale is not None and a1_gscale.ndim:
+                # The rows were quantized before routing, so FlashInfer rejects
+                # a per-expert FC1 activation scale for them (only a 0-d scale
+                # is accepted). The FlashInfer NVFP4 oracle repeats one shared
+                # amax scale across experts, so any element is the scalar scale.
+                # Indexing is a view: no kernel launch, safe under CUDA graphs.
+                a1_gscale = a1_gscale.reshape(-1)[0]
             # Flashinfer CUTLASS kernel takes scalar global scales,
             # min because inv_scale.
             quant_scales = [
-                self.a1_gscale,
+                a1_gscale,
                 self.w1_scale.view(torch.int32),
                 self.g1_alphas,
                 self.a2_gscale,

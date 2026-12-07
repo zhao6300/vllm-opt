@@ -538,6 +538,8 @@ steps:
       tests/models/qwen4_exp/test_hc_ops.py
       tests/models/qwen4_exp/test_qsa_prepare.py
       tests/models/qwen4_exp/test_qsa_reference.py
+      tests/models/qwen4_exp/test_qsa_indexer_compact.py
+      tests/models/qwen4_exp/test_qsa_indexer_launch_config.py
     - pytest -v -s tests/models/qwen4_exp/test_ple.py
   mirror:
     amd:
@@ -590,6 +592,24 @@ steps:
       - tests/models/qwen4_exp/test_hc_ops_amd.py
       commands:
       - pytest -v -s tests/models/qwen4_exp/test_hc_ops_amd.py
+
+- label: ":nvidia: (DGX Spark) Qwen4 Exp NVFP4 KV SM12"
+  key: qwen4-exp-nvfp4-sm12
+  timeout_in_minutes: 20
+  device: dgx-spark
+  optional: true
+  num_devices: 1
+  depends_on:
+  - arm64-image-build
+  source_file_dependencies:
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa.py
+  - vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+  - vllm/models/qwen4_exp/nvidia/qsa.py
+  - tests/models/qwen4_exp/test_qsa_reference.py
+  working_dir: "/vllm-workspace/"
+  commands:
+    - pytest -v -s tests/models/qwen4_exp/test_qsa_reference.py -k nvfp4_triton
 
 - label: ":amd: (MI300) Qwen4 Exp"
   key: qwen4-exp-unit-tests-mi300

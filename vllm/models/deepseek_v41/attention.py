@@ -47,6 +47,9 @@ if TYPE_CHECKING:
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
     )
+    from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
+        ChunkedAllReduce,
+    )
     from vllm.v1.attention.backends.mla.sparse_swa import (
         DeepseekSparseSWAMetadata,
     )
@@ -78,6 +81,7 @@ from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import (
+    capturing_full_cudagraph,
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
@@ -665,6 +669,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
         self.gemm_rs: GemmRsAr | None = None
+        # Set by the NVIDIA model (VLLM_DSV41_CHUNKED_AR_TOKENS) when wo_b
+        # reduces its results.
+        self.chunked_all_reduce: ChunkedAllReduce | None = None
         # Set by the NVIDIA decoder layer from _shard_fused_wqa_wkv.
         self.shard_fused_wqa_wkv = False
 
@@ -749,6 +756,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
         # before post-GEMM starts.
         self.ln_events = [torch.cuda.Event() for _ in range(4)]
+        # Fork and join of the indexer query projection's aux stream.
+        self.index_q_events = [torch.cuda.Event() for _ in range(2)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -1039,6 +1048,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             gemm_rs.warn_incompatible_projection()
 
+    def _wo_b_partial(self, z: torch.Tensor) -> torch.Tensor:
+        """`wo_b` without its TP all-reduce."""
+        reduce_results, self.wo_b.reduce_results = self.wo_b.reduce_results, False
+        try:
+            return self.wo_b(z)
+        finally:
+            self.wo_b.reduce_results = reduce_results
+
     def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         """Apply `wo_b`; with GEMM-RS bound, also reduce-scatter the result.
 
@@ -1048,6 +1065,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         unreduced TP partial.
         """
         if self.gemm_rs is None:
+            chunked = self.chunked_all_reduce
+            if (
+                chunked is not None
+                and isinstance(z, torch.Tensor)
+                and chunked.applies(z.shape[0])
+            ):
+                return chunked(
+                    z.shape[0],
+                    lambda a, b: self._wo_b_partial(z[a:b]),
+                    chunked.wo_b_split,
+                )
             return self.wo_b(z)
         if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
             return self.gemm_rs.apply(z, self.wo_b)
@@ -1095,6 +1123,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.q_norm.weight.data,
                 self.kv_norm.weight.data,
                 self.eps,
+                early_trigger=envs.VLLM_DSV41_EARLY_PDL_TRIGGER,
             )
             return qr_quant, None, kv
         qr, kv = fused_q_kv_rmsnorm(
@@ -1105,6 +1134,29 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.eps,
         )
         return qr, None, kv
+
+    def _index_q_overlap_stream(
+        self, positions: torch.Tensor
+    ) -> torch.cuda.Stream | None:
+        """Aux stream for the indexer query projection
+        (`VLLM_DSV41_INDEXER_Q_OVERLAP`), or None to keep it in place.
+
+        Only while capturing a FULL graph, as the module's other forks of
+        decode-size batches, and without PCP, whose collectives stay on one
+        stream."""
+        aux_streams = self.aux_stream_list
+        if (
+            not envs.VLLM_DSV41_INDEXER_Q_OVERLAP
+            or self.indexer is None
+            or aux_streams is None
+            or len(aux_streams) < 2
+            or self.use_pcp
+            or not current_platform.is_cuda()
+            or not 0 < positions.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
+            or not capturing_full_cudagraph()
+        ):
+            return None
+        return aux_streams[1]
 
     def _prepare_and_attn(
         self,
@@ -1145,6 +1197,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
         )
 
+        # VLLM_DSV41_INDEXER_Q_OVERLAP: the indexer's queries need only qr, so
+        # project them on aux stream 1 beside the Q chain and the compressor;
+        # the join below precedes every reader.
+        index_q_stream = self._index_q_overlap_stream(positions)
+        early_index_q = None
+        if index_q_stream is not None:
+            assert indexer is not None
+            fork, join = self.index_q_events
+            fork.record()
+            with torch.cuda.stream(index_q_stream):
+                fork.wait()
+                early_index_q = indexer.forward_q(
+                    qr, qr_scale, indexer_weights, positions, self.indexer_rotary_emb
+                )
+                join.record()
+
         if compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
@@ -1181,6 +1249,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 qr_scale,
                 cache_latent=cache_latent,
                 cache_positions=cache_positions,
+                early_q=early_index_q,
             )
 
         if compressor is not None:
@@ -1195,6 +1264,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
         else:
             indexer_result = prepare_indexer()
+        if index_q_stream is not None:
+            self.index_q_events[1].wait()
         index_q, index_q_scale, index_weights_out = indexer_result
 
         self._sparse_indexer_and_attn(
@@ -1879,7 +1950,11 @@ class DeepseekV4Indexer(nn.Module):
         *,
         cache_latent: torch.Tensor | None = None,
         cache_positions: torch.Tensor | None = None,
+        early_q: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """`early_q` is `forward_q`'s result for these rows, already queued (on
+        an aux stream the caller joins); it replaces the projection here."""
         if cache_latent is None:
             cache_latent = latent
         if cache_positions is None:
@@ -1919,6 +1994,8 @@ class DeepseekV4Indexer(nn.Module):
             # (skip_k_cache_insert=True).
             self._produce_k(cache_latent, cache_positions, rotary_emb)
 
+        if early_q is not None:
+            return early_q
         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
     def _wq_b_proj(

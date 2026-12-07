@@ -417,6 +417,15 @@ if TYPE_CHECKING:
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
+    VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
+    VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
+    VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
+    VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
+    VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
+    VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
+    VLLM_DSV41_CHUNKED_AR_MOE_SPLIT: str = ""
+    VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT: str = ""
+    VLLM_B12X_PCIE_LOG_REJECTS: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -3023,6 +3032,66 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for the default value of 1024 tokens.
     "VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD", "1024")
+    ),
+    # DeepSeek-V4.1 decode overlap experiments, off by default.
+    # EARLY_PDL_TRIGGER: the TileLang mHC kernels and the fused Q/KV norm +
+    # MXFP8 quant trigger their PDL dependents right after their own
+    # grid-dependency wait instead of after their last store, so a dependent
+    # launched with PDL runs the part before its own wait (e.g. loading its
+    # weights) while they finish. Dependents still wait for their inputs.
+    "VLLM_DSV41_EARLY_PDL_TRIGGER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_EARLY_PDL_TRIGGER", "0"))
+    ),
+    # INDEXER_Q_OVERLAP: project the sparse indexer's queries (wq_b, RoPE and
+    # quant) on an aux stream beside the attention Q chain and the compressor,
+    # instead of after the Q chain. FULL CUDA graph capture only; at most
+    # VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD tokens.
+    "VLLM_DSV41_INDEXER_Q_OVERLAP": lambda: bool(
+        int(os.getenv("VLLM_DSV41_INDEXER_Q_OVERLAP", "0"))
+    ),
+    # ENGRAM_KV_LOOKAHEAD: before the layer that precedes an Engram layer, run
+    # that Engram's wkv on a side stream, so it overlaps the preceding layer.
+    # 1: only the GEMM moves; the row and output all-gathers stay on the main
+    # stream. 2: the row gather, GEMM and output gather all move, the gathers
+    # on the side stream's own NCCL communicator. FULL CUDA graph capture only.
+    "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: int(
+        os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
+    ),
+    # CHUNKED_AR_TOKENS: batches of at least this many tokens produce the
+    # attention output projection (wo_b), the MoE output and the Engram wkv
+    # in CHUNKED_AR_CHUNKS row chunks, each chunk's TP collective (all-reduce,
+    # or Engram's all-gathers) running on a side stream beside another
+    # chunk's compute. 0 disables it.
+    "VLLM_DSV41_CHUNKED_AR_TOKENS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_TOKENS", "0")
+    ),
+    "VLLM_DSV41_CHUNKED_AR_CHUNKS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_CHUNKS", "2")
+    ),
+    # CUDA priority of the CHUNKED_AR side stream (lower is higher; values past
+    # the device's range clamp to it, so -1 is enough for the highest on most
+    # GPUs). A higher priority lets its collective kernels take the SMs a wave
+    # of the main stream's GEMM frees, instead of waiting for the whole GEMM.
+    "VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY", "0")
+    ),
+    # Chunk weights of the MoE output under CHUNKED_AR, e.g. "0.7,0.3": the MoE
+    # takes longer than its all-reduce, so a short last chunk leaves less of it
+    # exposed. Empty: CHUNKED_AR_CHUNKS even chunks, as at the other sites.
+    "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT": lambda: os.getenv(
+        "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT", ""
+    ),
+    # Chunk weights of wo_b under CHUNKED_AR, e.g. "0.3,0.7": its all-reduce
+    # outlasts its GEMM, so the GEMM after the first chunk hides more of the
+    # all-reduces the larger it is. Empty: CHUNKED_AR_CHUNKS even chunks.
+    "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT": lambda: os.getenv(
+        "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", ""
+    ),
+    # Log, once per reason and shape, why the b12x PCIe oneshot all-reduce
+    # passed an all-reduce on to the next backend (NCCL), and the current
+    # config's capture sizes when it finds none. For diagnosis only.
+    "VLLM_B12X_PCIE_LOG_REJECTS": lambda: bool(
+        int(os.getenv("VLLM_B12X_PCIE_LOG_REJECTS", "0"))
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.

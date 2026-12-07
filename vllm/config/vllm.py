@@ -1667,6 +1667,11 @@ class VllmConfig:
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
+            # DeepSeek-V4.1 stages each microbatch's Engram rows on its own.
+            and not (
+                model_config.architecture == "DeepseekV41ForCausalLM"
+                and self.parallel_config.dbo_schedule == "all-reduce-overlap"
+            )
         ):
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
@@ -2439,7 +2444,7 @@ class VllmConfig:
                 f"{', '.join('--all2all-backend=' + b for b in supported_backends)}"
                 " and install the matching kernels."
             )
-
+        if self.parallel_config.use_ubatching:
             self._raise_dbo_thresholds_for_spec_decode()
 
         if not self.instance_id:
@@ -3737,7 +3742,12 @@ class VllmConfig:
         schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
-        if parallel_config.pipeline_parallel_size > 1:
+        # Under all-reduce-overlap each stage splits on its own: the PP
+        # payload is sliced and merged around the split.
+        if (
+            parallel_config.pipeline_parallel_size > 1
+            and schedule != "all-reduce-overlap"
+        ):
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")

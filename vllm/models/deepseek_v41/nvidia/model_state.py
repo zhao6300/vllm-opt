@@ -70,6 +70,25 @@ def _gather_lookback_kernel(
     tl.store(lookback_ptr + batch_idx * DEPTH + offs, ids, mask=offs < DEPTH)
 
 
+def _gather_lookback(
+    window: torch.Tensor, input_batch: InputBatch, req_states: RequestState
+) -> None:
+    """Gather `input_batch`'s lookback windows into `window`."""
+    all_token_ids = req_states.all_token_ids.gpu
+    depth = window.shape[1]
+    _gather_lookback_kernel[(window.shape[0],)](
+        window,
+        input_batch.idx_mapping,
+        input_batch.query_start_loc,
+        input_batch.positions,
+        all_token_ids,
+        all_token_ids.stride(0),
+        input_batch.idx_mapping.shape[0],
+        DEPTH=depth,
+        BLOCK_DEPTH=triton.next_power_of_2(depth),
+    )
+
+
 @triton.jit
 def _pad_replayed_slots_kernel(
     slot_mappings_ptr,  # [num_groups, num_tokens_padded]
@@ -249,6 +268,18 @@ class DeepseekV41ModelState(DefaultModelState):
             self.lookback_token_ids = torch.full(
                 (max_local_reqs, depth), -1, dtype=torch.int32, device=device
             )
+        # Under DBO, each microbatch's windows (see `prepare_attn`).
+        parallel_config = vllm_config.parallel_config
+        self.ubatch_lookback_token_ids: tuple[torch.Tensor, ...] = ()
+        self._ubatch_batches: dict[int, InputBatch] = {}
+        if self.lookback_token_ids is not None and parallel_config.use_ubatching:
+            self.ubatch_lookback_token_ids = tuple(
+                torch.full_like(self.lookback_token_ids, -1)
+                for _ in range(parallel_config.num_ubatches)
+            )
+            backbone = getattr(model, "language_model", model).model
+            assert isinstance(backbone, nn.Module)
+            backbone.ubatch_lookback_token_ids = self.ubatch_lookback_token_ids
 
         # Per request state index; batches gather from it (see prepare_attn).
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -371,28 +402,21 @@ class DeepseekV41ModelState(DefaultModelState):
         return model_inputs
 
     def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
-        """Gather the batch's lookback windows into `lookback_token_ids`."""
-        window = self.lookback_token_ids
-        assert window is not None
-        all_token_ids = req_states.all_token_ids.gpu
-        depth = window.shape[1]
-        _gather_lookback_kernel[(window.shape[0],)](
-            window,
-            input_batch.idx_mapping,
-            input_batch.query_start_loc,
-            input_batch.positions,
-            all_token_ids,
-            all_token_ids.stride(0),
-            input_batch.idx_mapping.shape[0],
-            DEPTH=depth,
-            BLOCK_DEPTH=triton.next_power_of_2(depth),
-        )
+        """Gather the batch's lookback windows into `lookback_token_ids`, and
+        each microbatch's into its own window."""
+        assert self.lookback_token_ids is not None
+        _gather_lookback(self.lookback_token_ids, input_batch, req_states)
+        ubatches, self._ubatch_batches = self._ubatch_batches, {}
+        for i, ubatch in ubatches.items():
+            _gather_lookback(self.ubatch_lookback_token_ids[i], ubatch, req_states)
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         if self.lookback_token_ids is not None:
             # The captured graph reads this buffer; replays refill it in place.
             self.lookback_token_ids.fill_(-1)
+            for window in self.ubatch_lookback_token_ids:
+                window.fill_(-1)
             model_inputs["lookback_token_ids"] = self.lookback_token_ids
         return model_inputs
 
@@ -408,6 +432,11 @@ class DeepseekV41ModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        if self.ubatch_lookback_token_ids:
+            # A microbatch's requests start at its own row, and a request it
+            # shares with the previous one starts at its first token: gather
+            # its windows once the step's request state is known.
+            self._ubatch_batches[ubatch_idx] = input_batch
         if self.attention_dp is not None:
             # This rank attends its own requests only; the model gathers the
             # rest of the stage's rows back from the other ranks.

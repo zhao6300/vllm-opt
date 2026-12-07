@@ -24,6 +24,7 @@ takes a different collective than its peers would hang them.
 """
 
 import os
+import threading
 from contextlib import contextmanager
 from typing import Any
 
@@ -103,6 +104,8 @@ class B12xPcieAllReduce:
         self._capture_key: str | None = None
         self._eager_stream: torch.cuda.Stream | None = None
         self._allowed_rows: frozenset[int] | None = None
+        # Row counts of the all-reduces met inside graph_capture scopes.
+        self._capture_rows: set[int] = set()
 
         if not current_platform.is_cuda() or not (
             current_platform.is_device_capability_family(120)
@@ -171,6 +174,14 @@ class B12xPcieAllReduce:
         )
 
     def _rows_allowed(self, rows: int) -> bool:
+        """Rows of a CUDA graph's batch: met inside a `graph_capture` scope
+        (warmup and capture, which every rank runs alike), or a capture size of
+        the current config."""
+        if self._capture_key is not None:
+            self._capture_rows.add(rows)
+            return True
+        if rows in self._capture_rows:
+            return True
         if self._allowed_rows is None:
             from vllm.config import get_current_vllm_config_or_none
 
@@ -180,40 +191,77 @@ class B12xPcieAllReduce:
                 if config is not None
                 else None
             ) or ()
-            self._allowed_rows = frozenset(int(size) for size in sizes if size > 0)
+            allowed = frozenset(int(size) for size in sizes if size > 0)
+            if not allowed:
+                if envs.VLLM_B12X_PCIE_LOG_REJECTS:
+                    compilation = getattr(config, "compilation_config", None)
+                    logger.info_once(
+                        "b12x PCIe all-reduce found no capture sizes in the "
+                        "current config (config=%s, thread=%s, "
+                        "cudagraph_capture_sizes=%s, cudagraph_mode=%s).",
+                        None if config is None else type(config).__name__,
+                        threading.current_thread().name,
+                        getattr(compilation, "cudagraph_capture_sizes", None),
+                        getattr(compilation, "cudagraph_mode", None),
+                    )
+                # A call before the capture sizes are known (no current config,
+                # or one not yet resolved) must not turn the oneshot off for
+                # good: look again on the next call.
+                return False
+            self._allowed_rows = allowed
         return rows in self._allowed_rows
 
     def _channel_key(self) -> str:
         return self._capture_key if self._capture_key is not None else _EAGER_CHANNEL
 
     def should_use(self, inp: torch.Tensor) -> bool:
-        if self.disabled or not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
-            return False
+        reason = self._reject_reason(inp)
+        if reason is not None and envs.VLLM_B12X_PCIE_LOG_REJECTS:
+            # One line per reason and shape: says why an all-reduce keeps NCCL.
+            logger.info_once(
+                "b12x PCIe all-reduce keeps NCCL for shape %s stride %s "
+                "(capturing=%s, channel=%s): %s",
+                tuple(inp.shape),
+                inp.stride(),
+                torch.cuda.is_current_stream_capturing(),
+                self._channel_key(),
+                reason,
+            )
+        return reason is None
+
+    def _reject_reason(self, inp: torch.Tensor) -> str | None:
+        """Why `inp` cannot take the oneshot, or None when it can."""
+        if self.disabled:
+            return "disabled"
+        if not inp.is_cuda or inp.dtype not in _SUPPORTED_DTYPES:
+            return f"device/dtype {inp.device}/{inp.dtype}"
         if inp.dim() == 0 or not inp.is_contiguous():
-            return False
+            return "0-dim or non-contiguous"
         nbytes = inp.numel() * inp.element_size()
         if nbytes == 0 or nbytes > self.max_bytes or nbytes % 16:
-            return False
-        if not self._rows_allowed(inp.numel() // int(inp.shape[-1])):
-            return False
+            return f"{nbytes} bytes (max {self.max_bytes}, multiple of 16)"
+        rows = inp.numel() // int(inp.shape[-1])
+        if not self._rows_allowed(rows):
+            allowed = sorted((self._allowed_rows or set()) | self._capture_rows)
+            return f"{rows} rows not a capture size (allowed: {allowed or 'none yet'})"
         key = self._key(_canonical(inp))
         if key in self._failed:
-            return False
+            return "plan preparation failed earlier"
         capturing = torch.cuda.is_current_stream_capturing()
         if self._capture_key is None and not capturing:
             # The eager channel is stream-affine; other streams keep NCCL.
             stream = torch.cuda.current_stream(self.device)
             if self._eager_stream is not None and stream != self._eager_stream:
-                return False
+                return "eager call on a stream other than the eager channel's"
         if key in self._plans:
-            return True
+            return None
         if capturing:
             logger.warning_once(
                 "b12x PCIe all-reduce met a shape without a prepared plan during "
                 "CUDA graph capture; that all-reduce keeps NCCL."
             )
-            return False
-        return True
+            return "no prepared plan during capture"
+        return None
 
     def _plan(self, inp: torch.Tensor, key: tuple) -> Any | None:
         plan = self._plans.get(key)

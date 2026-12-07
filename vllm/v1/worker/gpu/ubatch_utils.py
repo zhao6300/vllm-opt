@@ -546,15 +546,15 @@ class UBatchRunner:
                     outputs[ubatch_context.id] = model(**inputs)
             except BaseException as e:  # noqa: BLE001
                 # Recorded so the join below can report which microbatch broke.
-                # Note the siblings are not told to unwind: microbatches hand
-                # control to each other, so one that dies mid-forward leaves
-                # the others parked on a handoff that never comes and the step
-                # hangs. Fixing it means changing the handoff protocol in
-                # ubatching.py.
                 errors[ubatch_context.id] = e
-                # The sibling may wait on a hand-off forever: log before the join.
                 logger.exception("Microbatch %d failed", ubatch_context.id)
+                # Wake the siblings (they fail at their next hand-off) and the
+                # thread waiting for every microbatch to park.
+                ubatch_context.abort()
+                self.ready_barrier.abort()
 
+        # A previous run's failure leaves the barrier broken.
+        self.ready_barrier.reset()
         # Threads own the forward context; keep it cleared and SMs reserved
         # until finish joins them.
         stack = ExitStack()
@@ -573,9 +573,6 @@ class UBatchRunner:
             threads.append(thread)
             thread.start()
 
-        # Park all threads before the caller starts capture.
-        self.ready_barrier.wait()
-
         def finish() -> Any:
             try:
                 ubatch_contexts[0].cpu_wait_event.set()
@@ -592,6 +589,13 @@ class UBatchRunner:
                 ) from errors[failed]
             return merge_ubatch_outputs([outputs[i] for i in range(self.num_ubatches)])
 
+        # Park all threads before the caller starts capture.
+        try:
+            self.ready_barrier.wait()
+        except threading.BrokenBarrierError:
+            # A microbatch failed before parking: join the threads, report it.
+            finish()
+            raise
         self._pending_finish = finish
         return finish
 

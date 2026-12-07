@@ -435,7 +435,9 @@ def dispatch_cg_and_sync_dp(
         )
 
     if dp_size == 1:
-        # all-reduce-overlap: the split is a local decision; a split step runs eager.
+        # all-reduce-overlap: the split is a local decision. A FULL decode batch
+        # takes its microbatched twin, an eager batch splits eagerly, and any
+        # other graph batch stays whole: a split would run it eagerly.
         if (
             allow_ubatching
             and parallel_config is not None
@@ -444,13 +446,30 @@ def dispatch_cg_and_sync_dp(
                 parallel_config, num_tokens, uniform_decode=uniform_decode
             )
         ):
-            batch_desc = BatchExecutionDescriptor(
-                cg_mode=CUDAGraphMode.NONE,
-                num_tokens=num_tokens,
-                num_reqs=num_reqs,
-                num_active_loras=num_active_loras,
-                num_ubatches=get_num_ubatches(parallel_config),
-            )
+            num_ubatches = get_num_ubatches(parallel_config)
+            if batch_desc.cg_mode == CUDAGraphMode.FULL and uniform_decode:
+                assert cudagraph_manager is not None
+                ubatch_desc = cudagraph_manager.dispatch(
+                    num_reqs,
+                    num_tokens,
+                    uniform_token_count,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
+                # Padding past half the graph would leave a microbatch empty.
+                if (
+                    ubatch_desc.cg_mode == CUDAGraphMode.FULL
+                    and 2 * num_tokens >= ubatch_desc.num_tokens
+                ):
+                    batch_desc = ubatch_desc
+            elif batch_desc.cg_mode == CUDAGraphMode.NONE:
+                batch_desc = BatchExecutionDescriptor(
+                    cg_mode=CUDAGraphMode.NONE,
+                    num_tokens=num_tokens,
+                    num_reqs=num_reqs,
+                    num_active_loras=num_active_loras,
+                    num_ubatches=num_ubatches,
+                )
         return batch_desc, None
 
     if dp_sync_state is not None:

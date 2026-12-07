@@ -1444,10 +1444,12 @@ class ParallelConfig:
         if self.attention_dp_pp_ranks:
             self._verify_attention_dp()
 
+        # On one DP rank without sequence-parallel MoE, expert parallelism has
+        # no all-to-all: the MoE output is a TP all-reduce too.
         pure_tp = (
             self.tensor_parallel_size > 1
             and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
+            and not self.use_sequence_parallel_moe
         )
         if self.dbo_schedule is None:
             self.dbo_schedule = (
@@ -1456,7 +1458,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank without sequence-parallel MoE."
             )
 
         return self
