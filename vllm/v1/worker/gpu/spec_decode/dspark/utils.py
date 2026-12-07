@@ -54,11 +54,18 @@ def _get_dspark_parallel_config(
             "speculative_config.draft_enable_eplb."
         )
 
+    # The drafter runs whole on the last PP stage, which is its only stage:
+    # that stage's attention DP is the drafter's stage 0's.
+    last_stage = parallel_config.pipeline_parallel_size - 1
+    attention_dp_pp_ranks = (
+        [0] if last_stage in parallel_config.attention_dp_pp_ranks else []
+    )
     if enable_draft_eplb:
         return replace(
             parallel_config,
             pipeline_parallel_size=1,
             tensor_parallel_size=tensor_parallel_size,
+            attention_dp_pp_ranks=attention_dp_pp_ranks,
             enable_elastic_ep=False,
         )
 
@@ -66,6 +73,7 @@ def _get_dspark_parallel_config(
         parallel_config,
         pipeline_parallel_size=1,
         tensor_parallel_size=tensor_parallel_size,
+        attention_dp_pp_ranks=attention_dp_pp_ranks,
         enable_eplb=False,
         eplb_config=replace(
             parallel_config.eplb_config,

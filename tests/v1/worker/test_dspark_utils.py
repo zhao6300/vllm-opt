@@ -45,6 +45,7 @@ class _FakeParallelConfig:
         default_factory=lambda: _FakeEPLBConfig(num_redundant_experts=32)
     )
     enable_elastic_ep: bool = True
+    attention_dp_pp_ranks: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if not self.enable_eplb and self.eplb_config.num_redundant_experts:
@@ -85,6 +86,19 @@ def test_dspark_parallel_config_preserves_eplb_for_dsv4_and_dsv41(
     assert draft_config.eplb_config.num_redundant_experts == 32
     assert not draft_config.enable_elastic_ep
     assert draft_config.eplb_config is target_config.eplb_config
+
+
+@pytest.mark.parametrize(("stages", "draft_stages"), [([1], [0]), ([0], [])])
+def test_dspark_parallel_config_keeps_last_stage_attention_dp(stages, draft_stages):
+    """The drafter is a one-stage model on the target's last stage, so that
+    stage's attention DP becomes its stage 0's, and another stage's none."""
+    draft_config = _get_dspark_parallel_config(
+        _FakeParallelConfig(attention_dp_pp_ranks=stages),
+        tensor_parallel_size=4,
+        draft_model_config=_FakeModelConfig(hf_config=_FakeHFConfig("deepseek_v41")),
+        draft_enable_eplb=False,
+    )
+    assert draft_config.attention_dp_pp_ranks == draft_stages
 
 
 def test_dspark_parallel_config_can_disable_draft_eplb():
