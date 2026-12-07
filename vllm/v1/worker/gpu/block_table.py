@@ -7,6 +7,7 @@ import torch
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.gpu.buffer_utils import (
     FusedStagedWriter,
     StagedWriteTensor,
@@ -128,6 +129,21 @@ class BlockTables:
         shard, size = self.attn_shard
         base = shard * size
         return [b - base for b in block_ids if base < b < base + size]
+
+    def local_block_copies(
+        self, copies: list[KVCacheBlockCopy]
+    ) -> list[KVCacheBlockCopy]:
+        """The block `copies` of this rank's request shard (a copy stays in
+        one), in its local id space; all of them without attention DP."""
+        if self.attn_shard is None:
+            return copies
+        shard, size = self.attn_shard
+        base = shard * size
+        return [
+            KVCacheBlockCopy(copy.src_block_id - base, copy.dst_block_id - base)
+            for copy in copies
+            if base < copy.dst_block_id < base + size
+        ]
 
     def _localize(
         self, req_index: int, block_ids: tuple[list[int], ...]

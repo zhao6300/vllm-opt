@@ -1635,10 +1635,6 @@ class VllmConfig:
                     f"DeepseekV41ForCausalLM (got {architecture})",
                     architecture != "DeepseekV41ForCausalLM",
                 ),
-                (
-                    "--no-enable-prefix-caching (not supported yet)",
-                    bool(self.cache_config.enable_prefix_caching),
-                ),
                 ("no LoRA", self.lora_config is not None),
                 ("no KV transfer", self.kv_transfer_config is not None),
                 ("no HiSparse", self.attention_config.hisparse_config is not None),

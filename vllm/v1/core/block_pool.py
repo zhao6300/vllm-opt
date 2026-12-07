@@ -69,6 +69,20 @@ class BlockHashToBlockMap:
         block_id = self._cache.get(key)
         return None if block_id is None else self._blocks[block_id]
 
+    def get_one_block_in(
+        self, key: BlockHashWithGroupId, start: int, end: int
+    ) -> KVCacheBlock | None:
+        """Gets any block with the given block hash key and an id in
+        [start, end)."""
+        dup_ids = self._dup_ids.get(key)
+        if dup_ids is None:
+            block_id = self._cache.get(key)
+            if block_id is None or not start <= block_id < end:
+                return None
+            return self._blocks[block_id]
+        block_id = next((i for i in dup_ids if start <= i < end), None)
+        return None if block_id is None else self._blocks[block_id]
+
     def contain(self, key: BlockHashWithGroupId, block_id: int) -> bool:
         """Checks whether the key maps to the given block ID."""
         dup_ids = self._dup_ids.get(key)
@@ -210,13 +224,22 @@ class BlockPool:
 
         """
         cached_blocks = []
+        shard = self._active_shard
         for group_id in kv_cache_group_ids:
             block_hash_with_group_id = make_block_hash_with_group_id(
                 block_hash, group_id
             )
-            block = self.cached_block_hash_to_block.get_one_block(
-                block_hash_with_group_id
-            )
+            if shard is None:
+                block = self.cached_block_hash_to_block.get_one_block(
+                    block_hash_with_group_id
+                )
+            else:
+                # Inside a request shard, only its own blocks are hits.
+                block = self.cached_block_hash_to_block.get_one_block_in(
+                    block_hash_with_group_id,
+                    shard * self.shard_size,
+                    (shard + 1) * self.shard_size,
+                )
             if not block:
                 return None
             cached_blocks.append(block)

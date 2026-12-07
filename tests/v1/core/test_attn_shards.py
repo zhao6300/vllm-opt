@@ -5,8 +5,9 @@
 Shard r owns block ids [r * n, (r + 1) * n); a worker of an attention-DP stage
 keeps only its TP rank's shard and maps the range's first block to its local
 null block, so that block is never handed out. Every request takes all of its
-blocks from one shard, picked while it holds none, and only a request on the
-same shard can be preempted to make room for it.
+blocks from one shard, picked while it holds none (the one with its longest
+prefix-cache hit, then the most free blocks), hits only blocks of that shard,
+and only a request on the same shard can be preempted to make room for it.
 """
 
 from types import SimpleNamespace
@@ -16,7 +17,11 @@ import torch
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_planning import _attn_shard_layout
-from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+from vllm.v1.core.kv_cache_utils import (
+    BlockHash,
+    generate_scheduler_kv_cache_config,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 from .utils import create_requests, create_scheduler, full_layer, new_kv_cache_group
@@ -146,3 +151,65 @@ def test_attn_shard_layout(stages, expected):
         )
     )
     assert _attn_shard_layout(vllm_config, 8) == expected
+
+
+def test_prefix_cache_hits_only_blocks_of_the_active_shard():
+    """Identical blocks cached on two shards: a lookup inside a shard finds its
+    own copy, since only that shard's rank holds the KV."""
+    pool = BlockPool(
+        num_gpu_blocks=16,
+        enable_caching=True,
+        hash_block_size=BLOCK_SIZE,
+        num_shards=4,
+    )
+    block_hash = BlockHash(b"prefix")
+    key = make_block_hash_with_group_id(block_hash, 0)
+    for block_id in (2, 9):
+        pool.cached_block_hash_to_block.insert(key, pool.blocks[block_id])
+
+    def hit(shard: int | None) -> int | None:
+        if shard is None:
+            cached = pool.get_cached_block(block_hash, [0])
+        else:
+            with pool.attn_shard(shard):
+                cached = pool.get_cached_block(block_hash, [0])
+        return None if cached is None else cached[0].block_id
+
+    assert hit(0) == 2
+    assert hit(2) == 9
+    assert hit(1) is None
+    assert hit(None) == 2
+
+
+def test_new_request_takes_the_shard_holding_its_prefix():
+    scheduler = create_scheduler(
+        num_blocks=4 * 32,
+        block_size=BLOCK_SIZE,
+        attn_shards=4,
+        enable_prefix_caching=True,
+    )
+    num_tokens = 4 * BLOCK_SIZE
+    first, second = create_requests(
+        2, num_tokens, block_size=BLOCK_SIZE, same_prompt=True, req_ids=["a", "b"]
+    )
+    # A different prompt: request 1 of a batch prompts with token 1.
+    fresh = create_requests(2, num_tokens, block_size=BLOCK_SIZE, req_ids=["c", "d"])[1]
+    scheduler.add_request(first)
+    scheduler.schedule()
+    first_blocks = scheduler.kv_cache_manager.get_block_ids(first.request_id)[0]
+    assert first.attn_shard == 0
+
+    # Shard 0 now has the fewest free blocks, but the only hit.
+    scheduler.add_request(second)
+    (new_req,) = scheduler.schedule().scheduled_new_reqs
+    assert new_req.attn_shard == second.attn_shard == 0
+    # The last prompt token is recomputed, so 3 of the 4 blocks hit.
+    assert new_req.num_computed_tokens == 3 * BLOCK_SIZE
+    assert new_req.block_ids[0][:3] == first_blocks[:3]
+    assert all(b in _shard_range(scheduler, 0) for b in new_req.block_ids[0])
+
+    # Without a hit anywhere, a request takes the shard with the most free.
+    scheduler.add_request(fresh)
+    (new_req,) = scheduler.schedule().scheduled_new_reqs
+    assert new_req.num_computed_tokens == 0
+    assert new_req.attn_shard == 1

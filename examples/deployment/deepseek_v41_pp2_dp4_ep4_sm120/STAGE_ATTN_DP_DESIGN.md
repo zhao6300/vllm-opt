@@ -165,14 +165,18 @@ stage 0, rank r:
 | 5 | CUDA graph 方案 A |
 | 6 | prefix caching |
 
-### 第 4 步的实现说明
+### 实现说明（第 4–6 步）
 
-- 入口：`vllm/models/deepseek_v41/common/attention_dp.py`。`DeepseekV41ModelState.prepare_attn` 调 `AttentionDP.prepare` 构造本 rank 的子 batch（按索引选请求）、本地 block table 和 slot mapping，并为下一次前向记下 `AttnDPStep`（`row_idx`、`inv_idx`、本地 padding）。模型前向里 `_sp_shard` / `_sp_gather` 在 stage S 上按这两个索引选行和还原。
-- 每个 rank 的本地行数 `L` = 各 shard token 数的最大值，各 rank 用同样的主机数据算出，不需要通信。MoE 的 all-gather 是 `R×L` 行：请求集中在一个 shard 时，其它 rank 的行全是 padding。
-- 某个 rank 这一步没有请求时，它的 attention 按 profile 路径执行（输出 0，不写 KV），其余部分照常参与集合通信。
-- dummy batch（warmup / profile，没有 KV）在每个 rank 上都按"整个 batch 都在本 rank"执行，这样显存 profile 覆盖最坏情况（一个 shard 拿到整步的 token）。
-- 暂时的限制：
-  - 需要 `--enforce-eager`，CUDA graph 在第 5 步支持；
+- 入口：`vllm/models/deepseek_v41/common/attention_dp.py`。`DeepseekV41ModelState.prepare_attn` 调 `AttentionDP.prepare` 构造本 rank 的子 batch（按索引选请求）、本地 block table 和 slot mapping，并为前向记下 `AttnDPStep`（`row_idx`、`inv_idx`、本地 padding）。模型前向里 `_sp_shard` / `_sp_gather` 在 stage S 上按这两个索引选行和还原。
+- 每个 rank 的本地行数 `L`，各 rank 用同样的主机数据算出，不需要通信：
+  - eager：各 shard token 数的最大值；
+  - CUDA graph：`graph_local_len(T)` = `min(T, ceil(1.25·T/R))`（uniform decode graph 取整到整请求），只取决于 graph 的 token 数 `T`，所以 graph 形状和请求怎么分布无关。一步里最大的 shard 超过这个行数时，runner 通过 `ModelState.get_cudagraph_num_tokens` 改用更大的 graph；没有足够大的 graph 就跑 eager。
+  - MoE 的 all-gather 是 `R×L` 行：请求集中在一个 shard 时，其它 rank 的行全是 padding；graph 步里平衡时也有 25% 的 padding 行。
+- 子 batch 的设备字段（索引、positions、query_start_loc、seq_lens、block table）都在固定 buffer 里，FULL graph 捕获时和 replay 时读同一组地址。FULL graph 的子 batch 补齐到固定请求数 `min(graph 请求数, L/q)`。
+- 某个 rank 这一步没有请求时，它用一个"替身请求"（一个 q 长度的 padding 请求，没有上下文，读 null block，不写 KV）跑 attention，所以 eager 和 graph 走同一条路径。
+- dummy batch（没有 KV）：在 graph 尺寸范围内（捕获、warmup）按 graph 的形状执行；更大的（显存 profile）在每个 rank 上按"整个 batch 都在本 rank"执行，覆盖最坏情况。
+- prefix caching（第 6 步）：同样的内容可以在多个 shard 上各缓存一份；在 shard 内查找只命中本 shard 的 block（`BlockPool.get_cached_block`）。没有 block 的请求在查找时选命中最长的 shard，命中一样长时选空闲 block 最多的，随后的 `allocate_slots` 沿用这个选择。copy-on-write 拷贝在 stage S 的 worker 上换算成本地 id。
+- 限制：
   - stage S 上没有 decoder SWA bounded replay（SP 路径本来就不支持）；
-  - 不支持 adaptive verification、specialized decode、MegaMoE、跨 stage 的 cache 共享 / relay。
+  - 不支持 adaptive verification、specialized decode、MegaMoE、跨 stage 的 cache 共享 / relay、LoRA、KV transfer、HiSparse。
 - stage S 的 attention 用全部 head（SM120 上是 FlashInfer 的 head 数特化）；FlashInfer 没有这个特化时启动会直接报错。

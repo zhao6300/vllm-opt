@@ -1457,12 +1457,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Apply copy-on-write block copies for partial prefix-cache hits, after
         # zeroing new blocks and before the forward pass reads them.
         if scheduler_output.kv_cache_block_copies:
-            # Only prefix caching copies blocks, which attention DP rejects.
-            assert self.block_tables.attn_shard is None
             copy_kv_cache_blocks_inplace(
                 self.kv_caches,
                 self.kv_cache_config.num_blocks,
-                scheduler_output.kv_cache_block_copies,
+                self.block_tables.local_block_copies(
+                    scheduler_output.kv_cache_block_copies
+                ),
             )
 
     def gather_batch_req_state(

@@ -59,27 +59,19 @@ def test_invalid_layouts_are_rejected(overrides, reason):
         _parallel_config(**overrides)
 
 
-def _vllm_config(architecture="DeepseekV41ForCausalLM", prefix_caching=False):
+def _vllm_config(architecture="DeepseekV41ForCausalLM"):
     return SimpleNamespace(
         parallel_config=SimpleNamespace(attention_dp_pp_ranks=[0]),
         model_config=SimpleNamespace(architecture=architecture),
-        cache_config=SimpleNamespace(enable_prefix_caching=prefix_caching),
         lora_config=None,
         kv_transfer_config=None,
         attention_config=SimpleNamespace(hisparse_config=None),
     )
 
 
-@pytest.mark.parametrize(
-    ("kwargs", "reason"),
-    [
-        (dict(architecture="LlamaForCausalLM"), "DeepseekV41ForCausalLM"),
-        (dict(prefix_caching=True), "prefix-caching"),
-    ],
-)
-def test_model_and_features_are_checked(kwargs, reason):
-    with pytest.raises(ValueError, match=reason):
-        VllmConfig._verify_attention_dp(_vllm_config(**kwargs))
+def test_other_models_are_rejected():
+    with pytest.raises(ValueError, match="DeepseekV41ForCausalLM"):
+        VllmConfig._verify_attention_dp(_vllm_config("LlamaForCausalLM"))
 
 
 def test_supported_model_passes():

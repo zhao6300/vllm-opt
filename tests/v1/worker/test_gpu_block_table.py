@@ -6,6 +6,7 @@ import torch
 
 from vllm.platforms import current_platform
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.worker.gpu.block_table import BlockTables
 
 pytestmark = pytest.mark.skipif(
@@ -532,7 +533,8 @@ def test_attention_dp_rank_keeps_only_its_request_shard():
     """Under attention DP (`attention_dp_pp_ranks`) a rank holds one request
     shard: its own requests' scheduler block ids land shifted into its local
     range (the null block stays the null block), another shard's requests get
-    null rows and PAD slots, and block zeroing only sees its own blocks."""
+    null rows and PAD slots, and block zeroing and copies only see its own
+    blocks."""
     device = torch.device("cuda")
     # Rank 1 of 4 shards of 8 blocks: it owns scheduler ids 9..15.
     block_tables = BlockTables(
@@ -563,3 +565,6 @@ def test_attention_dp_rank_keeps_only_its_request_shard():
     assert slots[0].tolist() == [1 * 4 + 0, 1 * 4 + 1, PAD_SLOT_ID, PAD_SLOT_ID]
 
     assert block_tables.local_block_ids([8, 9, 15, 16, 3]) == [1, 7]
+    # Copy-on-write copies of prefix-cache hits stay within a shard.
+    copies = [KVCacheBlockCopy(10, 12), KVCacheBlockCopy(17, 20)]
+    assert block_tables.local_block_copies(copies) == [KVCacheBlockCopy(2, 4)]

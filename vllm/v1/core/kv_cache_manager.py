@@ -243,6 +243,8 @@ class KVCacheManager:
         self.watermark_blocks = int(
             watermark * kv_cache_config.num_blocks / kv_cache_config.attn_shards
         )
+        # The request whose prefix-cache lookup last chose its request shard.
+        self._looked_up_request_id: str | None = None
         self.kv_cache_event_metadata = tuple(
             (
                 get_kv_cache_kind(group.manager_config, group.distinct_specs).value,
@@ -376,9 +378,7 @@ class KVCacheManager:
         # could slightly improve performance in the future.
         max_cache_hit_length = request.get_max_cache_hit_length(max_cache_hit_length)
         computed_blocks, num_new_computed_tokens, num_uncached = (
-            self.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_cache_hit_length, request.num_tokens
-            )
+            self._find_longest_cache_hit(request, max_cache_hit_length)
         )
 
         # When kv_cache_report_mode is "full", emit BlockStored events
@@ -451,18 +451,55 @@ class KVCacheManager:
         # Per-group lookups do not detect an uncached shared prefix (boundary 0).
         return blocks, num_local, 0, min(per_group_hits) < num_local
 
-    def request_shard(self, request: Request) -> int:
-        """The request shard `request` allocates from: while it holds no blocks
-        (new, or preempted), the one with the most free blocks."""
+    def _find_longest_cache_hit(
+        self, request: Request, max_cache_hit_length: int
+    ) -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+        """`coordinator.find_longest_cache_hit` for `request`; with request
+        shards, among the blocks of its shard. A request holding no blocks takes
+        the shard with the longest hit, then the most free blocks, which its
+        next `allocate_slots` keeps (see `request_shard`)."""
         pool = self.block_pool
-        if not any(
+
+        def find() -> tuple[tuple[list[KVCacheBlock], ...], int, int]:
+            return self.coordinator.find_longest_cache_hit(
+                request.block_hashes, max_cache_hit_length, request.num_tokens
+            )
+
+        if pool.num_shards == 1:
+            return find()
+        if self._holds_blocks(request):
+            with pool.attn_shard(request.attn_shard):
+                return find()
+        hits = []
+        for shard in range(pool.num_shards):
+            with pool.attn_shard(shard):
+                hits.append(find())
+        request.attn_shard = max(
+            range(pool.num_shards),
+            key=lambda r: (hits[r][1], pool.shard_queues[r].num_free_blocks),
+        )
+        self._looked_up_request_id = request.request_id
+        return hits[request.attn_shard]
+
+    def _holds_blocks(self, request: Request) -> bool:
+        return any(
             manager.req_to_blocks.get(request.request_id)
             for manager in self.coordinator.single_type_managers
+        )
+
+    def request_shard(self, request: Request) -> int:
+        """The request shard `request` allocates from: while it holds no blocks
+        (new, or preempted), the one its prefix-cache lookup just chose, else
+        the one with the most free blocks."""
+        if not self._holds_blocks(request) and (
+            self._looked_up_request_id != request.request_id
         ):
+            pool = self.block_pool
             request.attn_shard = max(
                 range(pool.num_shards),
                 key=lambda r: pool.shard_queues[r].num_free_blocks,
             )
+        self._looked_up_request_id = None
         return request.attn_shard
 
     @_in_request_shard
