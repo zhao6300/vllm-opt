@@ -1,0 +1,155 @@
+# 设计：DeepSeek-V4.1 按 PP stage 选择 attention DP（stage attention DP）
+
+状态：草案，待确认。代码实现等第 9 节的决策点确认之后再开始。
+
+## 1. 目标
+
+PP2，每个 stage 4 张卡，一个 engine（DP=1），由同一个调度器调度。在选定的那个 stage（下文记作 S）上：
+
+- **attention**：4 个 rank 各自处理 batch 中互不重叠的一部分请求，用完整（TP1，不切分）的 attention 权重；
+- **MoE**：在 stage S 的全部 token 上做 EP4，分发用 all-gather，合并用 reduce-scatter；
+- **KV cache**：每个 rank 只存自己那部分请求的 KV，不再在 4 张卡上重复存储。
+
+另一个 stage 保持现在的 TP4 不变。整个功能由开关控制，**关闭时代码路径和现在逐字节一致**。
+
+## 2. 预期收益（按现有 profile 推算，需要实测）
+
+| | 现在（S 为 TP4） | S 为 attention DP |
+|---|---|---|
+| S 每层的通信 | 2 次 TP4 all-reduce，每次约 1.5·T·H | 1 次 all-gather + 1 次 reduce-scatter，每次约 0.75·T·H，总量减半 |
+| S 每张卡的 attention 计算量 | 全部 token × 1/4 head | 1/4 token × 全部 head，FLOPs 相同 |
+| S 每张卡读的 attention 权重 | 1/4 | 全部（4 倍），对 decode 不利 |
+| S 每张卡的 KV | 所有请求 | 1/4 的请求 |
+| 整体 KV 容量 | min(两个 stage) | 仍受 TP4 那个 stage 限制，基本不变 |
+
+- **prefill**：如果 S 是 stage 0（瓶颈），每个 8K step 的通信约从 120 ms 降到 60 ms，PP0 prefill 预计快 10–15%。
+- **decode**：通信次数没变，而延迟主要由次数决定，收益小；attention 权重要多读 4 倍，可能反而变慢。
+- **单个长 prompt 的 TTFT**：一个请求的 attention 只在 1 张卡上算，会变慢。
+
+## 3. 选哪个 stage（决策点 1）
+
+| | S = stage 0（建议） | S = stage 1 |
+|---|---|---|
+| 是不是瓶颈 | 是（PP1 有约 30% 时间在等 PP0） | 不是，端到端基本没有收益 |
+| 额外要处理的 | Engram（第 1、14 层）、embedding | 采样和 logits、DSpark draft（它的 KV 和 attention 也要切分）、decoder replay |
+| 改动量 | 中 | 大 |
+
+建议 S = stage 0。下文按 stage 0 来写。
+
+## 4. 开关和配置
+
+- 在 `ParallelConfig` 里新增 `attention_dp_pp_ranks: list[int]`，默认 `[]`，CLI 为 `--attention-dp-pp-ranks 0`。调度器和 worker 都从这里读，能保证所有进程看到的一样。
+- 启动时检查，不满足就直接报错：
+  - `enable_expert_parallel` 已开，`all2all_backend=allgather_reducescatter`；
+  - DP=1、DCP=PCP=1，不开 DBO 或 microbatching，不开 LoRA；
+  - 模型是 DSv4.1 NVIDIA；
+  - S 不是最后一个 stage（第一版）。
+- 把 `enable_sequence_parallel_moe` 自动设为 True，这样 DP=1 时也会创建 AgRs 的 all2all manager。
+
+## 5. 调度器：按 shard 分配 KV（核心文件）
+
+### 5.1 分配到哪个 shard
+
+- 请求第一次分配 KV 时，选**剩余 block 最多**的 shard，之后在整个生命周期内固定（抢占后恢复也回到原 shard）。记在 `Request.attn_shard` 上。
+- 只有 stage S 的 KV 按 shard 划分；另一个 stage 照常使用全局 block id（见 5.2）。
+
+### 5.2 block id 空间
+
+- 全局 `num_blocks = N`，切成 R=4 段，每段 `N_local = N/R`；shard r 拥有全局 id `[r·N_local, (r+1)·N_local)`，每段各留一个 null block。
+- **stage S 的 worker**：只给 shard r 的请求分配物理块，KV tensor 大小是 `N_local`，用 `id − r·N_local` 换算成本地 id。
+- **TP4 的那个 stage**：KV tensor 大小是 N，直接用全局 id，什么都不用改。
+- 这样调度器只维护一套全局 id，两个 stage 之间唯一的区别就是 worker 侧的换算。
+
+### 5.3 要改的地方
+
+| 文件 | 改动 |
+|---|---|
+| `v1/core/kv_cache_planning.py` `get_kv_cache_configs` | stage S 的 worker 按 `N_local` 规划，另一个 stage 按 N 规划；`N = min(另一个 stage 的 min num_blocks, R × stage S 的 min num_blocks)`，再取整到 R 的倍数；`generate_scheduler_kv_cache_config` 里"所有 worker num_blocks 相同"的断言放宽为"同一个 stage 内相同"；`KVCacheStage` 记录 shard 数 |
+| `v1/core/block_pool.py` | 按 shard 分开维护空闲队列（同一个 `BlockPool`，R 个 `FreeKVCacheBlockQueue`）；`get_new_blocks(n, shard)` 和 `get_num_free_blocks(shard)` 带上 shard；没开时只有 1 个 shard，行为不变 |
+| `v1/core/kv_cache_manager.py` `allocate_slots` | 空闲块判断、watermark、`reserved_blocks`、`full_sequence_must_fit` 全部按请求所在 shard 来算 |
+| `v1/core/single_type_kv_cache_manager.py` | 分配时传入请求的 shard |
+| prefix cache | hash key 里加上 shard（在 `make_block_hash_with_group_id` 里，和 group id 并列；**不要**放进 `extra_keys`，否则对外的 block hash 会变）。查找时先选 shard：对每个 shard 都查一次命中长度，选命中最长的那个，平手时选剩余块多的 |
+| `v1/core/sched/scheduler.py` | 抢占时只从**同一个 shard** 里选牺牲者；`NewRequestData` 带上 `attn_shard`；`_spec_decode_step_blocks` 等预留量按 shard 计算 |
+| `v1/core/sched/output.py` | `NewRequestData.attn_shard: int = 0` |
+
+没开时只有 1 个 shard，所有判断走原来的分支。
+
+## 6. worker：每个 rank 一个子 batch（模型侧，尽量不改 runner）
+
+### 6.1 block table 和 slot mapping（`v1/worker/gpu/block_table.py`，核心文件）
+
+- `append_block_ids` 时，stage S 上只写自己 shard 的请求，并把 id 换算成本地 id；不属于自己 shard 的请求，那一行全写 null block。
+- 计算 slot mapping 时，不属于本 rank 的请求输出 `PAD_ID`。做法和 DCP 的 `is_local` 掩码一样，多加一个 `req_shard[req_state_idx] == rank` 的判断。
+- `kv_block_zeroer` 要过滤并换算 `new_block_ids_to_zero`。
+
+### 6.2 子 batch（`DeepseekV41ModelState`，模型代码）
+
+- runner 的 batch 顺序是"decode 在前、prefill 在后"（`sort_batch_req_ids`），每个 shard 的请求在 batch 里**不连续**。所以子 batch 要按索引选，不能按区间切：
+  - 新写一个 `_select_input_batch(input_batch, req_indices, …)`，是 `_slice_input_batch` 按索引选的版本。从排好序的列表里按 shard 取子集，顺序仍然保持 decode 在前。
+  - 每个请求的 shard 在主机上已知（来自 `NewRequestData.attn_shard`），子 batch 的索引在主机上构造，用 UVA 上传，不需要 GPU 同步。
+- 每个 rank 的 token 数各不相同。为了 CUDA graph 和集合通信，把各 rank 都补齐到同一个本地 slot `L = 所有 rank 中最多的本地 token 数`（各 rank 用同样的主机数据算出同一个 L，不需要通信），再按 capture bucket 取整。
+- attention metadata 只按本 rank 的子 batch 构建。Engram 的 hash 需要整个 batch 的 SWA metadata（见 6.4），所以额外保留一份整 batch 的。
+
+### 6.3 前向数据流（`nvidia/model.py`）
+
+```
+stage 0, rank r:
+  embedding（全部 token）→ x_local = x[row_idx_r]（补齐到 L）
+  每层：
+    mHC / Engram   在本地 token 上
+    attention      TP1 权重，本地子 batch，不做 all-reduce
+    mHC            在本地 token 上
+    MoE            EP4：all-gather 分发 → 专家计算 → reduce-scatter 合并（复用 SP 路径的 AgRs）
+  出 stage：all_gather（R×L）→ 按逆索引还原成整个 batch → PP 发送（和现在一样，各 rank 上相同）
+```
+
+- `_use_sequence_parallel` 改成按 stage 判断：stage S 为 True，另一个 stage 维持原来的判断。
+- 新的"按请求选行"辅助函数替换 `sp_shard`、`sp_all_gather(...)[:full]`、`sp_padding_mask`：进入时 `index_select(row_idx)`，退出时 all-gather 之后 `index_select(inv_idx)`，索引都在主机上构造。MoE 内部的 AgRs 要求每个 rank 的 token 数相同，补齐到 L 正好满足。
+- 去掉 attention 前后的 `sp_all_gather` / `sp_reduce_scatter`，`positions` 也改成本地的。
+- `DeepseekV4Attention`：加一个 attention 自己的 `tp_size`（stage S 上是 1）；`wq_b`、`wo_a`、`wo_b` 加 `disable_tp=True`；stage S 上不绑定 GEMM-RS，`wo_b` 也不再 reduce。
+- indexer 用到的 `topk_indices_buffer` 和 `candidate_block_buffer` 按本地 token 索引。stage 0 → 1 之间如果需要 cache relay（现在 cut=20 时不需要），第一版直接报错。
+
+### 6.4 Engram（stage 0 上的第 1、14 层）
+
+- hash 仍然在整个 batch 上算（需要整 batch 的 SWA metadata 和 lookback），然后按 `row_idx_r` 取出本地那部分。
+- `Engram.embed` / `forward` 里"每个 rank 取 ceil(T/tp) 行"的等分逻辑，改成按本地索引取行。
+- cpu_offload 的 lookup 只查本地那部分 token，主机读取量变为 1/4，对 PP0 decode 的长尾可能有帮助。
+
+### 6.5 CUDA graph（决策点 2）
+
+本地形状由 L 决定，而 L 取决于每一步请求怎么分布在各 shard 上。
+
+| 方案 | 说明 | 代价 |
+|---|---|---|
+| A（建议） | stage S 的 FULL decode graph 按 (T, L) 一起作为 key 捕获，L 取 `ceil(T/R)` 到 T 之间的若干档 | graph 数量和显存约增加 2–3 倍；要改 `cudagraph_utils.py` 的 dispatch key |
+| B | stage S 上 decode 只走 piecewise / breakable graph | decode 的 CPU 开销增加，会抵消收益 |
+
+## 7. 测试计划
+
+- CPU：shard 分配、空闲块计数、抢占只在同 shard 内选、prefix 命中按 shard、按索引选子 batch、L 的计算、全局 id 和本地 id 的换算，都能写单元测试；另外加一个"开关关闭时调度结果与现在完全一致"的回归测试。
+- GPU（由你执行）：
+  1. 不开开关：greedy 输出和现在逐 token 一致；
+  2. 开开关：logprobs 对比 + gsm8k；
+  3. 性能：PP0 prefill 的 span 和 comm、decode TPOT、KV 容量。
+
+## 8. 工作量和风险
+
+| 部分 | 估计行数 | 风险 |
+|---|---|---|
+| 调度器和 KV（第 5 节） | 800–1200 | 高：改的是核心调度路径；prefix cache 的语义要保持正确 |
+| worker block table（6.1） | 150 | 中 |
+| 模型侧（6.2–6.4） | 800–1000 | 中：索引选行和补齐要保证各 rank 完全一致，否则集合通信会卡死 |
+| CUDA graph（6.5 方案 A） | 200 | 中 |
+| 测试 | 600+ | — |
+
+- **显存**：stage 0 每张卡上 attention 权重变成 4 倍，KV 可用的显存会减少。请提供 PP0 启动日志里的 `Model loading took … GiB`，用来估算。
+- **负载均衡**：请求固定在一个 shard 上，长 prompt 集中到某个 shard 时，其它 rank 要等它。
+- **维护**：和上游合并时，第 5 节那些核心文件容易冲突。
+
+## 9. 待确认
+
+1. S = stage 0？
+2. CUDA graph 用方案 A（会改 `cudagraph_utils.py`）？
+3. 同意修改第 5 节和 6.1 列出的核心文件？
+4. PP0 每张卡的权重显存是多少？
+5. 第一版是否可以不支持 prefix caching（开开关时强制关闭），先把机制跑通，之后再加？
