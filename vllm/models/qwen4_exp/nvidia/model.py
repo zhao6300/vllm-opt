@@ -89,6 +89,7 @@ from vllm.utils.torch_utils import aux_stream, current_stream
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import MambaSpec
 
+from ..common.aux_hidden_state import resolve_aux_hidden_state_source
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
 from .hyperconnection import (
     BlockOutput,
@@ -588,13 +589,9 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
         draft_hf_cfg = getattr(
             getattr(spec_config, "draft_model_config", None), "hf_config", None
         )
-        aux_source = getattr(draft_hf_cfg, "aux_hidden_state", "hc_mean") or "hc_mean"
-        if aux_source not in ("hc_mean", "block_input"):
-            raise ValueError(
-                f"Unsupported Qwen4Exp aux_hidden_state source: {aux_source!r}. "
-                "Expected 'hc_mean' or 'block_input'."
-            )
-        self._aux_hidden_state_source = aux_source
+        self._aux_hidden_state_source = resolve_aux_hidden_state_source(
+            getattr(spec_config, "method", None), draft_hf_cfg
+        )
         # MTP HC multi-stream outputs: when speculative method=="mtp" and the
         # model uses HC with hc_count>1, retain the pre-final-mixer multi-stream
         # hidden state [T, hc_count*H] so the MTP drafter can feed a real

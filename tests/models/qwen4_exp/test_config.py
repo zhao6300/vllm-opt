@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
+from transformers import PretrainedConfig, Qwen4ExpConfig, Qwen4ExpTextConfig
 
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig
 from vllm.config.speculative import SpeculativeConfig
@@ -22,6 +22,9 @@ from vllm.model_executor.models.config import (
 )
 from vllm.models.qwen4_exp.amd.model_state import (
     Qwen4ExpModelState as AmdQwen4ExpModelState,
+)
+from vllm.models.qwen4_exp.common.aux_hidden_state import (
+    resolve_aux_hidden_state_source,
 )
 from vllm.models.qwen4_exp.nvidia.model import (
     Qwen4ExpForCausalLM,
@@ -493,6 +496,30 @@ def test_qwen4_exp_model_state_pads_replayed_request_range(state_cls) -> None:
         model_state.ple_query_start_loc[:3], torch.tensor([0, 2, 5], dtype=torch.int32)
     )
     assert torch.all(model_state.ple_query_start_loc[3:] >= 5)
+
+
+@pytest.mark.parametrize(
+    ("method", "draft_field", "expected"),
+    [
+        ("dflash", None, "block_input"),
+        ("dspark", None, "hc_mean"),
+        ("mtp", None, "hc_mean"),
+        ("dflash", "hc_mean", "hc_mean"),
+        ("dspark", "block_input", "block_input"),
+    ],
+)
+def test_qwen4_exp_aux_hidden_state_source(method, draft_field, expected) -> None:
+    """A draft config's `aux_hidden_state` wins; DFlash reads `block_input`."""
+    draft = PretrainedConfig()
+    if draft_field is not None:
+        draft.aux_hidden_state = draft_field
+    assert resolve_aux_hidden_state_source(method, draft) == expected
+
+
+def test_qwen4_exp_aux_hidden_state_source_rejects_unknown() -> None:
+    draft = PretrainedConfig(aux_hidden_state="mean")
+    with pytest.raises(ValueError, match="aux_hidden_state"):
+        resolve_aux_hidden_state_source("dflash", draft)
 
 
 @pytest.mark.parametrize("method", ["dspark", "dflash", "dflash2"])
