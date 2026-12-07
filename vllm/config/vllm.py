@@ -3564,6 +3564,11 @@ class VllmConfig:
                 "elastic EP scale-up skips warmup and reuses the profiled KV "
                 "cache size, so no measurement would size the cache"
             )
+        elif self.parallel_config.attention_dp_pp_ranks:
+            unsupported = (
+                "attention_dp_pp_ranks gives its stages' workers a fraction of "
+                "the scheduler's blocks, which the post-warmup resize does not scale"
+            )
         elif KVCacheAccess.LEGACY_IPC in kv_cache_access:
             unsupported = (
                 "a KV connector (e.g. LMCacheMPConnector) shares the KV cache "
