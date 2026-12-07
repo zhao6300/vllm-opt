@@ -2568,23 +2568,33 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self.sampler, input_batch.idx_mapping
                 )
             self.step_timing.drafter_start()
+            view = self.model_state.draft_view(
+                input_batch,
+                spec_hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                dp_sync_state,
+                self.block_tables,
+            )
             with self.draft_context(), pp_step_span("draft"):
                 draft_tokens = self.speculator.propose(
-                    input_batch,
+                    view.input_batch,
                     attn_metadata,
                     slot_mappings_by_layer,
-                    spec_hidden_states,
-                    aux_hidden_states,
-                    num_sampled,
-                    num_rejected,
+                    view.hidden_states,
+                    view.aux_hidden_states,
+                    view.num_sampled,
+                    view.num_rejected,
                     self.req_states.last_sampled_tokens,
                     self.req_states.next_prefill_tokens,
                     self.sampler.sampling_states.temperature.gpu,
                     self.sampler.sampling_states.seeds.gpu,
                     num_speculative_tokens=num_spec_tokens,
-                    dp_sync_state=dp_sync_state,
+                    dp_sync_state=view.dp_sync_state,
                     mm_inputs=mm_inputs,
                 )
+                draft_tokens = view.gather(draft_tokens)
             self.step_timing.drafter_end()
             if self.pcp_manager is not None:
                 self.pcp_manager.sync_drafts(

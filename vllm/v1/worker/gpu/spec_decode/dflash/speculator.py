@@ -126,6 +126,11 @@ class DFlashSpeculator(DraftModelSpeculator):
 
         self.query_cudagraph_manager: DFlashCudaGraphManager | None = None
         self.draft_kv_cache_group_id: int = -1
+        # Whether eager draft steps sample their padded request count, as FULL
+        # graphs do: under the target's stage attention DP every TP rank drafts
+        # its own requests, padded alike, and the draft head's TP collectives
+        # need as many rows on every rank.
+        self.samples_padded_reqs = False
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
@@ -265,6 +270,9 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     def load_model(self, target_model: nn.Module) -> None:
         super().load_model(target_model)
+        self.samples_padded_reqs = (
+            getattr(target_model, "attention_dp", None) is not None
+        )
         if self.dcp_size == 1:
             return
         # The default draft DCP is resolved from config; catch drafts whose built
@@ -698,7 +706,9 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.kv_cache_config,
             )
             self._generate_draft(
-                num_reqs,
+                num_tokens_padded // self.num_query_per_req
+                if self.samples_padded_reqs
+                else num_reqs,
                 num_tokens_padded,
                 draft_attn_metadata,
                 draft_slot_mappings_by_layer,

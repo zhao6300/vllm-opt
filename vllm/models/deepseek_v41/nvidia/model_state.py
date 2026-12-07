@@ -30,10 +30,14 @@ from vllm.v1.worker.gpu.attn_utils import build_slot_mappings_by_layer
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
-from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
+from vllm.v1.worker.gpu.model_states.interface import (
+    DraftView,
+    ModelSpecificAttnMetadata,
+)
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -357,8 +361,10 @@ class DeepseekV41ModelState(DefaultModelState):
                 vllm_config, layers.window
             )
         self.attention_dp: AttentionDP | None = getattr(model, "attention_dp", None)
-        # Attention DP: each live request's shard.
+        # Attention DP: each live request's shard, and the stage's whole batch
+        # of the step this rank attends a part of.
         self._attn_shards: dict[str, int] = {}
+        self._attn_dp_batch: InputBatch | None = None
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
@@ -385,6 +391,37 @@ class DeepseekV41ModelState(DefaultModelState):
             [self._attn_shards.get(req_id) for req_id in num_scheduled_tokens],
             list(num_scheduled_tokens.values()),
             num_tokens,
+        )
+
+    def draft_view(
+        self,
+        input_batch: InputBatch,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        dp_sync_state: DPSyncState | None,
+        block_tables: BlockTables,
+    ) -> DraftView:
+        view = None
+        if self.attention_dp is not None:
+            # The drafter's KV is sharded too: each rank drafts its requests.
+            view = self.attention_dp.draft_view(
+                input_batch.num_reqs,
+                hidden_states,
+                aux_hidden_states,
+                num_sampled,
+                num_rejected,
+                block_tables.input_block_tables,
+            )
+        return view or super().draft_view(
+            input_batch,
+            hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            dp_sync_state,
+            block_tables,
         )
 
     def remove_request(self, req_id: str) -> None:
@@ -440,6 +477,7 @@ class DeepseekV41ModelState(DefaultModelState):
         if self.attention_dp is not None:
             # This rank attends its own requests only; the model gathers the
             # rest of the stage's rows back from the other ranks.
+            self._attn_dp_batch = input_batch
             input_batch, block_tables, slot_mappings = self.attention_dp.prepare(
                 input_batch,
                 [self._attn_shards.get(req_id) for req_id in input_batch.req_ids],
@@ -614,14 +652,13 @@ class DeepseekV41ModelState(DefaultModelState):
             return
 
         num_reqs = input_batch.num_reqs
-        prefilling = input_batch.is_prefilling_np[:num_reqs]
-        idx_mapping_np = input_batch.idx_mapping_np[:num_reqs]
-        query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
-        seq_lens = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
-        keeps_rows = self._keeps_rows_np[idx_mapping_np]
         pcp = input_batch.pcp
         num_padded: int | None = None
         if pcp is not None:
+            idx_mapping_np = input_batch.idx_mapping_np[:num_reqs]
+            query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+            seq_lens = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
+            keeps_rows = self._keeps_rows_np[idx_mapping_np]
             # Every trimmed request spans all ranks, so each rank can derive
             # the same global kept count from its local request segments.
             global_dropped_lens = np.where(
@@ -640,36 +677,26 @@ class DeepseekV41ModelState(DefaultModelState):
                 force_replay_batch or num_padded < input_batch.num_tokens_after_padding
             )
         else:
-            # A trimmed request holds no replay-layer window KV below its kept rows.
-            # A prefill keeps only rows in its prompt's tail, at least its last.
-            kv_floor = np.where(
-                ~keeps_rows & (query_lens > layers.window),
-                seq_lens - layers.window,
-                0,
+            kept_lens, kv_floor, trims, is_dummy = self._trim(
+                input_batch, capture_desc is None
             )
-            if self._skip_tail_min_remaining is not None:
-                tail_start = (
-                    input_batch.prefill_len_np[:num_reqs]
-                    - self._skip_tail_min_remaining
+            attention_dp = self.attention_dp
+            if (
+                attention_dp is not None
+                and attention_dp.plan is not None
+                and capture_desc is None
+            ):
+                # This rank holds its requests only: every rank decides on, and
+                # pads to, the trim of the stage's whole batch.
+                assert self._attn_dp_batch is not None
+                full_kept, full_floor, trims, _ = self._trim(self._attn_dp_batch)
+                kept_lens, num_padded = attention_dp.replay_rows(full_kept)
+                kv_floor = (
+                    np.zeros_like(kept_lens)
+                    if attention_dp.plan.standin
+                    else full_floor[attention_dp.plan.req_idx]
                 )
-                kv_floor = np.where(
-                    prefilling & ~keeps_rows,
-                    np.minimum(np.maximum(kv_floor, tail_start), seq_lens - 1),
-                    kv_floor,
-                )
-            kept_lens = np.where(
-                keeps_rows, query_lens, np.minimum(seq_lens - kv_floor, query_lens)
-            )
-            computed = input_batch.num_computed_prefill_tokens_np[:num_reqs]
-            floored = kv_floor > np.maximum(computed - layers.window + 1, 0)
-            # Idle DP batches have stale request slots and no context; keep one row.
-            is_dummy = not prefilling.any() and bool((seq_lens == query_lens).all())
-            if is_dummy and capture_desc is None:
-                kept_lens = np.zeros_like(kept_lens)
-                kept_lens[0] = 1
-            needs_replay_batch = force_replay_batch or bool(
-                ((kept_lens < query_lens) | floored)[prefilling].any()
-            )
+            needs_replay_batch = force_replay_batch or trims
         num_tokens = int(kept_lens.sum())
         if num_padded is None:
             num_padded = num_tokens
@@ -753,8 +780,51 @@ class DeepseekV41ModelState(DefaultModelState):
                 ),
             ),
             run_graph,
-            num_padded if self.pcp_size > 1 else None,
+            num_padded if self.pcp_size > 1 or self.attention_dp is not None else None,
         )
+
+    def _trim(
+        self, input_batch: InputBatch, trims_dummy: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+        """`(kept_lens, kv_floor, trims, is_dummy)` of `input_batch` without
+        PCP: each request's kept rows and lowest replay-layer window KV
+        position, whether a prefill is trimmed (or floored), and whether this
+        is a dummy batch, which keeps one row when `trims_dummy`."""
+        layers = self.decoder_replay_layers
+        assert layers is not None
+        num_reqs = input_batch.num_reqs
+        prefilling = input_batch.is_prefilling_np[:num_reqs]
+        query_lens = np.diff(input_batch.query_start_loc_np[: num_reqs + 1])
+        seq_lens = input_batch.seq_lens_cpu_upper_bound[:num_reqs].numpy()
+        keeps_rows = self._keeps_rows_np[input_batch.idx_mapping_np[:num_reqs]]
+        # A trimmed request holds no replay-layer window KV below its kept rows.
+        # A prefill keeps only rows in its prompt's tail, at least its last.
+        kv_floor = np.where(
+            ~keeps_rows & (query_lens > layers.window),
+            seq_lens - layers.window,
+            0,
+        )
+        if self._skip_tail_min_remaining is not None:
+            tail_start = (
+                input_batch.prefill_len_np[:num_reqs] - self._skip_tail_min_remaining
+            )
+            kv_floor = np.where(
+                prefilling & ~keeps_rows,
+                np.minimum(np.maximum(kv_floor, tail_start), seq_lens - 1),
+                kv_floor,
+            )
+        kept_lens = np.where(
+            keeps_rows, query_lens, np.minimum(seq_lens - kv_floor, query_lens)
+        )
+        computed = input_batch.num_computed_prefill_tokens_np[:num_reqs]
+        floored = kv_floor > np.maximum(computed - layers.window + 1, 0)
+        # Idle DP batches have stale request slots and no context; keep one row.
+        is_dummy = not prefilling.any() and bool((seq_lens == query_lens).all())
+        if is_dummy and trims_dummy:
+            kept_lens = np.zeros_like(kept_lens)
+            kept_lens[0] = 1
+        trims = bool(((kept_lens < query_lens) | floored)[prefilling].any())
+        return kept_lens, kv_floor, trims, is_dummy
 
     def capture_inner_cudagraphs(
         self,
@@ -837,8 +907,9 @@ class DeepseekV41ModelState(DefaultModelState):
         # the batch's bound.
         max_query_len = max(int(kept_lens.max()), input_batch.max_query_len or 0)
         is_padding = input_batch.is_padding
+        # Rows past the kept ones pad the batch to the ranks' common count.
+        self._kept_positions[num_tokens:num_padded].zero_()
         if self.pcp_size > 1:
-            self._kept_positions[num_tokens:num_padded].zero_()
             is_padding = torch.arange(num_padded, device=self.device) >= num_tokens
             kept_slot_mappings = get_pcp_group().all_gather(
                 kept_slot_mappings.contiguous(), dim=1

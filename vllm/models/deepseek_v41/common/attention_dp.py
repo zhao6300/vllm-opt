@@ -14,19 +14,31 @@ Eager steps pad to the largest shard. CUDA graph steps of `T` tokens hold
 `graph_local_len(T)` rows, so a graph's shapes depend on `T` alone; a step
 whose largest shard holds more takes a bigger graph (`cudagraph_num_tokens`).
 Every index the graphs read lives in a persistent buffer.
+
+On the last stage the speculator drafts each rank's requests alone, as on a
+DP rank (`draft_view`): its batch is the rank's sub-batch, padded to the
+largest shard's requests, and the drafts are gathered back to batch order.
 """
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
 import torch
 
 from vllm.config import CUDAGraphMode, VllmConfig
-from vllm.distributed import get_pp_group
+from vllm.distributed import (
+    get_pp_group,
+    get_tensor_model_parallel_rank,
+    tensor_model_parallel_all_gather,
+)
+from vllm.distributed.parallel_state import in_single_pp_stage
 from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.buffer_utils import UvaBufferPool
+from vllm.v1.worker.gpu.dp_utils import DPSyncState
 from vllm.v1.worker.gpu.input_batch import InputBatch
+from vllm.v1.worker.gpu.model_states.interface import DraftView
 
 # A graph step holds this many times a balanced shard's rows (numerator,
 # denominator): headroom for uneven shards against MoE rows of padding.
@@ -34,8 +46,26 @@ GRAPH_SLACK = (5, 4)
 
 
 def is_attention_dp_stage(vllm_config: VllmConfig) -> bool:
-    ranks = vllm_config.parallel_config.attention_dp_pp_ranks
-    return bool(ranks) and get_pp_group().rank_in_group in ranks
+    parallel_config = vllm_config.parallel_config
+    ranks = parallel_config.attention_dp_pp_ranks
+    if not ranks:
+        return False
+    # The drafter is built and run in single_pp_stage() on the last stage.
+    if in_single_pp_stage():
+        return parallel_config.pipeline_parallel_size - 1 in ranks
+    return get_pp_group().rank_in_group in ranks
+
+
+def gather_rows(
+    x: torch.Tensor, compute: Callable[[torch.Tensor], torch.Tensor]
+) -> torch.Tensor:
+    """`compute(x)` for an op whose TP ranks must see the same rows (a
+    vocab-parallel embedding or head): every rank's `x`, all of one row count,
+    is gathered, computed on, and this rank's rows of the result returned."""
+    rows = x.shape[0]
+    out = compute(tensor_model_parallel_all_gather(x, 0))
+    start = get_tensor_model_parallel_rank() * rows
+    return out[start : start + rows]
 
 
 def graph_local_len(num_tokens: int, tp_size: int, unit: int = 1) -> int:
@@ -135,9 +165,36 @@ def plan_rows(
     return row_idx, inv_idx, num_local
 
 
+def plan_requests(shards: np.ndarray, tp_size: int) -> tuple[np.ndarray, int]:
+    """`(req_inv, max_local_reqs)` of a batch whose request i belongs to shard
+    `shards[i]`: each request's index into the rank-major all-gather of every
+    rank's requests, each rank's padded to `max_local_reqs`."""
+    counts = np.bincount(shards, minlength=tp_size)
+    max_local_reqs = max(int(counts.max()), 1)
+    order = np.argsort(shards, kind="stable")
+    pos = np.empty(shards.size, dtype=np.int64)
+    pos[order] = np.arange(shards.size) - np.repeat(np.cumsum(counts) - counts, counts)
+    return shards * max_local_reqs + pos, max_local_reqs
+
+
+@dataclass
+class StepPlan:
+    """The requests of the batch `AttentionDP.prepare` planned last."""
+
+    # [num_reqs] each batch request's shard.
+    shards: np.ndarray
+    # The batch requests this rank attends; a stand-in (row 0) when it has none.
+    req_idx: np.ndarray
+    standin: bool
+    # The largest shard's requests.
+    max_local_reqs: int
+    sub_batch: InputBatch
+
+
 class AttentionDP:
     """Plans each forward of an attention-DP stage: the model state's plan for
-    the coming eager forward (`next_step`) and the running forward's (`step`)."""
+    the coming eager forward (`next_step`) and the running forward's (`step`),
+    and the requests of the batch last planned (`plan`)."""
 
     def __init__(
         self,
@@ -151,6 +208,8 @@ class AttentionDP:
         self.compilation_config = vllm_config.compilation_config
         self.next_step: AttnDPStep | None = None
         self.step: AttnDPStep | None = None
+        # None for dummy batches, which run alike on every rank.
+        self.plan: StepPlan | None = None
 
         max_reqs = vllm_config.scheduler_config.max_num_seqs
         max_tokens = max(
@@ -170,11 +229,14 @@ class AttentionDP:
         self._input_ids = buffer(max_tokens, torch.int32)
         self._is_padding = buffer(max_tokens, torch.bool)
         self._req_idx = buffer(max_reqs, torch.int64)
+        self._req_inv = buffer(max_reqs, torch.int64)
+        self._num_sampled = torch.ones(1, dtype=torch.int32, device=device)
+        self._num_rejected = torch.zeros(1, dtype=torch.int32, device=device)
         self._idx_mapping = buffer(max_reqs, torch.int64)
         self._seq_lens = buffer(max_reqs, torch.int32)
         self._query_start_loc = buffer(max_reqs + 1, torch.int32)
         self._block_tables: list[torch.Tensor] = []
-        self._index_staging = UvaBufferPool(2 * max_tokens + max_reqs, torch.int64)
+        self._index_staging = UvaBufferPool(2 * max_tokens + 2 * max_reqs, torch.int64)
         self._query_start_loc_staging = UvaBufferPool(max_reqs + 1, torch.int32)
         self._seq_lens_staging = UvaBufferPool(max_reqs, torch.int32)
 
@@ -247,6 +309,7 @@ class AttentionDP:
         in_graph = cudagraph_mode != CUDAGraphMode.NONE or (
             is_dummy and num_tokens <= self.graph_max_tokens
         )
+        self.plan = None
         if is_dummy and not in_graph:
             self.next_step = self._replicated(num_tokens, query_start_loc)
             return input_batch, block_tables, slot_mappings
@@ -259,6 +322,8 @@ class AttentionDP:
         )
 
         seq_lens: np.ndarray | None = None
+        req_inv = np.zeros(0, dtype=np.int64)
+        max_local_reqs = 0
         if is_dummy:
             # A graph capture: every rank holds the graph's rows, spread over
             # as many requests as the step it replays.
@@ -281,7 +346,9 @@ class AttentionDP:
                 self.tp_rank,
                 local_len,
             )
-            req_idx = np.flatnonzero(np.array(shards) == self.tp_rank)
+            shards_np = np.array(shards)
+            req_idx = np.flatnonzero(shards_np == self.tp_rank)
+            req_inv, max_local_reqs = plan_requests(shards_np, self.tp_size)
             query_lens = all_query_lens[req_idx]
             if req_idx.size == 0:
                 req_idx = np.zeros(1, np.int64)
@@ -294,7 +361,7 @@ class AttentionDP:
         local_len = row_idx.size
 
         staged = self._index_staging.copy_to_uva(
-            np.concatenate([row_idx, inv_idx, req_idx])
+            np.concatenate([row_idx, inv_idx, req_idx, req_inv])
         )
         rows = self._row_idx[:local_len]
         rows.copy_(staged[:local_len], non_blocking=True)
@@ -303,7 +370,9 @@ class AttentionDP:
         )
         num_sub_reqs = req_idx.size
         sub_req_idx = self._req_idx[:num_sub_reqs]
-        sub_req_idx.copy_(staged[local_len + num_tokens :], non_blocking=True)
+        req_end = local_len + num_tokens + num_sub_reqs
+        sub_req_idx.copy_(staged[local_len + num_tokens : req_end], non_blocking=True)
+        self._req_inv[: req_inv.size].copy_(staged[req_end:], non_blocking=True)
         local_padding = self._local_padding[:local_len]
         torch.ge(self._arange[:local_len], num_local, out=local_padding)
         step = AttnDPStep(
@@ -358,11 +427,89 @@ class AttentionDP:
             local_len,
             standin=seq_lens is not None and not is_dummy,
         )
+        if not is_dummy:
+            self.plan = StepPlan(
+                shards_np,
+                req_idx,
+                seq_lens is not None,
+                max_local_reqs,
+                sub_batch,
+            )
         return (
             sub_batch,
             tuple(buf[:num_padded_reqs] for buf in self._block_tables),
             slot_mappings[:, :local_len],
         )
+
+    def draft_view(
+        self,
+        num_reqs: int,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        input_block_tables: Sequence[torch.Tensor],
+    ) -> DraftView | None:
+        """The speculator's inputs for this rank's requests of the planned batch
+        of `num_reqs` requests, as on a DP rank: its sub-batch, the target's
+        hidden state rows of its tokens, and its requests' counts. Its block
+        tables are copied into `input_block_tables`, where the speculator reads
+        them. None for a batch not planned (dummy batches), which every rank
+        drafts alike.
+
+        A rank without requests drafts its stand-in, which writes no KV (its
+        block table row is the null block's) and whose drafts are dropped."""
+        plan = self.plan
+        if plan is None or plan.shards.size != num_reqs:
+            return None
+        sub = plan.sub_batch
+        rows = self._row_idx[: sub.num_tokens_after_padding]
+        num_local = 0 if plan.standin else plan.req_idx.size
+        if plan.standin:
+            num_sampled, num_rejected = self._num_sampled, self._num_rejected
+        else:
+            req_idx = self._req_idx[:num_local]
+            num_sampled = num_sampled.index_select(0, req_idx)
+            num_rejected = num_rejected.index_select(0, req_idx)
+        for dst, src in zip(input_block_tables, self._block_tables):
+            dst[: sub.num_reqs].copy_(src[: sub.num_reqs])
+        max_local_reqs = plan.max_local_reqs
+        req_inv = self._req_inv[:num_reqs]
+
+        def gather(drafts: torch.Tensor) -> torch.Tensor:
+            local = drafts.new_full((max_local_reqs, *drafts.shape[1:]), -1)
+            local[:num_local].copy_(drafts[:num_local])
+            return tensor_model_parallel_all_gather(local, 0).index_select(0, req_inv)
+
+        return DraftView(
+            sub,
+            hidden_states.index_select(0, rows),
+            None
+            if aux_hidden_states is None
+            else [x.index_select(0, rows) for x in aux_hidden_states],
+            num_sampled,
+            num_rejected,
+            DPSyncState(
+                num_tokens_across_dp=torch.tensor([max_local_reqs], dtype=torch.int32),
+                uniform_token_count=None,
+                max_query_len=None,
+                eager=False,
+                num_reqs=max_local_reqs,
+            ),
+            gather,
+        )
+
+    def replay_rows(self, kept_lens: np.ndarray) -> tuple[np.ndarray, int]:
+        """This rank's entries of the planned batch's per-request `kept_lens`
+        (the stand-in keeps its rows), and the rows every rank's replay batch
+        pads to: the largest shard's."""
+        plan = self.plan
+        assert plan is not None
+        per_shard = np.bincount(plan.shards, weights=kept_lens, minlength=self.tp_size)
+        num_padded = max(int(per_shard.max()), 1)
+        if plan.standin:
+            return plan.sub_batch.num_scheduled_tokens.copy(), num_padded
+        return kept_lens[plan.req_idx], num_padded
 
     def _sub_batch(
         self,

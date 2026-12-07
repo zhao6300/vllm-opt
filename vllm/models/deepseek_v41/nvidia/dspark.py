@@ -57,6 +57,7 @@ from vllm.models.deepseek_v4.common.spec_decode import (
     duplicate_context_wkv_weights,
 )
 
+from ..common.attention_dp import gather_rows, is_attention_dp_stage
 from ..common.mm_preprocess import IMAGE_SENTINEL_BASE_ID
 from .model import (
     DeepseekV4DecoderLayer,
@@ -110,6 +111,11 @@ class DSparkDeepseekV4Model(nn.Module):
         self.target_layer_ids = tuple(config.dspark_target_layer_ids)
         self.use_mega_gate = _use_mega_gate(vllm_config)
         self.use_sequence_parallel = _use_sequence_parallel(vllm_config)
+        # On an attention-DP last stage each rank drafts its own requests (see
+        # attention_dp.py): its rows are its own and every rank holds as many;
+        # only the vocab-parallel embedding and head see every rank's rows.
+        self.attention_dp = is_attention_dp_stage(vllm_config)
+        self.shards_rows = self.use_sequence_parallel and not self.attention_dp
 
         self.num_dspark_layers = (
             getattr(config, "n_mtp_layers", None)
@@ -143,9 +149,7 @@ class DSparkDeepseekV4Model(nn.Module):
         current_vllm_config = get_current_vllm_config()
         # The target model already holds the GEMM-RS workspace (same hidden
         # size, same TP group); this only re-checks and binds the draft layers.
-        run_gemm_rs = maybe_init_gemm_rs(
-            current_vllm_config, self.use_sequence_parallel
-        )
+        run_gemm_rs = maybe_init_gemm_rs(current_vllm_config, self.shards_rows)
         # SM80 and SM90 compute the draft layers' mHC coefficients on a side
         # stream too, as the target's.
         mhc_stream = (
@@ -211,6 +215,11 @@ class DSparkDeepseekV4Model(nn.Module):
             )
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self.attention_dp:
+            return gather_rows(input_ids, self._embed_input_ids)
+        return self._embed_input_ids(input_ids)
+
+    def _embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
         # The target's embedding leaves the shards' sum to its caller on SM80.
         if not self.embed_tokens.reduce_results:
@@ -268,7 +277,7 @@ class DSparkDeepseekV4Model(nn.Module):
         if inputs_embeds is None:
             inputs_embeds = self.embed_input_ids(input_ids)
         full_num_tokens = positions.shape[0]
-        if self.use_sequence_parallel:
+        if self.shards_rows:
             if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
                 forward_context = get_forward_context()
                 forward_context.is_padding = sp_padding_mask(
@@ -307,7 +316,7 @@ class DSparkDeepseekV4Model(nn.Module):
         if self.fuse_mhc_all_reduce:
             hidden_states = boundary_all_reduce(hidden_states)
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
-        if self.use_sequence_parallel:
+        if self.shards_rows:
             hidden_states = sp_all_gather(hidden_states)[:full_num_tokens]
             pre_mix = sp_all_gather(pre_mix)[:full_num_tokens]
         # Collapse the hc copies with the pre-mix from the last layer's FFN
@@ -499,6 +508,11 @@ class DSparkDeepseekV4ForCausalLM(nn.Module, DeepseekV4MixtureOfExperts):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Base logits U_k = lm_head(norm(head_hidden))."""
+        if self.model.attention_dp:
+            return gather_rows(hidden_states, self._compute_logits)
+        return self._compute_logits(hidden_states)
+
+    def _compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.logits_processor(self.lm_head, self.model.norm(hidden_states))
 
     def compute_draft_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:

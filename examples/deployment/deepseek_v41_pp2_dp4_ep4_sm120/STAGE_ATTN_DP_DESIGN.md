@@ -180,3 +180,18 @@ stage 0, rank r:
   - stage S 上没有 decoder SWA bounded replay（SP 路径本来就不支持）；
   - 不支持 adaptive verification、specialized decode、MegaMoE、跨 stage 的 cache 共享 / relay、LoRA、KV transfer、HiSparse。
 - stage S 的 attention 用全部 head（SM120 上是 FlashInfer 的 head 数特化）；FlashInfer 没有这个特化时启动会直接报错。
+
+### stage 1（最后一个 stage）上的 attention DP（`--attention-dp-pp-ranks 1`）
+
+目标布局：stage 0 是 TP4，stage 1 是 attention DP4 + EP4。和 stage 0 共用同一套机制，多了三件事：
+
+- **出 stage：** target 的 hidden states 在 final norm 之后按 `inv_idx` 还原成整个 batch，logits 和采样看到的仍是完整 batch。DSpark 要用的 aux hidden states（第 37–39 层）在 replay 路径里先留在本 rank 的行上，回到 stage 的行之后再还原（`gather_aux=False`，然后对 `late_aux` 做 `_sp_gather`）。
+- **SWA bounded replay：** 第 20 层之后仍只算每个请求最后 128 行（或 1 行）。每个 rank 只取自己请求的保留行；"这一步要不要裁剪"和补齐后的行数都在整个 stage batch 上算（`DeepseekV41ModelState._trim` + `AttentionDP.replay_rows`），各 rank 一致，不需要通信。replay batch 用现有的 `num_padded` 补齐，replay 层里 MoE 的 all-gather / reduce-scatter 行数相同。
+- **DSpark drafter：每个 rank 一份，像 DP rank 一样只为自己的请求出草稿。**
+  - runner 调 `propose` 前通过 `ModelState.draft_view` 拿到本 rank 的视图：target 的子 batch、本 rank token 对应的 hidden states / aux 行、本 rank 请求的 `num_sampled` / `num_rejected`；子 batch 的 block table 拷进 speculator 读的 `input_block_tables`。
+  - 各 rank 的 draft 请求数补齐到最大 shard 的请求数（用 `DPSyncState(num_reqs=M)`，和 DP 的补齐一样）；eager 步也按补齐后的请求数采样（`samples_padded_reqs`），FULL graph 本来就是。
+  - drafter 的 attention（全部 head）、dense、shared expert、draft KV 都只算 / 只存本 rank 的请求；draft 层的 MoE 专家 EP4。
+  - drafter 的 embedding 和 lm_head 是 TP 切词表的（lm_head 与 target 共用）：进去前 all-gather 4 个 rank 的行，算完取回本 rank 的行（`gather_rows`，方案 b）。Markov head 是复制的，不受影响。
+  - 草稿 token 最后 all-gather 一次，按 `req_inv` 还原成 batch 顺序。
+  - 没有请求的 rank 用替身请求参与：它的 block table 行是 null block，DFlash 的 kernel 不会往 null block 写 KV；它的草稿被丢掉。
+- **限制（启动时检查）：** 最后一个 stage 开 attention DP 时，speculator 只能是 DSpark，草稿采样为 greedy，不支持 `dspark_draft_topk`、watermark、batch-sharded sampling；其它限制同前。

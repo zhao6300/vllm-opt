@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""`attention_dp_pp_ranks` takes only layouts it can run: a non-last pipeline
-stage of an expert-parallel TP group on one DP rank, with the all-gather /
+"""`attention_dp_pp_ranks` takes only layouts it can run: pipeline stages of
+an expert-parallel TP group on one DP rank, with the all-gather /
 reduce-scatter MoE, which it then lets run on token-sharded input."""
 
 from types import SimpleNamespace
@@ -35,8 +35,9 @@ def test_default_is_off():
     assert not config.enable_sequence_parallel_moe
 
 
-def test_valid_layout_enables_sequence_parallel_moe():
-    config = _parallel_config()
+@pytest.mark.parametrize("stages", [[0], [1], [0, 1]])
+def test_valid_layout_enables_sequence_parallel_moe(stages):
+    config = _parallel_config(attention_dp_pp_ranks=stages)
     assert config.enable_sequence_parallel_moe
     assert config.use_sequence_parallel_moe
 
@@ -44,7 +45,7 @@ def test_valid_layout_enables_sequence_parallel_moe():
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
-        (dict(attention_dp_pp_ranks=[1]), "not the last"),
+        (dict(attention_dp_pp_ranks=[2]), "stages in 0..1"),
         (dict(attention_dp_pp_ranks=[0, 0]), "duplicate"),
         (dict(tensor_parallel_size=1), "tensor parallelism"),
         (dict(enable_expert_parallel=False), "expert-parallel"),

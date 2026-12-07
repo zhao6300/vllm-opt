@@ -1472,10 +1472,7 @@ class ParallelConfig:
             reason
             for reason, applies in (
                 ("duplicate stages", len(set(ranks)) != len(ranks)),
-                (
-                    f"stages in 0..{last - 1} (not the last, sampling stage)",
-                    any(not 0 <= r < last for r in ranks),
-                ),
+                (f"stages in 0..{last}", any(not 0 <= r <= last for r in ranks)),
                 ("tensor parallelism of at least 2", self.tensor_parallel_size < 2),
                 ("--enable-expert-parallel", not self.enable_expert_parallel),
                 ("one DP rank", self.data_parallel_size != 1),

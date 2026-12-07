@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from abc import ABC, abstractmethod
-from typing import Any, ClassVar, cast
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 import torch
 import torch.nn as nn
@@ -24,6 +26,9 @@ from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.dp_utils import DPSyncState
+
 
 class ModelSpecificAttnMetadata:
     """Base class for model-specific attention metadata."""
@@ -37,6 +42,20 @@ class ModelSpecificAttnMetadata:
         self, attn_metadata_builder: Any, num_reqs: int
     ) -> dict[str, Any]:
         return {}
+
+
+@dataclass
+class DraftView:
+    """The speculator's inputs for a step (see `ModelState.draft_view`), and the
+    map of its drafts back to the step's batch."""
+
+    input_batch: InputBatch
+    hidden_states: torch.Tensor
+    aux_hidden_states: list[torch.Tensor] | None
+    num_sampled: torch.Tensor
+    num_rejected: torch.Tensor
+    dp_sync_state: "DPSyncState | None"
+    gather: Callable[[torch.Tensor], torch.Tensor] = lambda drafts: drafts
 
 
 class ModelState(ABC):
@@ -163,6 +182,28 @@ class ModelState(ABC):
         `ALWAYS` imposes no extra constraint on the runner's cudagraph mode.
         """
         return AttentionCGSupport.ALWAYS, None
+
+    def draft_view(
+        self,
+        input_batch: InputBatch,
+        hidden_states: torch.Tensor,
+        aux_hidden_states: list[torch.Tensor] | None,
+        num_sampled: torch.Tensor,
+        num_rejected: torch.Tensor,
+        dp_sync_state: "DPSyncState | None",
+        block_tables: BlockTables,
+    ) -> DraftView:
+        """What the speculator drafts this step's batch with: by default the
+        batch itself. A model whose ranks each draft a part of the batch returns
+        that part, and how to gather its drafts back to batch order."""
+        return DraftView(
+            input_batch,
+            hidden_states,
+            aux_hidden_states,
+            num_sampled,
+            num_rejected,
+            dp_sync_state,
+        )
 
     def get_cudagraph_num_tokens(
         self, num_scheduled_tokens: dict[str, int], num_tokens: int

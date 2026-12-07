@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Stage attention DP row planning: each rank keeps only its requests' rows,
-the all-gather of every rank's rows maps back to the batch order, and CUDA
-graph steps hold a row count that depends on the token count alone."""
+the all-gather of every rank's rows maps back to the batch order, CUDA graph
+steps hold a row count that depends on the token count alone, and on the last
+stage each rank drafts its own requests and pads its replay batch like the
+others."""
 
 import numpy as np
 import pytest
@@ -14,6 +16,7 @@ from vllm.models.deepseek_v41.common.attention_dp import (
     cudagraph_num_tokens,
     graph_local_len,
     graph_num_tokens,
+    plan_requests,
     plan_rows,
 )
 from vllm.platforms import current_platform
@@ -306,3 +309,91 @@ def test_unplanned_forward_runs_replicated():
     step = _attention_dp(1).begin(5)
     assert step.row_idx.tolist() == list(range(5))
     assert step.query_start_loc is None
+
+
+@pytest.mark.parametrize("shards", [[1, 0, 1, 3, 0, 1], [2], [0, 0, 0]])
+def test_gathered_drafts_rebuild_the_batch(shards):
+    """Each rank drafts its requests in batch order, padded to the largest
+    shard's count; the rank-major gather indexed by req_inv is batch order."""
+    shards_np = np.array(shards)
+    req_inv, max_local_reqs = plan_requests(shards_np, TP)
+    assert max_local_reqs == np.bincount(shards_np, minlength=TP).max()
+    gathered = np.full(TP * max_local_reqs, -1)
+    for rank in range(TP):
+        local = np.flatnonzero(shards_np == rank)
+        start = rank * max_local_reqs
+        gathered[start : start + local.size] = local
+    assert np.array_equal(gathered[req_inv], np.arange(len(shards)))
+
+
+def _plan_eager(tp_rank: int, shards: list[int], query_lens: list[int]):
+    attention_dp = _attention_dp(tp_rank, CUDAGraphMode.NONE)
+    batch = _batch(query_lens)
+    num_reqs, num_tokens = len(query_lens), sum(query_lens)
+    sub, _, _ = attention_dp.prepare(
+        batch, shards, _tables(num_reqs), _slots(num_tokens), PAD, CUDAGraphMode.NONE
+    )
+    return attention_dp, batch, sub
+
+
+@requires_cuda
+def test_replay_batch_pads_to_the_largest_shard():
+    """Every rank's replay layers run as many rows (the MoE gathers across
+    ranks), and each keeps its own requests' kept rows."""
+    # Kept rows of the whole batch: decodes keep 1, prefills their window (8).
+    kept_full = np.array([1, 1, 8, 8, 1])
+    attention_dp, _, _ = _plan_eager(0, [1, 0, 1, 0, 1], [1, 1, 30, 20, 1])
+    kept_lens, num_padded = attention_dp.replay_rows(kept_full)
+    assert kept_lens.tolist() == [1, 8]
+    # Shard 1 keeps 1 + 8 + 1 rows.
+    assert num_padded == 10
+    standin_dp, _, _ = _plan_eager(2, [1, 0, 1, 0, 1], [1, 1, 30, 20, 1])
+    kept_lens, num_padded = standin_dp.replay_rows(kept_full)
+    # A rank without requests replays its stand-in's padding row.
+    assert kept_lens.tolist() == [1]
+    assert num_padded == 10
+
+
+@requires_cuda
+def test_draft_view_holds_this_ranks_requests():
+    attention_dp, batch, sub = _plan_eager(1, [1, 0, 1, 0], [1, 1, 5, 3])
+    hidden = torch.arange(10, device="cuda").view(10, 1).float()
+    block_tables = (torch.zeros(4, 1, dtype=torch.int32, device="cuda"),)
+
+    view = attention_dp.draft_view(
+        4,
+        hidden,
+        [hidden + 100],
+        torch.tensor([1, 2, 3, 4], device="cuda"),
+        torch.tensor([0, 0, 1, 2], device="cuda"),
+        block_tables,
+    )
+
+    assert view is not None and view.input_batch is sub
+    # Rank 1 owns requests 0 and 2: batch rows 0 and 2-6, padded to rank 0's 4+.
+    rows = [0, 2, 3, 4, 5, 6]
+    assert view.hidden_states[:6, 0].tolist() == rows
+    assert view.aux_hidden_states is not None
+    assert view.aux_hidden_states[0][:6, 0].tolist() == [100 + r for r in rows]
+    assert view.num_sampled.tolist() == [1, 3]
+    assert view.num_rejected.tolist() == [0, 1]
+    # Every rank drafts as many requests: the largest shard's.
+    assert view.dp_sync_state.num_reqs == 2
+    # The speculator reads the requests' block tables in sub-batch order.
+    assert block_tables[0][:2, 0].tolist() == [1, 3]
+    # A dummy batch, not planned, drafts as is.
+    assert attention_dp.draft_view(5, hidden, None, hidden, hidden, ()) is None
+
+
+@requires_cuda
+def test_draft_view_of_a_rank_without_requests_is_a_stand_in():
+    attention_dp, _, sub = _plan_eager(3, [1, 0, 1, 0], [1, 1, 5, 3])
+    hidden = torch.zeros(10, 1, device="cuda")
+    counts = torch.tensor([4, 4, 4, 4], device="cuda")
+
+    view = attention_dp.draft_view(4, hidden, None, counts, counts, ())
+
+    assert view is not None and view.input_batch.num_reqs == 1
+    # One sampled token and none rejected: its context stays in its rows.
+    assert view.num_sampled.tolist() == [1]
+    assert view.num_rejected.tolist() == [0]

@@ -366,9 +366,31 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
 def _check_attention_dp(vllm_config: VllmConfig, shares_pipeline_caches: bool) -> None:
     """Reject what `attention_dp_pp_ranks` cannot run with yet."""
     spec = vllm_config.speculative_config
+    parallel_config = vllm_config.parallel_config
+    # The speculator on the last stage then drafts each rank's requests alone.
+    drafts_per_rank = (
+        parallel_config.pipeline_parallel_size - 1
+        in parallel_config.attention_dp_pp_ranks
+    )
     blockers = [
         reason
         for reason, applies in (
+            (
+                (
+                    "DSpark as the speculator, with greedy drafts, no draft "
+                    "top-k, watermarking or batch-sharded sampling, on an "
+                    "attention-DP last stage"
+                ),
+                spec is not None
+                and drafts_per_rank
+                and (
+                    spec.method != "dspark"
+                    or spec.draft_sample_method != "greedy"
+                    or spec.dspark_draft_topk is not None
+                    or vllm_config.watermark_config is not None
+                    or bool(parallel_config.enable_batch_sharded_sampling)
+                ),
+            ),
             (
                 "no adaptive verification",
                 spec is not None and spec.enable_adaptive_verification,
@@ -886,7 +908,7 @@ class DeepseekV4DecoderLayer(nn.Module):
         """Write the KV `forward` would for the replay layers' inputs, skipping
         the rest of the layer; the replay batch then reruns its rows."""
         # The replay batch rules out Engram and sequence parallel here.
-        assert self.engram is None and not self.use_sequence_parallel
+        assert self.engram is None and not self.sp_attention
         *_, x, _, _ = mhc_shifted_post_pre(
             x,
             residual,
@@ -1584,6 +1606,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 res_mix,
                 residual,
             )
+            if self.use_sequence_parallel:
+                late_aux = [self._sp_gather(x, full_num_tokens) for x in late_aux]
         else:
             hidden_states = self._collapse(
                 hidden_states,
@@ -1692,6 +1716,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         aux_hidden_by_layer: dict[int, torch.Tensor],
         engram_hashes: torch.Tensor | None = None,
         engram_mask: torch.Tensor | None = None,
+        gather_aux: bool = True,
     ) -> tuple[
         torch.Tensor | MoEOutput, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
     ]:
@@ -1723,7 +1748,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             )
             if previous_aux is not None:
                 # idx is the one-based id of the layer whose post this is.
-                if self.use_sequence_parallel:
+                if self.use_sequence_parallel and gather_aux:
                     previous_aux = self._sp_gather(previous_aux, full_num_tokens)
                 aux_hidden_by_layer[idx] = previous_aux
         if lookahead:
@@ -1818,6 +1843,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         res_mix: torch.Tensor,
         aux_hidden_by_layer: dict[int, torch.Tensor],
         full_num_tokens: int,
+        gather_aux: bool = True,
     ) -> torch.Tensor:
         # Without a successor boundary, the last layer finalized its own MoE.
         assert isinstance(hidden_states, torch.Tensor)
@@ -1827,7 +1853,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         hidden_states = mhc_post_tilelang(hidden_states, residual, post_mix, res_mix)
         if self.end_layer in self.aux_hidden_state_layers:
             final_aux = hidden_states.mean(dim=1)
-            if self.use_sequence_parallel:
+            if self.use_sequence_parallel and gather_aux:
                 final_aux = self._sp_gather(final_aux, full_num_tokens)
             aux_hidden_by_layer[self.end_layer] = final_aux
         return hidden_states
@@ -1863,6 +1889,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             res_mix,
             residual,
             aux_hidden_by_layer,
+            # Replay rows are this rank's, not the stage's sequence shard: the
+            # forward gathers the aux hidden states once they are back in place.
+            gather_aux=False,
         )
         hidden_states = self._collapse(
             hidden_states,
@@ -1871,6 +1900,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             res_mix,
             aux_hidden_by_layer,
             positions.shape[0],
+            gather_aux=False,
         )
         return (
             hidden_states,
@@ -1929,7 +1959,9 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 "the pipeline stage holding the last KV source layer must also "
                 "hold every layer after it"
             )
-        elif self.use_sequence_parallel or parallel_config.use_ubatching:
+        elif (
+            self.use_sequence_parallel and self.attention_dp is None
+        ) or parallel_config.use_ubatching:
             reason = (
                 "the replay-layer batch shrinks per rank, which sequence and "
                 "microbatching cannot follow"
