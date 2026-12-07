@@ -397,3 +397,26 @@ def test_draft_view_of_a_rank_without_requests_is_a_stand_in():
     # One sampled token and none rejected: its context stays in its rows.
     assert view.num_sampled.tolist() == [1]
     assert view.num_rejected.tolist() == [0]
+
+
+@requires_cuda
+def test_block_table_buffers_follow_the_runners_tables():
+    """Memory profiling plans with a smaller KV cache, then the runner builds
+    wider block tables: the sub-batch's tables must take their width."""
+    attention_dp = _attention_dp(0, CUDAGraphMode.NONE)
+    for width in (2, 5):
+        tables = (torch.ones(4, width, dtype=torch.int32, device="cuda"),)
+        _, sub_tables, _ = attention_dp.prepare(
+            _batch([1, 1, 5, 3]),
+            [1, 0, 1, 0],
+            tables,
+            _slots(10),
+            PAD,
+            CUDAGraphMode.NONE,
+        )
+        assert sub_tables[0].shape[1] == width
+        dst = (torch.zeros(4, width, dtype=torch.int32, device="cuda"),)
+        hidden = torch.zeros(10, 1, device="cuda")
+        counts = torch.zeros(4, dtype=torch.int32, device="cuda")
+        attention_dp.draft_view(4, hidden, None, counts, counts, dst)
+        assert dst[0][:2].tolist() == [[1] * width] * 2

@@ -387,7 +387,11 @@ class AttentionDP:
         slot_mappings[:, :local_len].copy_(local_slots)
         slot_mappings[:, local_len:].fill_(pad_slot_id)
 
-        if not self._block_tables:
+        if [(t.shape[1], t.dtype) for t in self._block_tables] != [
+            (t.shape[1], t.dtype) for t in block_tables
+        ]:
+            # Sized from the runner's tables, which memory profiling builds
+            # for a smaller KV cache before the real ones (and their graphs).
             self._block_tables = [
                 table.new_zeros((self._req_idx.shape[0], table.shape[1]))
                 for table in block_tables
