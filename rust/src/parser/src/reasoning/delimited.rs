@@ -25,6 +25,8 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     after_end: &'static str,
     implicit_end: Vec<Marker>,
     implicit_close: Option<Vec<Marker>>,
+    implicit_end_tokens: Vec<String>,
+    drop_stray_delimiters: bool,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -44,6 +46,8 @@ impl DelimitedReasoningParserBuilder {
             after_end: "",
             implicit_end: Vec::new(),
             implicit_close: None,
+            implicit_end_tokens: Vec::new(),
+            drop_stray_delimiters: false,
         }
     }
 
@@ -64,14 +68,26 @@ impl DelimitedReasoningParserBuilder {
         self
     }
 
-    /// End reasoning at any of `openers` inside it: a tool call written
+    /// End reasoning at any of `tokens` inside it: a tool call written
     /// without closing `</think>` first.
     ///
-    /// The opener stays at the head of the content, so the tool parser sees
-    /// the whole call.
-    pub(crate) fn with_implicit_end_openers(mut self, openers: Vec<Marker>) -> Self {
-        self.implicit_end = openers;
+    /// The token stays at the head of the content, so the tool parser sees the
+    /// whole call. The output grammar keeps the tokens out of the reasoning
+    /// body, so a constrained stream closes reasoning with the end delimiter.
+    pub(crate) fn with_implicit_end_tokens(mut self, tokens: Vec<MarkerToken>) -> Self {
+        self.implicit_end = tokens.iter().map(Marker::token).collect();
         self.implicit_close = None;
+        self.implicit_end_tokens = tokens.into_iter().map(|token| token.text).collect();
+        self
+    }
+
+    /// Drop a start delimiter inside reasoning, and an end delimiter once
+    /// reasoning is closed, which the model may repeat around the block.
+    ///
+    /// Before reasoning is known to be closed (a prompt without delimiters), an
+    /// end delimiter stays content: it is the only trace of the boundary.
+    pub(crate) fn with_stray_delimiters_dropped(mut self) -> Self {
+        self.drop_stray_delimiters = true;
         self
     }
 
@@ -121,8 +137,14 @@ impl DelimitedReasoningParserBuilder {
         };
         let (start, framed_start) = delimiter(self.start_token, start_token_id, self.before_start);
         let (end, framed_end) = delimiter(self.end_token, end_token_id, self.before_end);
-        let preserve_special_tokens = self.tokenizer.is_special_id(start_token_id)
-            || self.tokenizer.is_special_id(end_token_id);
+        let preserve_special_tokens = [start_token_id, end_token_id]
+            .into_iter()
+            .chain(
+                self.implicit_end_tokens
+                    .iter()
+                    .filter_map(|token| self.tokenizer.token_to_id(token)),
+            )
+            .any(|id| self.tokenizer.is_special_id(id));
 
         Ok(DelimitedReasoningParser {
             tokenizer: self.tokenizer,
@@ -137,10 +159,13 @@ impl DelimitedReasoningParserBuilder {
             after_end: self.after_end,
             implicit_end: self.implicit_end,
             implicit_close: self.implicit_close,
+            implicit_end_tokens: self.implicit_end_tokens,
+            drop_stray_delimiters: self.drop_stray_delimiters,
             held_opener: None,
             preserve_special_tokens,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
+            reasoning_closed: false,
             buffer: DecodedText::default(),
             pending_after: "",
         })
@@ -178,19 +203,36 @@ pub(crate) struct DelimitedReasoningParser {
     implicit_end: Vec<Marker>,
     /// Closers of that block, or `None` when the opener ends reasoning at once.
     implicit_close: Option<Vec<Marker>>,
-    /// The tokenizer marks a delimiter special, so decoding must keep special
-    /// tokens or the delimiter never reaches the parser.
+    /// Implicit end tokens the reasoning body of the output grammar excludes.
+    implicit_end_tokens: Vec<String>,
+    /// Drop a start delimiter inside reasoning, and an end delimiter once
+    /// reasoning is closed.
+    drop_stray_delimiters: bool,
+    /// The tokenizer marks a delimiter or an implicit end token special, so
+    /// decoding must keep special tokens or the marker never reaches the parser.
     preserve_special_tokens: bool,
 
     // Mutable state.
     current_in_reasoning: bool,
     /// The prompt's last reasoning boundary is an end marker.
     prompt_closed_reasoning: bool,
+    /// The prompt or the output has closed reasoning.
+    reasoning_closed: bool,
     buffer: DecodedText,
     pending_after: &'static str,
     /// Byte length of an implicit opener at the start of `buffer` whose block
     /// is held back until it is known to be reasoning or a tool call.
     held_opener: Option<usize>,
+}
+
+/// A marker at the head of the buffer.
+enum Boundary {
+    /// The delimiter that toggles the reasoning state.
+    Delimiter,
+    /// The other state's delimiter, dropped.
+    Stray,
+    /// An implicit end opener inside reasoning.
+    Implicit,
 }
 
 /// What a held implicit block turned out to be.
@@ -214,6 +256,7 @@ impl DelimitedReasoningParser {
         self.buffer = DecodedText::default();
         self.current_in_reasoning = false;
         self.prompt_closed_reasoning = false;
+        self.reasoning_closed = false;
         self.pending_after = "";
         self.held_opener = None;
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
@@ -224,6 +267,7 @@ impl DelimitedReasoningParser {
         ) {
             self.current_in_reasoning = in_reasoning;
             self.prompt_closed_reasoning = !in_reasoning;
+            self.reasoning_closed = !in_reasoning;
             self.pending_after = if in_reasoning {
                 self.after_start
             } else {
@@ -271,7 +315,8 @@ impl DelimitedReasoningParser {
     /// The parser opens reasoning only on the start token and leaves it only on
     /// the end token, so a delimiter spelled by ordinary tokens never opens or
     /// closes reasoning. The body excludes the end token, which is therefore
-    /// the only way out of reasoning.
+    /// the only way out of reasoning, and the implicit end tokens, which would
+    /// otherwise end reasoning where the grammar does not.
     fn reasoning_format(&self) -> Format {
         let mut elements = Vec::new();
         if !self.current_in_reasoning {
@@ -280,7 +325,9 @@ impl DelimitedReasoningParser {
             }
             elements.push(Format::token(self.start.as_str()));
         }
-        elements.push(Format::any_tokens_excluding(&[self.end.as_str()]));
+        let mut excluded = vec![self.end.as_str()];
+        excluded.extend(self.implicit_end_tokens.iter().map(String::as_str));
+        elements.push(Format::any_tokens_excluding(&excluded));
         elements.push(Format::token(self.end.as_str()));
         if !self.after_end.is_empty() {
             elements.push(Format::const_string(self.after_end));
@@ -342,6 +389,7 @@ impl DelimitedReasoningParser {
                     Held::Content => {
                         self.held_opener = None;
                         self.current_in_reasoning = false;
+                        self.reasoning_closed = true;
                         let body = self.buffer.drain_prefix(self.buffer.text.len());
                         delta.push_content(body);
                     }
@@ -368,41 +416,62 @@ impl DelimitedReasoningParser {
                 // Partial delimiters at the end of the stream are body text.
                 let _ = input.complete();
             }
-            let boundary = if self.current_in_reasoning {
-                match alt((framed_marker, marker)).parse_next(&mut input) {
-                    Ok(text) => Some((text.len(), false)),
-                    // A delimiter may start here once more input arrives.
-                    Err(ErrMode::Incomplete(_)) => None,
-                    Err(_) => parse_any_marker(&mut input, &self.implicit_end)
-                        .ok()
-                        .map(|text| (text.len(), true)),
-                }
+            let stray = if !self.drop_stray_delimiters {
+                None
+            } else if self.current_in_reasoning {
+                Some(&self.start)
             } else {
-                alt((framed_marker, marker))
-                    .parse_next(&mut input)
+                self.reasoning_closed.then_some(&self.end)
+            };
+            // Implicit openers only matter inside reasoning; in content they
+            // would hold back the tool call meant for the tool parser.
+            let implicit: &[Marker] = if self.current_in_reasoning {
+                &self.implicit_end
+            } else {
+                &[]
+            };
+            let boundary = match alt((framed_marker, marker)).parse_next(&mut input) {
+                Ok(text) => Some((text.len(), Boundary::Delimiter)),
+                // A delimiter may start here once more input arrives.
+                Err(ErrMode::Incomplete(_)) => None,
+                Err(_) => parse_any_marker(&mut input, stray.as_slice())
                     .ok()
-                    .map(|text| (text.len(), false))
+                    .map(|text| (text.len(), Boundary::Stray))
+                    .or_else(|| {
+                        parse_any_marker(&mut input, implicit)
+                            .ok()
+                            .map(|text| (text.len(), Boundary::Implicit))
+                    }),
             };
             let body_len = match boundary {
-                Some((boundary_len, implicit)) => {
+                Some((boundary_len, kind)) => {
                     // Zero-width tokens before the delimiter stay in the current state.
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
-                    if implicit && self.implicit_close.is_some() {
+                    match kind {
+                        Boundary::Delimiter => {
+                            let _ = self.buffer.drain_prefix(boundary_len);
+                            self.reasoning_closed |= self.current_in_reasoning;
+                            self.current_in_reasoning = !self.current_in_reasoning;
+                            self.pending_after = if self.current_in_reasoning {
+                                self.after_start
+                            } else {
+                                self.after_end
+                            };
+                        }
+                        Boundary::Stray => {
+                            let _ = self.buffer.drain_prefix(boundary_len);
+                        }
                         // Hold the block until it is known to be a draft or a call.
-                        self.held_opener = Some(boundary_len);
-                    } else if implicit {
+                        Boundary::Implicit if self.implicit_close.is_some() => {
+                            self.held_opener = Some(boundary_len);
+                        }
                         // The opener stays in the buffer as the head of the content.
-                        self.current_in_reasoning = false;
-                        self.pending_after = "";
-                    } else {
-                        let _ = self.buffer.drain_prefix(boundary_len);
-                        self.current_in_reasoning = !self.current_in_reasoning;
-                        self.pending_after = if self.current_in_reasoning {
-                            self.after_start
-                        } else {
-                            self.after_end
-                        };
+                        Boundary::Implicit => {
+                            self.current_in_reasoning = false;
+                            self.reasoning_closed = true;
+                            self.pending_after = "";
+                        }
                     }
                     continue;
                 }
@@ -410,11 +479,8 @@ impl DelimitedReasoningParser {
                 // rest is held back. Fails only on an empty input.
                 None => {
                     let mut markers: Vec<&Marker> = vec![framed_marker, marker];
-                    // Implicit openers only matter inside reasoning; in content
-                    // they would hold back the tool call meant for the tool parser.
-                    if self.current_in_reasoning {
-                        markers.extend(self.implicit_end.iter());
-                    }
+                    markers.extend(stray);
+                    markers.extend(implicit);
                     safe_text_len_mul(&mut input, &markers).ok()
                 }
             };
