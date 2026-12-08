@@ -24,7 +24,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     before_end: &'static str,
     after_end: &'static str,
     implicit_end: Vec<Marker>,
-    implicit_close: Vec<Marker>,
+    implicit_close: Option<Vec<Marker>>,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -43,7 +43,7 @@ impl DelimitedReasoningParserBuilder {
             before_end: "",
             after_end: "",
             implicit_end: Vec::new(),
-            implicit_close: Vec::new(),
+            implicit_close: None,
         }
     }
 
@@ -60,7 +60,18 @@ impl DelimitedReasoningParserBuilder {
         closers: Vec<Marker>,
     ) -> Self {
         self.implicit_end = openers;
-        self.implicit_close = closers;
+        self.implicit_close = Some(closers);
+        self
+    }
+
+    /// End reasoning at any of `openers` inside it: a tool call written
+    /// without closing `</think>` first.
+    ///
+    /// The opener stays at the head of the content, so the tool parser sees
+    /// the whole call.
+    pub(crate) fn with_implicit_end_openers(mut self, openers: Vec<Marker>) -> Self {
+        self.implicit_end = openers;
+        self.implicit_close = None;
         self
     }
 
@@ -165,8 +176,8 @@ pub(crate) struct DelimitedReasoningParser {
     after_end: &'static str,
     /// Openers of a block that may be a tool call written inside reasoning.
     implicit_end: Vec<Marker>,
-    /// Closers of that block.
-    implicit_close: Vec<Marker>,
+    /// Closers of that block, or `None` when the opener ends reasoning at once.
+    implicit_close: Option<Vec<Marker>>,
     /// The tokenizer marks a delimiter special, so decoding must keep special
     /// tokens or the delimiter never reaches the parser.
     preserve_special_tokens: bool,
@@ -377,9 +388,13 @@ impl DelimitedReasoningParser {
                     // Zero-width tokens before the delimiter stay in the current state.
                     let body = self.buffer.drain_prefix(0);
                     self.push_body(&mut delta, body);
-                    if implicit {
+                    if implicit && self.implicit_close.is_some() {
                         // Hold the block until it is known to be a draft or a call.
                         self.held_opener = Some(boundary_len);
+                    } else if implicit {
+                        // The opener stays in the buffer as the head of the content.
+                        self.current_in_reasoning = false;
+                        self.pending_after = "";
                     } else {
                         let _ = self.buffer.drain_prefix(boundary_len);
                         self.current_in_reasoning = !self.current_in_reasoning;
@@ -426,7 +441,7 @@ impl DelimitedReasoningParser {
         let start = input.offset();
         let mut markers: Vec<&Marker> = vec![&self.framed_end, &self.end];
         let delimiters = markers.len();
-        markers.extend(self.implicit_close.iter());
+        markers.extend(self.implicit_close.iter().flatten());
         let undecided = if finishing { Held::Content } else { Held::Wait };
         match scan_markers(&input, &markers, start + opener_len) {
             Ok(Scan::Found { at, index }) if index < delimiters => Held::Reasoning(at - start),

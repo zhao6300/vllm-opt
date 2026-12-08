@@ -28,6 +28,7 @@ mod kimi;
 mod minimax_m3;
 mod mistral;
 mod qwen3;
+mod qwen4;
 mod seed_oss;
 mod step3p5;
 
@@ -50,6 +51,7 @@ pub use self::kimi::KimiReasoningParser;
 pub use self::minimax_m3::MiniMaxM3ReasoningParser;
 pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
+pub use self::qwen4::Qwen4ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
 
