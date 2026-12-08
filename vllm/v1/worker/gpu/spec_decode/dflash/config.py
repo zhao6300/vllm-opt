@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm.v1.worker.gpu.spec_decode.eagle.config import wrap_eagle_hf_config
 from vllm.v1.worker.gpu.spec_decode.speculator_config import (
@@ -92,6 +92,10 @@ class DFlashSpeculatorConfig(DraftModelSpeculatorConfig):
     def num_query_tokens(self) -> int:
         """Query tokens per request in one draft forward pass."""
         return self.num_speculative_tokens + (0 if self.sample_from_anchor else 1)
+
+    def hash_factors(self) -> list[Any]:
+        # DFlash2's grouped conv takes the query count as its block size.
+        return [self.num_query_tokens]
 
     @property
     def num_lookahead_tokens(self) -> int:
