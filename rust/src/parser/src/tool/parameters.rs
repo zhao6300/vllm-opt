@@ -146,6 +146,12 @@ impl ToolSchemas {
         let tool_schema = self.tools.get(function_name).unwrap_or(ToolSchema::empty());
         tool_schema.param_type(name) == Some(JsonParamType::String)
     }
+
+    /// The declared schema of the named parameter, as written in the tool's
+    /// `properties`.
+    pub(super) fn property_schema(&self, function_name: &str, name: &str) -> Option<&Value> {
+        self.tools.get(function_name)?.parameters.get("properties")?.get(name)
+    }
 }
 
 impl ToolSchema {

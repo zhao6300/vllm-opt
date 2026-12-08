@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::Model;
 use xgrammar_structural_tag::format::Format;
 
-use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig, SCHEMA_ARGUMENTS};
 use super::{Result, Tool, ToolParser, ToolParserOutput};
 use crate::output_grammar::{self, OutputGrammarContext};
 
@@ -17,6 +17,8 @@ const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
     structural_tag_builder: Some(&Model::Qwen3Coder),
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 /// Step-5 uses Qwen Coder's inner XML grammar with bare tool-call boundaries.

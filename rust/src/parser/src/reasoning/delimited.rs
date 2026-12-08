@@ -27,6 +27,7 @@ pub(crate) struct DelimitedReasoningParserBuilder {
     implicit_close: Option<Vec<Marker>>,
     implicit_end_tokens: Vec<String>,
     drop_stray_delimiters: bool,
+    open_only_at_body_start: bool,
 }
 
 impl DelimitedReasoningParserBuilder {
@@ -48,6 +49,7 @@ impl DelimitedReasoningParserBuilder {
             implicit_close: None,
             implicit_end_tokens: Vec::new(),
             drop_stray_delimiters: false,
+            open_only_at_body_start: false,
         }
     }
 
@@ -88,6 +90,16 @@ impl DelimitedReasoningParserBuilder {
     /// end delimiter stays content: it is the only trace of the boundary.
     pub(crate) fn with_stray_delimiters_dropped(mut self) -> Self {
         self.drop_stray_delimiters = true;
+        self
+    }
+
+    /// Open reasoning only on a start delimiter that begins the assistant body,
+    /// as a checkpoint parser that reads reasoning from the body's first token.
+    ///
+    /// Once the body has started, or the prompt closed reasoning, delimiters
+    /// outside reasoning are text.
+    pub(crate) fn with_reasoning_only_at_body_start(mut self) -> Self {
+        self.open_only_at_body_start = true;
         self
     }
 
@@ -161,11 +173,13 @@ impl DelimitedReasoningParserBuilder {
             implicit_close: self.implicit_close,
             implicit_end_tokens: self.implicit_end_tokens,
             drop_stray_delimiters: self.drop_stray_delimiters,
+            open_only_at_body_start: self.open_only_at_body_start,
             held_opener: None,
             preserve_special_tokens,
             current_in_reasoning: false,
             prompt_closed_reasoning: false,
             reasoning_closed: false,
+            body_started: false,
             buffer: DecodedText::default(),
             pending_after: "",
         })
@@ -208,6 +222,8 @@ pub(crate) struct DelimitedReasoningParser {
     /// Drop a start delimiter inside reasoning, and an end delimiter once
     /// reasoning is closed.
     drop_stray_delimiters: bool,
+    /// Open reasoning only on a start delimiter that begins the body.
+    open_only_at_body_start: bool,
     /// The tokenizer marks a delimiter or an implicit end token special, so
     /// decoding must keep special tokens or the marker never reaches the parser.
     preserve_special_tokens: bool,
@@ -218,6 +234,8 @@ pub(crate) struct DelimitedReasoningParser {
     prompt_closed_reasoning: bool,
     /// The prompt or the output has closed reasoning.
     reasoning_closed: bool,
+    /// The output has produced body text or a delimiter.
+    body_started: bool,
     buffer: DecodedText,
     pending_after: &'static str,
     /// Byte length of an implicit opener at the start of `buffer` whose block
@@ -257,6 +275,7 @@ impl DelimitedReasoningParser {
         self.current_in_reasoning = false;
         self.prompt_closed_reasoning = false;
         self.reasoning_closed = false;
+        self.body_started = false;
         self.pending_after = "";
         self.held_opener = None;
         if let Some((index, in_reasoning)) = last_reasoning_boundary_position(
@@ -406,6 +425,16 @@ impl DelimitedReasoningParser {
                 self.pending_after = "";
             }
 
+            if !self.current_in_reasoning
+                && self.open_only_at_body_start
+                && (self.reasoning_closed || self.body_started)
+            {
+                // No delimiter can open reasoning any more: the rest is body text.
+                let body = self.buffer.drain_prefix(self.buffer.text.len());
+                self.push_body(&mut delta, body);
+                break;
+            }
+
             let (marker, framed_marker) = if self.current_in_reasoning {
                 (&self.end, &self.framed_end)
             } else {
@@ -451,6 +480,7 @@ impl DelimitedReasoningParser {
                     match kind {
                         Boundary::Delimiter => {
                             let _ = self.buffer.drain_prefix(boundary_len);
+                            self.body_started = true;
                             self.reasoning_closed |= self.current_in_reasoning;
                             self.current_in_reasoning = !self.current_in_reasoning;
                             self.pending_after = if self.current_in_reasoning {
@@ -523,7 +553,8 @@ impl DelimitedReasoningParser {
         }
     }
 
-    fn push_body(&self, delta: &mut ReasoningDelta, body: DecodedText) {
+    fn push_body(&mut self, delta: &mut ReasoningDelta, body: DecodedText) {
+        self.body_started |= !body.text.is_empty();
         if self.current_in_reasoning {
             delta.push_reasoning(body);
         } else {

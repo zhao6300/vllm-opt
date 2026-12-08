@@ -5,7 +5,7 @@ use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::Model;
 use xgrammar_structural_tag::format::Format;
 
-use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig, SCHEMA_ARGUMENTS};
 use super::{Result, Tool, ToolParser, ToolParserOutput};
 use crate::output_grammar::{self, OutputGrammarContext};
 
@@ -18,6 +18,8 @@ const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     trim_parameter_newlines: false,
     // MiMo's template emits compact tags without the newlines Qwen3-Coder uses.
     structural_tag_builder: Some(&Model::Mimo),
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 /// MiMo V2 uses Qwen Coder's XML grammar with unframed content and parameter values.

@@ -4,15 +4,21 @@
 use vllm_tokenizer::{DecodedText, DynTokenizer};
 use xgrammar_structural_tag::format::Format;
 
-use super::qwen3::qwen_reasoning_builder;
-use super::{DelimitedReasoningParser, ReasoningDelta, ReasoningParser, Result};
+use super::{
+    DelimitedReasoningParser, DelimitedReasoningParserBuilder, ReasoningDelta, ReasoningParser,
+    Result,
+};
 use crate::output_grammar::{self, OutputGrammarContext};
 
-/// Reasoning parser for Qwen4, following the Python frontend's Qwen4 parser.
+/// Reasoning parser for Qwen4, following the checkpoint's
+/// `parse_assistant_response_ids` (`encoding_qwen4.py`).
 ///
-/// It shares the Qwen3 grammar (see [`qwen_reasoning_builder`]) with bare
-/// delimiters: Qwen4's template writes `</think>` and the answer or tool call
-/// without separating newlines.
+/// Reasoning exists only when the assistant body, the prompt's `<think>`
+/// prefill included, begins with `<think>`, and it runs to the first
+/// `</think>`. Everything else is content: a `<tool_call>` or `<think>` inside
+/// reasoning stays reasoning, and delimiters after it stay content text. The
+/// template writes `</think>` and the answer or tool call without separating
+/// newlines.
 pub struct Qwen4ReasoningParser {
     inner: DelimitedReasoningParser,
 }
@@ -21,7 +27,9 @@ impl Qwen4ReasoningParser {
     /// Create a Qwen4 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
         Ok(Self {
-            inner: qwen_reasoning_builder(tokenizer).build()?,
+            inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
+                .with_reasoning_only_at_body_start()
+                .build()?,
         })
     }
 }
@@ -74,13 +82,11 @@ mod tests {
         THINK_END_ID, THINK_START_ID, content_str, fake_tokenizer, reasoning_str,
     };
     use crate::reasoning::{ReasoningDelta, ReasoningParser};
-    use crate::tool::test_utils::test_tools;
-    use crate::tool::{Qwen3CoderToolParser, ToolParser, ToolParserEvent, ToolParserOutput};
 
     const TOOL_CALL_ID: u32 = 300;
 
-    fn tokenizer() -> TestTokenizer {
-        fake_tokenizer().with_special_token("<tool_call>", TOOL_CALL_ID)
+    fn tokenizer() -> Arc<TestTokenizer> {
+        Arc::new(fake_tokenizer().with_special_token("<tool_call>", TOOL_CALL_ID))
     }
 
     /// A parser after the prompt `prompt`, such as `<think>` with thinking on.
@@ -90,18 +96,12 @@ mod tests {
         parser
     }
 
-    fn decode<const N: usize>(tokenizer: &TestTokenizer, chunks: [&str; N]) -> [DecodedText; N] {
-        decode_chunks(tokenizer, &chunks).try_into().unwrap()
-    }
-
-    /// Stream `chunks` and return the whole reasoning and content.
-    fn stream<const N: usize>(
-        tokenizer: &Arc<TestTokenizer>,
-        prompt: &[u32],
-        chunks: [&str; N],
-    ) -> (String, String) {
-        let mut parser = parser(tokenizer, prompt);
-        let mut deltas: Vec<ReasoningDelta> = decode(tokenizer, chunks)
+    /// Stream `chunks` after `prompt` and return the whole reasoning and
+    /// content.
+    fn stream(prompt: &[u32], chunks: &[&str]) -> (String, String) {
+        let tokenizer = tokenizer();
+        let mut parser = parser(&tokenizer, prompt);
+        let mut deltas: Vec<ReasoningDelta> = decode_chunks(tokenizer.as_ref(), chunks)
             .into_iter()
             .map(|chunk| parser.push(chunk).unwrap())
             .collect();
@@ -112,164 +112,90 @@ mod tests {
         (join(reasoning_str), join(content_str))
     }
 
-    #[test]
-    fn tool_call_token_ends_reasoning_and_heads_the_content() {
-        let tokenizer = Arc::new(tokenizer());
-        let mut parser = parser(&tokenizer, &[THINK_START_ID]);
-
-        let [chunk] = decode(&tokenizer, ["reason\n\n<tool_call>call"]);
-        let delta = parser.push(chunk).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("reason\n\n"));
-        assert_eq!(content_str(&delta), Some("<tool_call>call"));
+    fn pair(reasoning: &str, content: &str) -> (String, String) {
+        (reasoning.to_string(), content.to_string())
     }
 
     #[test]
-    fn tool_call_token_split_across_chunks_ends_reasoning() {
-        let tokenizer = Arc::new(tokenizer());
-        let mut parser = parser(&tokenizer, &[THINK_START_ID]);
-
-        let [head, rest] = decode(&tokenizer, ["reason<tool_", "call>call"]);
-        let delta = parser.push(head).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("reason"));
-        assert_eq!(content_str(&delta), None);
-        let delta = parser.push(rest).unwrap();
-        assert_eq!(reasoning_str(&delta), None);
-        assert_eq!(content_str(&delta), Some("<tool_call>call"));
-    }
-
-    #[test]
-    fn content_after_the_tool_call_stays_content() {
-        let tokenizer = Arc::new(tokenizer());
-        assert_eq!(
-            stream(&tokenizer, &[THINK_START_ID], ["reason<tool_call>a", "b"]),
-            ("reason".to_string(), "<tool_call>ab".to_string())
-        );
-    }
-
-    #[test]
-    fn ordinary_tool_call_spelling_stays_reasoning() {
-        let tokenizer = Arc::new(tokenizer());
-        let mut parser = parser(&tokenizer, &[THINK_START_ID]);
-
-        let ids = tokenizer.encode_ordinary("quote <tool_call> then").unwrap();
-        let delta = parser.push(decode_ids(tokenizer.as_ref(), &ids)).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("quote <tool_call> then"));
-        assert_eq!(content_str(&delta), None);
-    }
-
-    #[test]
-    fn tokenizer_without_the_tool_call_token_ends_reasoning_only_at_think_end() {
-        let tokenizer = Arc::new(fake_tokenizer());
+    fn tool_call_inside_reasoning_stays_reasoning() {
         assert_eq!(
             stream(
-                &tokenizer,
                 &[THINK_START_ID],
-                ["reason<tool_call>a</think>b"]
+                &["reason<tool_call>\n<function=f>", "</think>answer"]
             ),
-            ("reason<tool_call>a".to_string(), "b".to_string())
+            pair("reason<tool_call>\n<function=f>", "answer")
         );
     }
 
     #[test]
-    fn closed_reasoning_keeps_the_tool_call_as_content() {
-        let tokenizer = Arc::new(tokenizer());
+    fn unclosed_reasoning_stays_reasoning() {
         assert_eq!(
-            stream(
-                &tokenizer,
-                &[THINK_START_ID],
-                ["reason</think><tool_call>call"]
-            ),
-            ("reason".to_string(), "<tool_call>call".to_string())
+            stream(&[THINK_START_ID], &["reason<tool_", "call>call"]),
+            pair("reason<tool_call>call", "")
         );
     }
 
     #[test]
-    fn stray_delimiters_around_reasoning_are_dropped() {
-        let tokenizer = Arc::new(tokenizer());
-        // A start token repeated inside reasoning, and an end token repeated
-        // after it, as with thinking on and off.
+    fn start_token_inside_reasoning_stays_reasoning() {
         assert_eq!(
-            stream(
-                &tokenizer,
-                &[THINK_START_ID],
-                ["<think>reason</think>an", "</think>swer"]
-            ),
-            ("reason".to_string(), "answer".to_string())
+            stream(&[THINK_START_ID], &["a<think>b</think>c"]),
+            pair("a<think>b", "c")
         );
+    }
+
+    #[test]
+    fn delimiters_after_reasoning_stay_content() {
+        assert_eq!(
+            stream(&[THINK_START_ID], &["r</think>a", "</think>b<think>c"]),
+            pair("r", "a</think>b<think>c")
+        );
+        // Thinking off: the prompt closed reasoning.
         assert_eq!(
             stream(
-                &tokenizer,
                 &[THINK_START_ID, THINK_END_ID],
-                ["</think>answer"]
+                &["</think>a<think>b</think>c"]
             ),
-            (String::new(), "answer".to_string())
+            pair("", "</think>a<think>b</think>c")
+        );
+    }
+
+    #[test]
+    fn reasoning_opens_only_at_body_start() {
+        assert_eq!(stream(&[], &["<think>r</think>a"]), pair("r", "a"));
+        assert_eq!(
+            stream(&[], &["a", "<think>r</think>b"]),
+            pair("", "a<think>r</think>b")
         );
     }
 
     #[test]
     fn ordinary_delimiter_spellings_stay_text() {
-        let tokenizer = Arc::new(tokenizer());
+        let tokenizer = tokenizer();
         let mut parser = parser(&tokenizer, &[THINK_START_ID]);
 
-        let mut ids = tokenizer.encode_ordinary("a<think>b").unwrap();
+        let mut ids = tokenizer.encode_ordinary("a</think>b").unwrap();
         ids.push(THINK_END_ID);
-        ids.extend(tokenizer.encode_ordinary("c</think>d").unwrap());
-        let delta = parser.push(decode_ids(tokenizer.as_ref(), &ids)).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("a<think>b"));
-        assert_eq!(content_str(&delta), Some("c</think>d"));
+        ids.extend(tokenizer.encode_ordinary("c").unwrap());
+        let delta: DecodedText = decode_ids(tokenizer.as_ref(), &ids);
+        let delta = parser.push(delta).unwrap();
+        assert_eq!(reasoning_str(&delta), Some("a</think>b"));
+        assert_eq!(content_str(&delta), Some("c"));
     }
 
     #[test]
-    fn stream_cut_inside_the_tool_call_token_drops_the_fragment() {
-        let tokenizer = Arc::new(tokenizer());
-        let mut parser = parser(&tokenizer, &[THINK_START_ID]);
-
-        // The stream ends inside a `<tool_call>` token that output holdback split.
-        let [head, _] = decode(&tokenizer, ["reason<tool_", "call>"]);
-        let delta = parser.push(head).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("reason"));
-        assert!(parser.finish().unwrap().is_empty());
-    }
-
-    #[test]
-    fn tool_call_without_closing_think_reaches_the_tool_parser() {
-        let tokenizer = Arc::new(tokenizer());
-        let mut reasoning = parser(&tokenizer, &[THINK_START_ID]);
-        let mut tools = Qwen3CoderToolParser::create(&test_tools(), tokenizer.clone()).unwrap();
-
-        let text = "Let me check.<tool_call>\n<function=get_weather>\n\
-                    <parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>";
-        let [chunk] = decode(&tokenizer, [text]);
-        let delta = reasoning.push(chunk).unwrap();
-        assert_eq!(reasoning_str(&delta), Some("Let me check."));
-
-        let mut output = ToolParserOutput::default();
-        tools.parse_into(delta.content.unwrap(), &mut output).unwrap();
-        let calls: Vec<_> = output
-            .events
-            .iter()
-            .filter_map(|event| match event {
-                ToolParserEvent::ToolCall(call) => Some((call.name.as_deref(), &call.arguments)),
-                ToolParserEvent::Text(_) => None,
-            })
-            .collect();
-        assert_eq!(
-            calls,
-            [(Some("get_weather"), &r#"{"location": "Paris"}"#.to_string())]
+    fn special_delimiters_are_preserved_in_decoding() {
+        let special = Arc::new(
+            TestTokenizer::new()
+                .with_special_token("<think>", THINK_START_ID)
+                .with_special_token("</think>", THINK_END_ID),
         );
+        assert!(parser(&special, &[]).preserve_special_tokens());
+        assert!(!parser(&tokenizer(), &[]).preserve_special_tokens());
     }
 
     #[test]
-    fn special_tool_call_token_is_preserved_in_decoding() {
-        // Only the implicit end token is special here.
-        let tokenizer = Arc::new(tokenizer());
-        assert!(parser(&tokenizer, &[]).preserve_special_tokens());
-        assert!(!parser(&Arc::new(fake_tokenizer()), &[]).preserve_special_tokens());
-    }
-
-    #[test]
-    fn output_grammar_closes_reasoning_before_a_tool_call() {
-        let tokenizer = Arc::new(tokenizer());
+    fn output_grammar_reasoning_body_excludes_only_the_end_token() {
+        let tokenizer = tokenizer();
         let tool_choice = ToolChoice::required();
         let ctx = OutputGrammarContext {
             tools: &[],
@@ -279,13 +205,15 @@ mod tests {
             answer: None,
         };
         let visible = Format::const_string("visible");
-        let body = Format::any_tokens_excluding(&["</think>", "<tool_call>"]);
 
         let reasoning = parser(&tokenizer, &[THINK_START_ID]);
         assert_eq!(
             reasoning.wrap_visible_format(&ctx, &visible).unwrap(),
             Some(Format::sequence(vec![
-                Format::sequence(vec![body.clone(), Format::token("</think>")]),
+                Format::sequence(vec![
+                    Format::any_tokens_excluding(&["</think>"]),
+                    Format::token("</think>"),
+                ]),
                 visible.clone(),
             ]))
         );

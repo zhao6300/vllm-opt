@@ -3,7 +3,7 @@
 
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 
-use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig, SCHEMA_ARGUMENTS};
 use crate::tool::{Result, Tool, ToolParser, ToolParserOutput};
 
 const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
@@ -14,6 +14,8 @@ const SEED_OSS_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: "</seed:tool_call>",
     trim_parameter_newlines: true,
     structural_tag_builder: None,
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 /// Tool parser for Seed-OSS XML-style tool calls.

@@ -14,27 +14,15 @@ use super::{
 
 const TOOL_CALL_START: &str = "<tool_call>";
 
-/// The `<think>...</think>` parser of the Qwen families, following the Python
-/// frontend's Qwen3 parser grammar.
+/// Reasoning parser for the Qwen3/Qwen3.5 family.
+///
+/// This parser uses standard `<think>...</think>` delimiters, following the
+/// Python frontend's Qwen3 parser grammar.
 ///
 /// A `<tool_call>` token inside reasoning ends it, because the model may start
 /// a call without closing `</think>` first; a tokenizer without that token
 /// leaves `</think>` the only end. A `<think>` inside reasoning and a
 /// `</think>` after it are dropped.
-pub(super) fn qwen_reasoning_builder(tokenizer: DynTokenizer) -> DelimitedReasoningParserBuilder {
-    let tool_call = tokenizer.token_to_id(TOOL_CALL_START).map(|id| MarkerToken {
-        text: TOOL_CALL_START.to_string(),
-        id,
-    });
-    DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
-        .with_implicit_end_tokens(tool_call.into_iter().collect())
-        .with_stray_delimiters_dropped()
-}
-
-/// Reasoning parser for the Qwen3/Qwen3.5 family.
-///
-/// This parser uses standard `<think>...</think>` delimiters; see
-/// [`qwen_reasoning_builder`].
 pub struct Qwen3ReasoningParser {
     inner: DelimitedReasoningParser,
 }
@@ -42,8 +30,14 @@ pub struct Qwen3ReasoningParser {
 impl Qwen3ReasoningParser {
     /// Create a Qwen3 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
+        let tool_call = tokenizer.token_to_id(TOOL_CALL_START).map(|id| MarkerToken {
+            text: TOOL_CALL_START.to_string(),
+            id,
+        });
         Ok(Self {
-            inner: qwen_reasoning_builder(tokenizer)
+            inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
+                .with_implicit_end_tokens(tool_call.into_iter().collect())
+                .with_stray_delimiters_dropped()
                 .with_after_start("\n")
                 .with_before_end("\n")
                 .with_after_end("\n\n")
