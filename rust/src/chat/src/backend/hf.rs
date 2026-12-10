@@ -283,6 +283,7 @@ mod tests {
             request_id: "renderer-selection-test".to_string(),
             messages: vec![ChatMessage::User {
                 content: ChatContent::Text(text.to_string()),
+                task: None,
             }],
             ..ChatRequest::for_test()
         }
@@ -496,6 +497,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             }],
             None,
             true,

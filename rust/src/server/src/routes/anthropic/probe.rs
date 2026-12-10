@@ -150,10 +150,12 @@ fn message(role: &str, text: &str) -> ChatMessage {
         "system" => ChatMessage::System {
             content,
             name: None,
+            response_format: None,
         },
         _ => ChatMessage::User {
             content,
             name: None,
+            task: None,
         },
     }
 }

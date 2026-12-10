@@ -77,6 +77,7 @@ mod tests {
             description: None,
             strict: None,
             defer_loading: None,
+            definition: None,
             parameters: json!({"type": "object", "properties": {
                 "flag": {"type": "boolean"}, "empty": {"type": ["string", "null"]},
                 "text": {"type": "string"}, "literal": {"type": "string"}, "payload": {"type": "object"}
@@ -116,6 +117,7 @@ mod tests {
             description: None,
             strict: None,
             defer_loading: None,
+            definition: None,
             parameters: json!({"type": "object", "properties": {}}),
         }];
         let format = MiMoToolParser::create(&tools, test_tokenizer())

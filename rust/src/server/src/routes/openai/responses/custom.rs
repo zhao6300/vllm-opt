@@ -47,6 +47,7 @@ pub(super) fn custom_tool_as_chat_tool(tool: &CustomTool) -> Result<ChatTool, Ap
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     })
 }
 

@@ -273,20 +273,45 @@ impl From<Vec<ChatContentPart>> for ChatContent {
 ///
 /// Original Python API reference:
 /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/entrypoints/chat_utils.py#L309-L333>
+///
+/// `task` and `response_format` are message fields some chat formats define
+/// (DeepSeek V4.1); other renderers ignore them.
+// TODO: hand them to Jinja chat templates, which Python passes every message
+// field to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum ChatMessage {
     /// System message content.
-    System { content: ChatContent },
+    System {
+        content: ChatContent,
+        /// The JSON schema the reply must follow, stated in this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
+    },
     /// Developer message content plus optional message-local tools.
     Developer {
         content: ChatContent,
         tools: Option<Vec<ChatTool>>,
+        /// The JSON schema the reply must follow, stated in this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
     },
     /// User message content.
-    User { content: ChatContent },
+    User {
+        content: ChatContent,
+        /// A task the model performs after this turn instead of replying,
+        /// such as classifying it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
     /// Assistant history content assembled from structured assistant blocks.
-    Assistant { content: Vec<AssistantContentBlock> },
+    Assistant {
+        content: Vec<AssistantContentBlock>,
+        /// A task the model performs after this turn, such as titling the
+        /// conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
     /// Tool response content associated with one prior assistant tool call.
     ToolResponse {
         content: ChatContent,
@@ -322,6 +347,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<ChatContent>) -> Self {
         Self::System {
             content: content.into(),
+            response_format: None,
         }
     }
 
@@ -330,6 +356,7 @@ impl ChatMessage {
         Self::Developer {
             content: content.into(),
             tools,
+            response_format: None,
         }
     }
 
@@ -347,6 +374,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<ChatContent>) -> Self {
         Self::User {
             content: content.into(),
+            task: None,
         }
     }
 
@@ -354,13 +382,17 @@ impl ChatMessage {
     pub fn assistant_text(text: impl Into<String>) -> Self {
         Self::Assistant {
             content: vec![AssistantContentBlock::Text { text: text.into() }],
+            task: None,
         }
     }
 
     /// Construct one chat message with assistant role and structured content
     /// blocks.
     pub fn assistant_blocks(content: Vec<AssistantContentBlock>) -> Self {
-        Self::Assistant { content }
+        Self::Assistant {
+            content,
+            task: None,
+        }
     }
 
     /// Construct one tool-role message.
@@ -394,19 +426,19 @@ impl ChatMessage {
     /// Concatenate the visible text carried by this message.
     pub fn text_content(&self) -> Result<String> {
         match self {
-            Self::System { content }
+            Self::System { content, .. }
             | Self::Developer { content, .. }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::ToolResponse { content, .. }
             | Self::Custom { content, .. } => content.try_flatten_to_text(),
-            Self::Assistant { content } => Ok(content.text()),
+            Self::Assistant { content, .. } => Ok(content.text()),
         }
     }
 
     /// Concatenate assistant reasoning text when present.
     pub fn reasoning_content(&self) -> Option<String> {
         match self {
-            Self::Assistant { content } => content.reasoning(),
+            Self::Assistant { content, .. } => content.reasoning(),
             Self::System { .. }
             | Self::Developer { .. }
             | Self::User { .. }
@@ -418,9 +450,9 @@ impl ChatMessage {
     /// Return whether this message contains any multimodal content.
     pub fn has_multimodal(&self) -> bool {
         match self {
-            Self::System { content }
+            Self::System { content, .. }
             | Self::Developer { content, .. }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::ToolResponse { content, .. }
             | Self::Custom { content, .. } => content.has_multimodal(),
             Self::Assistant { .. } => false,
@@ -430,9 +462,9 @@ impl ChatMessage {
     /// Return the names of the tools this message references, in order.
     fn tool_references(&self) -> impl Iterator<Item = &str> {
         let content = match self {
-            Self::System { content }
+            Self::System { content, .. }
             | Self::Developer { content, .. }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::ToolResponse { content, .. }
             | Self::Custom { content, .. } => Some(content),
             Self::Assistant { .. } => None,
@@ -445,6 +477,7 @@ impl From<AssistantMessage> for ChatMessage {
     fn from(value: AssistantMessage) -> Self {
         Self::Assistant {
             content: value.content,
+            task: None,
         }
     }
 }
@@ -1038,6 +1071,7 @@ mod tests {
                 }),
                 strict: Some(true),
                 defer_loading: None,
+                definition: None,
             }]),
         );
 
@@ -1053,6 +1087,7 @@ mod tests {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }
     }
 

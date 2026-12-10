@@ -486,6 +486,7 @@ fn tools_from_proto(tools: Vec<pb::ChatTool>) -> Result<Vec<ChatTool>, Status> {
                 parameters: parameters.map_or(serde_json::Value::Null, serde_json::Value::Object),
                 strict: tool.strict,
                 defer_loading: tool.defer_loading,
+                definition: None,
             })
         })
         .collect()

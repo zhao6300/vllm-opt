@@ -173,6 +173,7 @@ fn tools_join_the_first_system_turn() {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
         ChatTool {
             name: "now".to_string(),
@@ -180,6 +181,7 @@ fn tools_join_the_first_system_turn() {
             parameters: Value::Null,
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ];
     expect![[r#"
@@ -203,6 +205,7 @@ fn tool_payload(parameters: Value) -> crate::error::Result<String> {
         parameters,
         strict: Some(true),
         defer_loading: None,
+        definition: None,
     }];
     let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
     let Prompt::TokenIds(ids) = renderer.render(&req)?.prompt else {
@@ -457,6 +460,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
         strict: None,
         defer_loading: None,
+        definition: None,
     }];
     let encode = |text: &str| tokenizer.encode(text, false).unwrap();
     let output = [

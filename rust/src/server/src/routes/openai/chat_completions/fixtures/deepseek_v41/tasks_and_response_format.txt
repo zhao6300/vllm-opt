@@ -1,0 +1,8 @@
+<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+You are an assistant.
+
+## Response Format:
+
+You MUST strictly adhere to the following schema to reply:
+{"type": "object", "properties": {"answer": {"type": "string"}}, "required": ["answer"]}<｜User｜>best ramen in Tokyo<｜query｜>ramen Tokyo ranking<｜end▁of▁sentence｜><｜User｜>Thanks, and say hi.<｜Assistant｜><think>Greet back.</think>{"answer": "hi"}<｜end▁of▁sentence｜><｜title｜>

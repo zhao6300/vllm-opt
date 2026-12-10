@@ -240,6 +240,7 @@ mod tests {
             }),
             strict,
             defer_loading: None,
+            definition: None,
         }];
         let mut request = ChatRequest {
             tool_context: ResolvedToolContext::new(&[], tools, Some(choice), true).unwrap(),
@@ -287,6 +288,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let gemma4 = ParserSelection::Explicit("gemma4".to_string());
         let gemma4_text = "Sure.<|tool_call>call:search{query:<|\"|>vllm<|\"|>}<tool_call|>";
@@ -412,6 +414,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let schema = serde_json::json!({"type": "object"});
         let build = |tool_choice, structured_outputs| {
@@ -464,6 +467,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
                 strict: Some(true),
                 defer_loading: None,
+                definition: None,
             }];
             let mut request = ChatRequest {
                 tool_context: ResolvedToolContext::new(

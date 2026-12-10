@@ -479,13 +479,13 @@ fn content(value: &ChatContent, message_index: usize) -> Value {
 /// indices of the message they came from.
 pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
     let mut values: Vec<Value> = messages.iter().enumerate().map(|(index, message)| match message {
-        ChatMessage::System { content: value } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
-        ChatMessage::User { content: value } => json!({"role": "user", "content": content(value, index)}),
+        ChatMessage::System { content: value, .. } | ChatMessage::Developer { content: value, .. } => json!({"role": "system", "content": content(value, index)}),
+        ChatMessage::User { content: value, .. } => json!({"role": "user", "content": content(value, index)}),
         ChatMessage::Custom { role, content: value } => json!({"role": role, "content": content(value, index)}),
         ChatMessage::ToolResponse { content: value, tool_call_id } => {
             json!({"role": "tool", "content": content(value, index), "tool_call_id": tool_call_id})
         }
-        ChatMessage::Assistant { content } => {
+        ChatMessage::Assistant { content, .. } => {
             let mut message = json!({"role": "assistant", "content": content.text()});
             if content.iter().any(|block| matches!(block, AssistantContentBlock::Reasoning { .. })) {
                 message["reasoning_content"] = json!(content.iter().filter_map(|block| match block {
@@ -523,7 +523,7 @@ pub(super) fn messages(messages: &[ChatMessage]) -> Vec<Value> {
             .filter(|(message, _)| {
                 !matches!(
                     message,
-                    ChatMessage::System { content } | ChatMessage::Developer { content, .. }
+                    ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. }
                         if content.is_empty()
                 )
             })

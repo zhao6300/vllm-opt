@@ -470,6 +470,7 @@ mod tests {
             parameters,
             strict: None,
             defer_loading: None,
+            definition: None,
         }
     }
 

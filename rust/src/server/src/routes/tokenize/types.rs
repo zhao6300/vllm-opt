@@ -273,6 +273,16 @@ mod tests {
                 }),
                 strict: None,
                 defer_loading: None,
+                definition: json!({
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                    },
+                })
+                .as_object()
+                .cloned(),
             }]
         );
     }
@@ -309,6 +319,7 @@ mod tests {
             messages: vec![ChatMessage::User {
                 content: MessageContent::Text("hi".to_string()),
                 name: None,
+                task: None,
             }],
             add_generation_prompt: true,
             continue_final_message: true,

@@ -222,6 +222,7 @@ fn tools_keep_historical_developer() {
         parameters: Value::Object(Default::default()),
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let request = thinking_request(vec![
         ChatMessage::developer("old instruction", Some(vec![tool])),
@@ -480,6 +481,9 @@ fn reasoning_effort_template_kwarg_selects_effort() {
     assert!(rendered.ends_with("<｜Assistant｜><think>"));
 }
 
+/// Arguments that are not a JSON object render as one `arguments` string
+/// parameter, as deepseek-recipe renders them. V4.1's encoder parses JSON text
+/// twice first, so double-encoded arguments render as their parameters there.
 #[test]
 fn tool_call_arguments_preserve_non_objects_like_recipe() {
     let renderers: [(&dyn ChatRenderer, &str); 2] = [
@@ -514,12 +518,17 @@ fn tool_call_arguments_preserve_non_objects_like_recipe() {
             let prompt = renderer.render(&request).unwrap().prompt.into_text().unwrap();
             let parameters: Vec<_> =
                 prompt.lines().filter(|line| line.contains("parameter name=")).collect();
+            let expected = if tag == " parameter" && arguments.starts_with(r#""{"#) {
+                format!("<｜DSML｜{tag} name=\"query\" string=\"true\">double</｜DSML｜{tag}>")
+            } else {
+                format!(
+                    "<｜DSML｜{tag} name=\"arguments\" string=\"true\">{arguments}</｜DSML｜{tag}>"
+                )
+            };
             assert_eq!(
                 parameters,
-                [format!(
-                    "<｜DSML｜{tag} name=\"arguments\" string=\"true\">{arguments}</｜DSML｜{tag}>"
-                )],
-                "arguments: {arguments:?}, tag: {tag:?}",
+                [expected],
+                "arguments: {arguments:?}, tag: {tag:?}"
             );
         }
     }

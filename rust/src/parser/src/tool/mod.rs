@@ -69,6 +69,11 @@ pub struct Tool {
     /// Whether the tool's schema is loaded on demand (tool search). Only chat
     /// templates consume it; the tool stays callable for parsing and grammars.
     pub defer_loading: Option<bool>,
+    /// The client's `function` object as sent, with the tool's namespace under
+    /// `namespace`, for chat templates that render the declaration whole.
+    /// `None` for a tool declared another way (gRPC, Anthropic, Responses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<serde_json::Map<String, Value>>,
 }
 
 /// One tool-call update emitted while parsing assistant text.

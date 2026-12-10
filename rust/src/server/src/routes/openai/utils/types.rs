@@ -422,16 +422,112 @@ impl StreamOptions {
 // Tools and Function Calling
 // ============================================================================
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Tool {
     #[serde(rename = "type")]
-    #[serde(default = "default_function_tool_type")]
     pub tool_type: String,
     pub function: Function,
     /// Tool-level form of [`Function::defer_loading`]; the function-level value
     /// takes precedence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub defer_loading: Option<bool>,
+    /// The namespace the tool is declared in, a name or `{name, description}`
+    /// (DeepSeek V4.1). The function object may carry it too; this one takes
+    /// precedence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<Value>,
+    /// The `function` object as the client sent it, for renderers that write
+    /// the declaration whole. `None` for a tool built from another API's.
+    #[serde(skip)]
+    pub function_json: Option<Map<String, Value>>,
+}
+
+impl<'de> Deserialize<'de> for Tool {
+    /// Keep the `function` object as sent next to its typed form.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireTool {
+            #[serde(rename = "type")]
+            #[serde(default = "default_function_tool_type")]
+            tool_type: String,
+            function: FunctionWithJson,
+            defer_loading: Option<bool>,
+            namespace: Option<Value>,
+        }
+
+        let tool = WireTool::deserialize(deserializer)?;
+        Ok(Self {
+            tool_type: tool.tool_type,
+            function: tool.function.function,
+            defer_loading: tool.defer_loading,
+            namespace: tool.namespace,
+            function_json: Some(tool.function.json),
+        })
+    }
+}
+
+/// A [`Function`] and the object it was read from, keys in order.
+struct FunctionWithJson {
+    function: Function,
+    json: Map<String, Value>,
+}
+
+impl<'de> Deserialize<'de> for FunctionWithJson {
+    /// Read each field of the object once: the known ones into their typed
+    /// form, so an error names the field, then back into the object.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FunctionVisitor;
+
+        impl<'de> Visitor<'de> for FunctionVisitor {
+            type Value = FunctionWithJson;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a function object")
+            }
+
+            fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                fn to_json<T: Serialize, E: de::Error>(value: &T) -> Result<Value, E> {
+                    serde_json::to_value(value).map_err(E::custom)
+                }
+                let mut name = None;
+                let mut function = Function {
+                    name: String::new(),
+                    description: None,
+                    parameters: None,
+                    strict: None,
+                    defer_loading: None,
+                };
+                let mut json = Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    let value = match key.as_str() {
+                        "name" => to_json(name.insert(map.next_value::<String>()?))?,
+                        "description" => to_json(&{
+                            function.description = map.next_value()?;
+                            &function.description
+                        })?,
+                        "parameters" => to_json(&{
+                            function.parameters = map.next_value()?;
+                            &function.parameters
+                        })?,
+                        "strict" => to_json(&{
+                            function.strict = map.next_value()?;
+                            function.strict
+                        })?,
+                        "defer_loading" => to_json(&{
+                            function.defer_loading = map.next_value()?;
+                            function.defer_loading
+                        })?,
+                        _ => map.next_value::<Value>()?,
+                    };
+                    json.insert(key, value);
+                }
+                function.name = name.ok_or_else(|| de::Error::missing_field("name"))?;
+                Ok(FunctionWithJson { function, json })
+            }
+        }
+
+        deserializer.deserialize_map(FunctionVisitor)
+    }
 }
 
 fn default_function_tool_type() -> String {
@@ -469,6 +565,7 @@ impl From<Function> for ChatTool {
             parameters: parameters.map_or(Value::Null, Value::Object),
             strict,
             defer_loading,
+            definition: None,
         }
     }
 }
@@ -479,6 +576,10 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub tool_type: String,
     pub function: FunctionCallResponse,
+    /// The namespace of the called tool (DeepSeek V4.1), when it was declared
+    /// in one; `function.name` is then the name inside it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -486,6 +587,10 @@ pub struct FunctionCallResponse {
     pub name: String,
     #[serde(default)]
     pub arguments: Option<String>,
+    /// Request-only form of [`ToolCall::namespace`]; the tool-call value
+    /// takes precedence.
+    #[serde(default, skip_serializing)]
+    pub namespace: Option<String>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -496,6 +601,8 @@ pub struct ToolCallDelta {
     #[serde(rename = "type")]
     pub tool_type: Option<String>,
     pub function: Option<FunctionCallDelta>,
+    /// See [`ToolCall::namespace`]; set on the first delta of a call.
+    pub namespace: Option<String>,
 }
 
 #[serde_with::skip_serializing_none]
@@ -625,11 +732,15 @@ pub enum ChatMessage {
     System {
         content: MessageContent,
         name: Option<String>,
+        /// The JSON schema the reply must follow, stated in this message.
+        response_format: Option<Value>,
     },
     #[serde(rename = "user")]
     User {
         content: MessageContent,
         name: Option<String>,
+        /// A task the model performs after this turn instead of replying.
+        task: Option<String>,
     },
     #[serde(rename = "assistant")]
     Assistant {
@@ -639,6 +750,9 @@ pub enum ChatMessage {
         /// Reasoning content for reasoning-capable models. Its aliases are
         /// folded in by `normalize_reasoning_aliases`.
         reasoning: Option<String>,
+        /// A task the model performs after this turn, such as titling the
+        /// conversation.
+        task: Option<String>,
     },
     #[serde(rename = "tool")]
     Tool {
@@ -652,6 +766,8 @@ pub enum ChatMessage {
         content: MessageContent,
         tools: Option<Vec<Tool>>,
         name: Option<String>,
+        /// The JSON schema the reply must follow, stated in this message.
+        response_format: Option<Value>,
     },
     /// Message with a role outside the OpenAI set, such as `root`. Chat
     /// templates receive the role string unchanged.

@@ -3401,7 +3401,7 @@ impl ChatRenderer for FakeRenderBackend {
         let mut prompt = String::new();
         for message in &request.messages {
             let mut text = message.text_content()?;
-            if let vllm_chat::ChatMessage::Assistant { content } = message {
+            if let vllm_chat::ChatMessage::Assistant { content, .. } = message {
                 for block in content {
                     if let vllm_chat::AssistantContentBlock::ToolCall(call) = block {
                         text.push_str(&format!(" {}({})", call.name, call.arguments));
@@ -3782,6 +3782,7 @@ impl ChatRenderer for FakeImagePadRenderer {
         for message in &request.messages {
             if let vllm_chat::ChatMessage::User {
                 content: vllm_chat::ChatContent::Parts(parts),
+                ..
             } = message
             {
                 for part in parts {

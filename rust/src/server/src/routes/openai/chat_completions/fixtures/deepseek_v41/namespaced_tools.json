@@ -1,0 +1,116 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "tools": [
+    {
+      "type": "function",
+      "namespace": {
+        "name": "weather",
+        "description": "Weather service tools."
+      },
+      "function": {
+        "name": "get_forecast",
+        "description": "Forecast for a city.",
+        "strict": true,
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "city": {
+              "type": "string"
+            },
+            "days": {
+              "type": "integer"
+            }
+          },
+          "required": [
+            "city"
+          ]
+        },
+        "x-cost": null,
+        "examples": [
+          {
+            "city": "Paris"
+          }
+        ]
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "namespace": "calendar",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "title": {
+              "type": "string"
+            }
+          }
+        },
+        "name": "create_event"
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "plain",
+        "description": null
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are an assistant."
+    },
+    {
+      "role": "user",
+      "content": "Plan a picnic in Paris."
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "Check the weather, then book it.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_0",
+          "type": "function",
+          "namespace": "weather",
+          "function": {
+            "name": "get_forecast",
+            "arguments": "\"{\\\"city\\\": \\\"Paris\\\", \\\"days\\\": 2}\""
+          }
+        },
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "calendar::create_event",
+            "arguments": "{\"title\": \"Picnic\"}"
+          }
+        },
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "plain",
+            "arguments": "[1, 2]"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_0",
+      "content": "sunny"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "booked"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "ok"
+    }
+  ]
+}

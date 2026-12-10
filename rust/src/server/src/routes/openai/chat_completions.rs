@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 pub(crate) mod convert;
+#[cfg(test)]
+mod deepseek_v41_tests;
+mod namespaces;
 mod types;
 mod validate;
 
@@ -221,6 +224,7 @@ async fn collect_chat_completion(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        tool_namespaces,
     }: ResponseOptions,
 ) -> Result<ChatCompletionResponse, ApiError> {
     let return_tokens_as_token_ids =
@@ -258,13 +262,18 @@ async fn collect_chat_completion(
             .to_string();
     let tool_calls = message
         .tool_calls()
-        .map(|call| ToolCall {
-            id: call.id.clone(),
-            tool_type: "function".to_string(),
-            function: FunctionCallResponse {
-                name: call.name.clone(),
-                arguments: Some(call.arguments.clone()),
-            },
+        .map(|call| {
+            let (namespace, name) = tool_namespaces.split(&call.name);
+            ToolCall {
+                id: call.id.clone(),
+                tool_type: "function".to_string(),
+                function: FunctionCallResponse {
+                    name: name.to_string(),
+                    arguments: Some(call.arguments.clone()),
+                    namespace: None,
+                },
+                namespace: namespace.map(str::to_string),
+            }
         })
         .collect::<Vec<_>>();
     let logprobs = if requested_logprobs && include_output_metadata {
@@ -407,6 +416,7 @@ async fn chat_completion_chunk_stream(
         return_tokens_as_token_ids,
         return_weight_versions,
         is_named_tool_choice,
+        tool_namespaces,
     }: ResponseOptions,
     mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
 ) -> Result<(), ApiError> {
@@ -560,10 +570,14 @@ async fn chat_completion_chunk_stream(
                     tool_call_name = %name,
                     "starting new tool call"
                 );
+                let (namespace, name) = tool_namespaces.split(&name);
+                let (namespace, name) = (namespace.map(str::to_string), name.to_string());
                 if let Some(pending_chunk) = pending_chunk.as_mut() {
-                    pending_chunk.push_tool_call_start(tool_index, id, name);
+                    pending_chunk.push_tool_call_start(tool_index, id, name, namespace);
                 } else {
-                    yield_chunk!(tool_call_start_chunk(&envelope, tool_index, id, name));
+                    yield_chunk!(tool_call_start_chunk(
+                        &envelope, tool_index, id, name, namespace
+                    ));
                 }
             }
             Ok(ChatEvent::ToolCallArgumentsDelta { index, delta }) => {
@@ -736,7 +750,13 @@ impl PendingChatChunk {
     }
 
     /// Append the OpenAI tool-call-start representation to the buffered delta.
-    fn push_tool_call_start(&mut self, index: u32, id: String, name: String) {
+    fn push_tool_call_start(
+        &mut self,
+        index: u32,
+        id: String,
+        name: String,
+        namespace: Option<String>,
+    ) {
         self.delta.tool_calls.get_or_insert_with(Vec::new).push(ToolCallDelta {
             index,
             id: Some(id),
@@ -745,6 +765,7 @@ impl PendingChatChunk {
                 name: Some(name),
                 arguments: None,
             }),
+            namespace,
         });
     }
 
@@ -758,6 +779,7 @@ impl PendingChatChunk {
                 name: None,
                 arguments: Some(delta),
             }),
+            namespace: None,
         });
     }
 
@@ -862,6 +884,7 @@ fn tool_call_start_chunk(
     tool_index: u32,
     id: String,
     name: String,
+    namespace: Option<String>,
 ) -> ChatCompletionStreamResponse {
     let mut chunk = ChatCompletionStreamResponse::new(envelope);
     chunk.choices.push(ChatCompletionStreamChoice {
@@ -874,6 +897,7 @@ fn tool_call_start_chunk(
                     name: Some(name),
                     arguments: None,
                 }),
+                namespace,
             }]),
             ..Default::default()
         },
@@ -898,6 +922,7 @@ fn tool_call_arguments_chunk(
                     name: None,
                     arguments: Some(delta),
                 }),
+                namespace: None,
             }]),
             ..Default::default()
         },

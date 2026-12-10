@@ -812,6 +812,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let mut parser = Qwen3CoderToolParser::new(&tools, &tokenizer());
         let output = parser

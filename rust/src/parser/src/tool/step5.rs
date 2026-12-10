@@ -84,6 +84,7 @@ mod tests {
             }}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let call = "<tool_call>\n<function=convert>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=empty>\nNone\n</parameter>\n<parameter=text>\nNone\n</parameter>\n<parameter=payload>\n{\"city\":\"杭州\"}\n</parameter>\n</function>\n</tool_call>";
         let input = format!("answer\n\n{call}{call}");

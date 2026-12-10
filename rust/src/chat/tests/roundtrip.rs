@@ -1560,6 +1560,7 @@ fn test_tools() -> Vec<ChatTool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
         ChatTool {
             name: "add".to_string(),
@@ -1578,6 +1579,7 @@ fn test_tools() -> Vec<ChatTool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ]
 }

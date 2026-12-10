@@ -940,6 +940,7 @@ mod tests {
             parameters: serde_json::json!({ "type": "object" }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         for prefix in ["", "Writing it. "] {
             let tokenizer = TestTokenizer::new()

@@ -285,11 +285,11 @@ impl ContentCapabilities {
         match message {
             // Media parts were probed in a user message, where a media-only
             // template may drop the text parts beside them.
-            ChatMessage::User { content } => match self.renders_media(content) {
+            ChatMessage::User { content, .. } => match self.renders_media(content) {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content } => {
+            ChatMessage::System { content, .. } => {
                 self.typed_system && self.renders_media(content) != Some(false)
             }
             ChatMessage::Assistant { .. } => self.typed_assistant,

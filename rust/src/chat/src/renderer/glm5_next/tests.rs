@@ -91,6 +91,7 @@ fn tool_request(count: usize) -> ChatRequest {
         parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
         strict: Some(true),
         defer_loading: None,
+        definition: None,
     }];
     let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
     ChatRequest {

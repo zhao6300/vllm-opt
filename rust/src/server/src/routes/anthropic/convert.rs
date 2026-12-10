@@ -213,6 +213,8 @@ fn function_tool(tool: AnthropicTool) -> Tool {
             defer_loading: tool.defer_loading,
         },
         defer_loading: None,
+        namespace: None,
+        function_json: None,
     }
 }
 
@@ -335,6 +337,7 @@ fn convert_system(
         out.push(ChatMessage::System {
             content: ChatContent::Text(parts.concat()),
             name: None,
+            response_format: None,
         });
     }
 }
@@ -355,6 +358,7 @@ fn convert_messages(
                 out.push(ChatMessage::System {
                     content: ChatContent::Text(text),
                     name: None,
+                    response_format: None,
                 });
             }
             continue;
@@ -374,6 +378,7 @@ fn convert_messages(
                     out.push(ChatMessage::User {
                         content,
                         name: None,
+                        task: None,
                     });
                 }
             }
@@ -382,6 +387,7 @@ fn convert_messages(
                 name: None,
                 tool_calls: (!converted.tool_calls.is_empty()).then_some(converted.tool_calls),
                 reasoning: (!converted.reasoning.is_empty()).then(|| converted.reasoning.concat()),
+                task: None,
             }),
             Role::System => unreachable!("system messages are handled above"),
         }
@@ -424,7 +430,9 @@ fn convert_blocks(
                 function: FunctionCallResponse {
                     name: name.unwrap_or_default(),
                     arguments: Some(python_json_dumps(&Value::Object(input.unwrap_or_default()))),
+                    namespace: None,
                 },
+                namespace: None,
             }),
             ContentBlock::ToolResult {
                 tool_use_id,
@@ -536,6 +544,7 @@ fn convert_user_tool_result(
                     .collect(),
             ),
             name: None,
+            task: None,
         });
     }
 }

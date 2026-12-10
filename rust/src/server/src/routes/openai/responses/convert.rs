@@ -958,7 +958,7 @@ mod tests {
                 name: "crm__get_contact".to_string(),
             }))
         );
-        let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
+        let ChatMessage::Assistant { content, .. } = &prepared.chat_request.messages[1] else {
             panic!("assistant turn: {:?}", prepared.chat_request.messages);
         };
         assert!(

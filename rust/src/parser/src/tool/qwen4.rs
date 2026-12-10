@@ -230,6 +230,7 @@ mod tests {
             description: None,
             strict: None,
             defer_loading: None,
+            definition: None,
             parameters,
         }
     }

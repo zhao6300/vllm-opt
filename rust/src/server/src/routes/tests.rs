@@ -650,9 +650,9 @@ fn render_fake_message_content(
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
     match message {
-        ChatMessage::System { content }
+        ChatMessage::System { content, .. }
         | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
+        | ChatMessage::User { content, .. }
         | ChatMessage::ToolResponse { content, .. }
         | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
         ChatMessage::Assistant { .. } => message.text_content(),
@@ -11957,6 +11957,100 @@ async fn named_tool_choice_uses_stop_finish_reason() {
         assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
         assert!(!text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
     }
+}
+
+/// A call to a namespaced tool reports the namespace apart from the name
+/// inside it, in both response modes; other calls carry no namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn namespaced_tool_calls_report_the_namespace_apart() {
+    let mut results = Vec::new();
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            vec![
+                (
+                    bytes_to_token_ids(
+                        b"<tool_call>\n{\"name\":\"weather::get_forecast\", \"arguments\":{\"city\":\"Paris\"}}\n</tool_call>",
+                    ),
+                    None,
+                ),
+                (
+                    bytes_to_token_ids(
+                        b"<tool_call>\n{\"name\":\"plain\", \"arguments\":{}}\n</tool_call>",
+                    ),
+                    Some(EngineCoreFinishReason::Stop),
+                ),
+            ],
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "Qwen/Qwen1.5-0.5B-Chat",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "namespace": {"name": "weather", "description": "Weather"},
+                                    "function": {"name": "get_forecast", "parameters": {"type": "object"}}
+                                },
+                                {"type": "function", "function": {"name": "plain"}}
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+        let tool_calls: Vec<_> = if stream {
+            sse_json_payloads(&text)
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .map(|delta| {
+                    let mut delta = delta.clone();
+                    delta.as_object_mut().unwrap().remove("id");
+                    delta.to_string()
+                })
+                .collect()
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+            (json["choices"][0]["message"]["tool_calls"].as_array().expect("tool calls"))
+                .iter()
+                .map(|call| {
+                    let mut call = call.clone();
+                    call.as_object_mut().unwrap().remove("id");
+                    call.to_string()
+                })
+                .collect()
+        };
+        results.push(format!("stream={stream}:\n{}", tool_calls.join("\n")));
+    }
+
+    expect_test::expect![[r#"
+        stream=false:
+        {"namespace":"weather","type":"function","function":{"name":"get_forecast","arguments":"{\"city\":\"Paris\"}"}}
+        {"function":{"name":"plain","arguments":"{}"},"type":"function"}
+        stream=true:
+        {"index":0,"namespace":"weather","type":"function","function":{"name":"get_forecast"}}
+        {"index":0,"function":{"arguments":"{\"city\":\"Paris\"}"}}
+        {"index":1,"function":{"name":"plain"},"type":"function"}
+        {"index":1,"function":{"arguments":"{}"}}"#]].assert_eq(&results.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
