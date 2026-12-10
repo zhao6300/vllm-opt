@@ -226,51 +226,20 @@ class QSAIndexer(nn.Module):
         )
         return raw, compressed
 
-    def forward(
+    def update_caches(
         self,
         projected_qk: torch.Tensor,
         positions: torch.Tensor,
-        out: torch.Tensor | None = None,
+        metadata: tuple[QSAIndexerMetadata, QSAIndexerMetadata],
         *,
         attn: "Qwen4ExpQSAAttention",
         qkv: torch.Tensor | None = None,
         slot_mapping: torch.Tensor | None = None,
         main_kv_cache: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
-        """Update indexer caches and select compressed blocks from pre-projected Q/K.
-
-        Returns the selection `[num_tokens, block_topk]`: each row's top-k
-        compressed block IDs (request-relative, valid entries first, -1
-        padded). Attention covers those blocks' tokens plus the open group's
-        causal tail, which follows from the row's query position.
-
-        With `attn.use_fused_qsa_prepare`, the same launch also writes
-        `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
-        its Q and gate from `qkv`, returned as the second element (None
-        otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
-        read in that mode.
-        """
-        metadata = self._metadata()
-        if metadata is None:
-            # Preserve step-0 indices when later MTP steps reuse the buffer.
-            if self.skip_topk and out is not None:
-                return out, None
-            result = torch.full(
-                (projected_qk.shape[0], self.block_topk),
-                -1,
-                dtype=torch.int32,
-                device=projected_qk.device,
-            )
-            if out is not None:
-                out.copy_(result)
-                return out, None
-            return result, None
-
+        """Write the batch's raw and compressed indexer keys, and return the
+        prepared indexer Q with the fused main outputs (see `forward`)."""
         from .ops.qsa import qsa_compress_groups_with_ratio, qsa_store_cache_rows
-        from .ops.qsa_indexer import (
-            qsa_select_paged_decode,
-            qsa_select_paged_prefill,
-        )
 
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
@@ -393,12 +362,71 @@ class QSAIndexer(nn.Module):
                     raw_metadata.slot_mapping,
                     position_rows,
                 )
+        return q, main_outputs
+
+    def forward(
+        self,
+        projected_qk: torch.Tensor,
+        positions: torch.Tensor,
+        out: torch.Tensor | None = None,
+        *,
+        attn: "Qwen4ExpQSAAttention",
+        qkv: torch.Tensor | None = None,
+        slot_mapping: torch.Tensor | None = None,
+        main_kv_cache: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor] | None]:
+        """Update indexer caches and select compressed blocks from pre-projected Q/K.
+
+        Returns the selection `[num_tokens, block_topk]`: each row's top-k
+        compressed block IDs (request-relative, valid entries first, -1
+        padded). Attention covers those blocks' tokens plus the open group's
+        causal tail, which follows from the row's query position.
+
+        With `attn.use_fused_qsa_prepare`, the same launch also writes
+        `attn`'s K/V into `main_kv_cache` at `slot_mapping` and prepares
+        its Q and gate from `qkv`, returned as the second element (None
+        otherwise). `qkv`, `slot_mapping` and `main_kv_cache` are only
+        read in that mode.
+        """
+        metadata = self._metadata()
+        if metadata is None:
+            # Preserve step-0 indices when later MTP steps reuse the buffer.
+            if self.skip_topk and out is not None:
+                return out, None
+            result = torch.full(
+                (projected_qk.shape[0], self.block_topk),
+                -1,
+                dtype=torch.int32,
+                device=projected_qk.device,
+            )
+            if out is not None:
+                out.copy_(result)
+                return out, None
+            return result, None
+
+        from .ops.qsa_indexer import (
+            qsa_select_paged_decode,
+            qsa_select_paged_prefill,
+        )
+
+        q, main_outputs = self.update_caches(
+            projected_qk,
+            positions,
+            metadata,
+            attn=attn,
+            qkv=qkv,
+            slot_mapping=slot_mapping,
+            main_kv_cache=main_kv_cache,
+        )
 
         if self.skip_topk:
             if out is None:
                 raise RuntimeError("QSA top-k reuse requires an output buffer")
             return out, main_outputs
 
+        raw_metadata, compressed_metadata = metadata
+        num_tokens = raw_metadata.num_actual_tokens
+        compressed_key_cache = self.compressed_key_cache.kv_cache
         if out is None:
             out = torch.empty(
                 num_tokens, self.block_topk, dtype=torch.int32, device=q.device

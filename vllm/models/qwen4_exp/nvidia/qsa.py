@@ -1120,11 +1120,56 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             positions=selected_positions,
         )
 
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-    ) -> torch.Tensor:
+    def write_kv(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> None:
+        """Write the tokens' K/V and indexer keys without selecting or attending.
+
+        For rows whose attention output nothing reads, such as the MTP draft
+        prefill rows before each request's last token (see
+        `SpeculativeConfig.mtp_context_kv_only`).
+        """
+        metadata = get_forward_context().attn_metadata
+        if isinstance(metadata, list):
+            metadata = metadata[0]
+        if not isinstance(metadata, dict):
+            return
+        if self.index_group is not None:
+            raise NotImplementedError("QSA KV-only writes do not support HiSparse")
+        if self.kv_cache.numel() == 0:
+            raise RuntimeError("QSA main K/V cache is not bound")
+        qkv, projected_qk, _, key, value, _ = self._project_inputs(
+            positions, hidden_states
+        )
+        slot_mapping = metadata[self.layer_name].slot_mapping
+        indexer_metadata = self.indexer._metadata()  # noqa: SLF001
+        assert indexer_metadata is not None
+        _, main_outputs = self.indexer.update_caches(
+            projected_qk,
+            positions,
+            indexer_metadata,
+            attn=self,
+            qkv=qkv,
+            slot_mapping=slot_mapping,
+            main_kv_cache=self.kv_cache,
+        )
+        if main_outputs is None:
+            assert key is not None and value is not None
+            num_rows = slot_mapping.shape[0]
+            self.impl.do_kv_cache_update(
+                self, key[:num_rows], value[:num_rows], self.kv_cache, slot_mapping
+            )
+
+    def _project_inputs(
+        self, positions: torch.Tensor, hidden_states: torch.Tensor
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+        torch.Tensor | None,
+    ]:
+        """Return qkv, the indexer's projected Q/K, and the main query, key,
+        value and gate, which are None when the fused prepare makes them."""
         qkv, _ = self.qkv_proj(hidden_states)
         if self.fuse_indexer_projection:
             qkv, projected_qk = qkv.split(
@@ -1142,6 +1187,17 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             # Norm/RoPE/gate and the K/V cache write happen inside _run_qsa.
             query = key = value = gate = None
+        return qkv, projected_qk, query, key, value, gate
+
+    def forward(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> torch.Tensor:
+        qkv, projected_qk, query, key, value, gate = self._project_inputs(
+            positions, hidden_states
+        )
+        num_tokens = hidden_states.shape[0]
         attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
         self._run_qsa(
             projected_qk,

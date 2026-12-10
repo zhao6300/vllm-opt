@@ -9,6 +9,8 @@ class MultiModuleMTPSpeculatorConfig(MTPSpeculatorConfig):
         "MultiModuleMTPSpeculator"
     )
     supports_pcp = False
+    # MultiModuleMTPSpeculator has no context KV-only draft prefill.
+    supported_options = MTPSpeculatorConfig.supported_options - {"mtp_context_kv_only"}
     # Each draft step runs its own MTP module.
     one_token_draft_decodes = False
 

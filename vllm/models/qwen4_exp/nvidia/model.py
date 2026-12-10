@@ -451,6 +451,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
             return hidden_states, mlp_out, injection, captured_aux
         return hidden_states, mlp_out, injection
 
+    def write_attention_kv(
+        self,
+        hidden_states: torch.Tensor,
+        prev_block_output: BlockOutput,
+        positions: torch.Tensor,
+    ) -> None:
+        """Run `forward` up to the attention's K/V and indexer cache writes.
+
+        For a QSA layer without PLE: the attention output and everything after
+        it (MLP, the next HC combine) are skipped.
+        """
+        assert self.ple is None and isinstance(self.self_attn, Qwen4ExpQSAAttention)
+        _, block_input, _ = self.attn_hyper_connection.combine_and_mix(
+            hidden_states, prev_block_output, None
+        )
+        if self.use_hc_sequence_parallel:
+            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        self.self_attn.write_kv(positions, block_input)
+
 
 class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
     """Expose Qwen4Exp routed experts through vLLM's EPLB protocol."""

@@ -61,6 +61,7 @@ from .model import (
     Qwen4ExpSparseMoeBlock,
     get_qsa_topk_buffer_width,
 )
+from .qsa import Qwen4ExpQSAAttention
 
 
 def _remap_ignored_layers(
@@ -329,19 +330,45 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def forward(
+    def supports_context_kv_only(self) -> bool:
+        """Whether `write_draft_kv` can serve every draft layer."""
+        return self.num_mtp_layers == 1 and all(
+            isinstance(layer.self_attn, Qwen4ExpQSAAttention)
+            and layer.self_attn.index_group is None
+            for layer in self.layers
+        )
+
+    def write_draft_kv(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        """Write the draft layer's K/V and indexer caches for the tokens,
+        without attention, MoE or the final mixer.
+
+        The draft layer's input at a token depends only on that token's
+        embedding and backbone hidden state, so these are the caches `forward`
+        writes, up to kernel-choice rounding.
+        """
+        hidden_states, prev_block_output = self._layer_inputs(
+            input_ids, positions, hidden_states, None
+        )
+        self.layers[0].write_attention_kv(hidden_states, prev_block_output, positions)
+
+    def _layer_inputs(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
-        hidden_states: torch.Tensor | None = None,
-        intermediate_tensors: IntermediateTensors | None = None,
-        inputs_embeds: torch.Tensor | None = None,
-        spec_step_idx: int = 0,
-    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+        hidden_states: torch.Tensor,
+        inputs_embeds: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fuse the token embedding and the backbone hidden into the draft
+        layer's multi-stream input and pending block output, sharded for HC
+        sequence parallelism."""
         hc_count = self.hc_count
         hidden_size = self.hidden_size
 
-        assert hidden_states is not None
         if inputs_embeds is None:
             assert input_ids is not None
             inputs_embeds = self.embed_input_ids(input_ids)
@@ -367,8 +394,6 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         hidden_states = hidden_states.flatten(-2)
         prev_block_output = inputs_embeds
 
-        current_step_idx = spec_step_idx % self.num_mtp_layers
-        full_num_tokens = positions.shape[-1]
         if self.use_hc_sequence_parallel:
             if (
                 self.use_sequence_parallel
@@ -382,6 +407,26 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             hidden_states = sp_shard(hidden_states)
             # The FC output is already complete and needs only a slice.
             prev_block_output = sp_shard(prev_block_output)
+        return hidden_states, prev_block_output
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor | None = None,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        spec_step_idx: int = 0,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
+        hc_count = self.hc_count
+        hidden_size = self.hidden_size
+
+        assert hidden_states is not None
+        hidden_states, prev_block_output = self._layer_inputs(
+            input_ids, positions, hidden_states, inputs_embeds
+        )
+        current_step_idx = spec_step_idx % self.num_mtp_layers
+        full_num_tokens = positions.shape[-1]
         layer = self.layers[current_step_idx]
         hidden_states, block_output, injection = layer(
             hidden_states=hidden_states,
@@ -477,6 +522,17 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
+
+    def supports_context_kv_only(self) -> bool:
+        return self.model.supports_context_kv_only()
+
+    def write_draft_kv(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        self.model.write_draft_kv(input_ids, positions, hidden_states)
 
     def forward(
         self,

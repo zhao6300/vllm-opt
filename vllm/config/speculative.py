@@ -128,6 +128,7 @@ _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
     "draft_lm_head_quantization",
     "index_share_for_mtp_iteration",
+    "mtp_context_kv_only",
     "xpress_topc",
     "speculator_options",
 )
@@ -637,6 +638,14 @@ class SpeculativeConfig:
     run without speculation. Keep the rest of the speculative config as on the
     decode instance; adaptive verification and dynamic speculative decoding are
     turned off."""
+
+    mtp_context_kv_only: bool | None = None
+    """When true, an MTP draft prefill that does not replay a FULL cudagraph
+    (batches with prefill or mixed tokens) writes only the draft layer's K/V
+    and indexer caches for each request's tokens, and runs the full draft layer
+    (attention, MoE, final mixer) only on each request's last token, the only
+    row drafting reads. Requires method="mtp" with a single-module draft model
+    that supports it (Qwen4Exp on NVIDIA GPUs) and data parallel size 1."""
 
     @staticmethod
     def _acceptance_length_to_rates(length: float, n: int) -> list[float]:

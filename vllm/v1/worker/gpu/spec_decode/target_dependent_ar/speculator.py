@@ -9,6 +9,7 @@ from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import BatchDescriptor, set_forward_context
 from vllm.triton_utils import tl, triton
+from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.spec_decode.autoregressive.cudagraph_utils import (
@@ -231,18 +232,16 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             assert self.prefill_cudagraph_manager is not None
             self.prefill_cudagraph_manager.run_fullgraph(prefill_batch_desc)
         else:
-            # The target model's attention metadata and slot mappings
-            # can directly be used for draft prefill, because of the
-            # identical batch shape and KV cache layout.
-            self._prefill(
-                num_reqs,
-                prefill_batch_desc.num_tokens,
+            self._prefill_outside_full_graph(
+                input_batch,
+                num_rejected,
+                prefill_batch_desc,
                 attn_metadata,
                 slot_mappings,
-                num_tokens_across_dp=num_tokens_across_dp,
-                cudagraph_runtime_mode=prefill_batch_desc.cg_mode,
+                num_tokens_across_dp,
                 mm_inputs=mm_inputs,
                 skip_sample=num_speculative_tokens == 0,
+                dummy_run=dummy_run,
             )
         self.on_prefill_end(num_reqs)
 
@@ -336,6 +335,34 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
             hidden_states = ret_hidden_states
         return last_hidden_states, hidden_states
 
+    def _prefill_outside_full_graph(
+        self,
+        input_batch: InputBatch,
+        # [num_reqs]
+        num_rejected: torch.Tensor,
+        batch_desc: BatchExecutionDescriptor,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        mm_inputs: tuple[list[torch.Tensor], torch.Tensor] | None,
+        skip_sample: bool,
+        dummy_run: bool,
+    ) -> None:
+        """Run the draft prefill eagerly or with PIECEWISE cudagraphs."""
+        # The target model's attention metadata and slot mappings
+        # can directly be used for draft prefill, because of the
+        # identical batch shape and KV cache layout.
+        self._prefill(
+            input_batch.num_reqs,
+            batch_desc.num_tokens,
+            attn_metadata,
+            slot_mappings,
+            num_tokens_across_dp=num_tokens_across_dp,
+            cudagraph_runtime_mode=batch_desc.cg_mode,
+            mm_inputs=mm_inputs,
+            skip_sample=skip_sample,
+        )
+
     def _prefill(
         self,
         num_reqs: int,
@@ -349,11 +376,6 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
     ) -> None:
         last_token_indices = self.last_token_indices[:num_reqs]
         positions = self.input_buffers.positions[last_token_indices]
-        # The output hidden state at position P (= positions) and the token id
-        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
-        # position before the sampled token, so the net adjustment is +1.
-        sample_src_positions = positions + 1
-        idx_mapping = self.idx_mapping[:num_reqs]
 
         last_hidden_states, hidden_states = self._run_model(
             num_tokens,
@@ -370,12 +392,35 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if skip_sample:
             # No drafts are needed; this pass only keeps the drafter KV in sync.
             return
+        self._sample_prefill_drafts(
+            num_reqs,
+            last_token_indices,
+            positions,
+            last_hidden_states,
+            hidden_states,
+        )
 
-        sample_hidden_states = last_hidden_states[last_token_indices]
+    def _sample_prefill_drafts(
+        self,
+        num_reqs: int,
+        # The output row of each request's last prefill token.
+        rows: torch.Tensor | slice,
+        # [num_reqs]
+        positions: torch.Tensor,
+        last_hidden_states: torch.Tensor,
+        hidden_states: torch.Tensor,
+    ) -> None:
+        """Sample draft token zero from the draft prefill output and prepare
+        the inputs of the first draft decode step."""
+        # The output hidden state at position P (= positions) and the token id
+        # at P+1 are used to draft the token at P+2. Sampling keys a draw by the
+        # position before the sampled token, so the net adjustment is +1.
+        sample_src_positions = positions + 1
+        sample_hidden_states = last_hidden_states[rows]
         self.draft_tokens[:num_reqs, 0] = self.sample_draft(
             sample_hidden_states,
             sample_src_positions,
-            idx_mapping,
+            self.idx_mapping[:num_reqs],
             self.temperature,
             self.seeds,
             self.current_draft_step,
@@ -384,7 +429,7 @@ class TargetDependentARSpeculator(AutoRegressiveSpeculator):
         if last_hidden_states is hidden_states:
             self.hidden_states[:num_reqs] = sample_hidden_states
         else:
-            self.hidden_states[:num_reqs] = hidden_states[last_token_indices]
+            self.hidden_states[:num_reqs] = hidden_states[rows]
         self.input_buffers.positions[:num_reqs] = positions
         self.sample_src_positions[:num_reqs] = sample_src_positions
 
