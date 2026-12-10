@@ -231,3 +231,29 @@ fn structural_tag_respects_parameter_schemas_and_strict() {
         }
     }
 }
+
+/// A stream cut inside a JSON value keeps the call with the value as written so
+/// far; a cut invoke tag has no name yet, so only the text before it remains.
+#[test]
+fn truncated_call_keeps_the_arguments_written_so_far() {
+    let calls = concat!(
+        "summary\n\n<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"query\" string=\"true\">a</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"items\" string=\"false\">[1, 2",
+    );
+    let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
+    let output = collect_stream(parser.as_mut(), &[calls]);
+    assert_eq!(output.normal_text(), "summary");
+    assert_eq!(output.calls().len(), 1);
+    assert_eq!(
+        output.calls()[0].arguments,
+        r#"{"query": "a", "items": [1, 2"#
+    );
+
+    let cut_tag = "summary\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"loo";
+    let mut parser = DeepSeekV41ToolParser::create(&tools(), Arc::new(tokenizer())).unwrap();
+    let output = collect_stream(parser.as_mut(), &[cut_tag]);
+    assert_eq!(output.normal_text(), "summary");
+    assert!(output.calls().is_empty());
+}

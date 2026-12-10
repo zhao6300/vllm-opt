@@ -13,7 +13,7 @@ use super::utils::{
     parse_buffered_event_attributed, partial_prefix_len, safe_text_len, safe_text_len_mul,
     take_until_marker,
 };
-use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
+use super::{JsonStyle, OpenToolCall, Result, ToolParserOutput};
 use crate::tool::Tool;
 
 mod deepseek_v32;
@@ -356,18 +356,32 @@ impl DeepSeekDsmlToolParser {
         Ok(())
     }
 
+    /// Flush at the end of the stream.
+    ///
+    /// A stream cut inside an invoke (`max_tokens`) keeps the call with the
+    /// arguments written so far, as the OpenAI API returns a call cut by
+    /// `max_tokens` and as Python's parser engine does: the streamed deltas
+    /// already reached the client, and a value still buffered is appended as
+    /// written. A cut invoke tag has no name yet, so nothing of it is kept.
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        match self.mode {
-            DsmlMode::Text => {
-                output.push_text(drop_trailing_partial(&self.buffer.text, &self.markers));
+        let rest = drop_trailing_partial(&self.buffer.text, &self.markers);
+        match &mut self.mode {
+            DsmlMode::Text => output.push_text(rest),
+            DsmlMode::Invoke { call, body } => {
+                match body {
+                    InvokeBody::Parameters => {}
+                    InvokeBody::Parameter => call.arguments.push(rest),
+                    InvokeBody::BufferedParameter { name, .. } => {
+                        call.arguments.open_raw_json(name);
+                        call.arguments.push(rest);
+                    }
+                }
+                if let Some(delta) = call.take_delta() {
+                    output.push_call(delta);
+                }
             }
-            DsmlMode::Done => {}
-            DsmlMode::ToolBlock | DsmlMode::Invoke { .. } => {
-                return Err(ToolParserError::IncompleteToolCall {
-                    parser: "DeepSeek DSML",
-                });
-            }
+            DsmlMode::ToolBlock | DsmlMode::Done => {}
         }
         let _ = self.reset();
         Ok(output)

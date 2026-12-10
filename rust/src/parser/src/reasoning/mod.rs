@@ -158,6 +158,13 @@ pub trait ReasoningParser: Send {
     fn finish(&mut self) -> Result<ReasoningDelta> {
         Ok(ReasoningDelta::default())
     }
+
+    /// Flush at the end of a stream the engine cut off (`max_tokens`, a
+    /// repetition stop, an abort) rather than one the model ended. Parsers
+    /// that read how the model ended its output override it.
+    fn finish_truncated(&mut self) -> Result<ReasoningDelta> {
+        self.finish()
+    }
 }
 
 /// Errors produced while creating or running reasoning parsers.

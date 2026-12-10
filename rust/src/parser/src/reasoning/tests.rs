@@ -608,21 +608,93 @@ fn delimited_framing_preserves_body_token_attributions() {
     assert_eq!(collected.content_ids, [9]);
 }
 
+/// Stream `chunks` after a `<think>` prompt and return the whole reasoning and
+/// content, finishing as the model ended the output or as the engine cut it.
+fn deepseek_v41_split(chunks: &[&str], truncated: bool) -> (String, String) {
+    let tokenizer = fake_tokenizer();
+    let mut parser = DeepSeekV41ReasoningParser::new(Arc::new(tokenizer.clone())).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+    let mut deltas: Vec<_> = decode_chunks(&tokenizer, chunks)
+        .into_iter()
+        .map(|chunk| parser.push(chunk).unwrap())
+        .collect();
+    deltas.push(if truncated {
+        parser.finish_truncated().unwrap()
+    } else {
+        parser.finish().unwrap()
+    });
+    let join = |text: fn(&ReasoningDelta) -> Option<&str>| {
+        deltas.iter().filter_map(text).collect::<String>()
+    };
+    (join(reasoning_str), join(content_str))
+}
+
+/// A block inside reasoning streams as reasoning at once. When the model ends
+/// its output with reasoning still open, the block is also replayed as
+/// content for the tool parser, text after it included.
 #[test]
-fn deepseek_v41_wrapper_ends_reasoning_without_think_close() {
+fn deepseek_v41_unclosed_block_streams_as_reasoning_and_replays_at_end() {
     let tokenizer = Arc::new(fake_tokenizer());
     let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
     parser.initialize(&[THINK_START_ID]).unwrap();
 
-    let delta = push_str(&mut parser, "plan\n<｜DSML｜ calls>after");
-
-    // The block is held until it is known not to be a draft.
-    assert_eq!(reasoning_str(&delta), Some("plan\n"));
+    let delta = push_str(
+        &mut parser,
+        "plan\n<｜DSML｜ calls>call</｜DSML｜ calls>after",
+    );
+    assert_eq!(
+        reasoning_str(&delta),
+        Some("plan\n<｜DSML｜ calls>call</｜DSML｜ calls>after")
+    );
     assert_eq!(content_str(&delta), None);
 
     let finish = parser.finish().unwrap();
     assert_eq!(reasoning_str(&finish), None);
-    assert_eq!(content_str(&finish), Some("<｜DSML｜ calls>after"));
+    assert_eq!(
+        content_str(&finish),
+        Some("<｜DSML｜ calls>call</｜DSML｜ calls>after")
+    );
+}
+
+#[test]
+fn deepseek_v41_think_end_makes_earlier_blocks_drafts() {
+    assert_eq!(
+        deepseek_v41_split(
+            &[
+                "a<｜DSML｜ calls>draft</｜DSML｜ ca",
+                "lls>more</think>answer"
+            ],
+            false
+        ),
+        (
+            "a<｜DSML｜ calls>draft</｜DSML｜ calls>more".to_string(),
+            "answer".to_string()
+        )
+    );
+}
+
+/// A tool call ends the turn, so only the last block is replayed.
+#[test]
+fn deepseek_v41_unclosed_reasoning_replays_only_the_last_block() {
+    assert_eq!(
+        deepseek_v41_split(
+            &["<｜DSML｜ calls>first", " then <｜DSML｜ tool_calls>second"],
+            false
+        ),
+        (
+            "<｜DSML｜ calls>first then <｜DSML｜ tool_calls>second".to_string(),
+            "<｜DSML｜ tool_calls>second".to_string()
+        )
+    );
+}
+
+/// A stream the engine cut off was cut inside reasoning: its block is a draft.
+#[test]
+fn deepseek_v41_truncated_reasoning_replays_no_block() {
+    assert_eq!(
+        deepseek_v41_split(&["plan<｜DSML｜ calls>call"], true),
+        ("plan<｜DSML｜ calls>call".to_string(), String::new())
+    );
 }
 
 #[test]

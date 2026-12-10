@@ -3,12 +3,13 @@
 
 //! Reasoning parsers for the DeepSeek V4 family.
 //!
-//! V4 and V4.1 use bare `<think>`/`</think>` delimiters like V3, but the model
-//! may start a tool-call block without closing `</think>` first. The model
-//! also drafts whole blocks while it reasons, so a wrapper opener inside
-//! reasoning is held back until the block is decided: a later `</think>`, or
-//! text after the wrapper closer, makes it reasoning; the end of the stream
-//! makes it content for the tool parser. An orphan invoke (no wrapper) stays
+//! V4 and V4.1 use bare `<think>`/`</think>` delimiters like V3, and the
+//! checkpoint's encoder requires reasoning to close before a tool call, but the
+//! model may still start a tool-call block without closing `</think>` first.
+//! It also drafts whole blocks while it reasons, so a block inside reasoning
+//! streams as reasoning: a later `</think>` makes it a draft, and when the
+//! model ends its output with reasoning still open, the last block is also
+//! replayed as content for the tool parser. An orphan invoke (no wrapper) stays
 //! reasoning.
 
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
@@ -57,12 +58,11 @@ macro_rules! deepseek_dsml_reasoning_parser {
             pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
                 let names = [$($name),*];
                 let openers = wrapper_markers(tokenizer.as_ref(), "<", &names);
-                let closers = wrapper_markers(tokenizer.as_ref(), "</", &names);
                 Ok(Self {
                     inner: DelimitedReasoningParserBuilder::new(
                         tokenizer, "<think>", "</think>",
                     )
-                    .with_implicit_end_markers(openers, closers)
+                    .with_unclosed_tool_call_openers(openers)
                     .build()?,
                 })
             }
@@ -94,6 +94,10 @@ macro_rules! deepseek_dsml_reasoning_parser {
 
             fn finish(&mut self) -> Result<ReasoningDelta> {
                 Ok(self.inner.finish())
+            }
+
+            fn finish_truncated(&mut self) -> Result<ReasoningDelta> {
+                Ok(self.inner.finish_truncated())
             }
         }
     };
