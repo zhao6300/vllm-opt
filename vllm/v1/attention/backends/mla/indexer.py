@@ -1231,15 +1231,14 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
 
         # See: DeepGMM/csrc/apis/attention.hpp. Sized for one slot per SM;
         # build() narrows it to whatever the kernel actually schedules.
+        num_sms = num_compute_units(self.device.index)
         self.scheduler_metadata_buffer = torch.empty(
-            (num_compute_units(self.device.index) + 1, 2),
-            dtype=torch.int32,
-            device=self.device,
+            (num_sms + 1, 2), dtype=torch.int32, device=self.device
         )
         # FlashInfer's scheduler writes this buffer itself on every logits
         # call, so only its shape (the CTA budget) is established here.
         self.flashinfer_scheduler_metadata_buffer = (
-            torch.empty((self.num_sms + 1, 2), dtype=torch.int32, device=self.device)
+            torch.empty((num_sms + 1, 2), dtype=torch.int32, device=self.device)
             if sm120_indexer_logits_enabled()
             else None
         )
