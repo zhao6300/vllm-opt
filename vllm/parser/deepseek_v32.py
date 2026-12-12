@@ -119,6 +119,16 @@ def deepseek_v32_config() -> ParserEngineConfig:
         arg_value_extender=_dsml_arg_value_extender,
         strip_content_whitespace_with_tools=False,
         tool_args_json=False,
+        drop_partial_terminals=frozenset(
+            {
+                "TOOL_START",
+                "TOOL_END",
+                "INVOKE_PREFIX",
+                "INVOKE_END",
+                "PARAM_START",
+                "PARAM_CLOSE",
+            }
+        ),
     )
 
 

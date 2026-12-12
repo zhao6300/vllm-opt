@@ -686,6 +686,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "get_time".to_string(),
@@ -693,6 +694,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "write_file".to_string(),
@@ -700,6 +702,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "Edit".to_string(),
@@ -707,6 +710,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "search".to_string(),
@@ -714,6 +718,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "set".to_string(),
@@ -721,6 +726,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "get_status".to_string(),
@@ -728,6 +734,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "todowrite".to_string(),
@@ -735,6 +742,7 @@ mod tests {
                 parameters: json!({ "type": "object" }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
         ]
     }

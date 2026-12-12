@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+use serde_json::{Map, Value};
 use vllm_tokenizer::{DecodedText, Tokenizer};
 use winnow::ascii::multispace0 as ws0;
 use winnow::combinator::{alt, delimited, eof, repeat, seq, terminated};
@@ -52,7 +53,18 @@ pub(crate) struct QwenCoderConfig {
     /// include both tool-call wrappers, so the grammar can force the wrapper
     /// tokens the parser matches.
     pub(crate) structural_tag_builder: Option<&'static (dyn StructuralTagBuilder + Sync)>,
+    /// Drop text after the first call, for a model whose content ends there.
+    pub(crate) drop_text_after_calls: bool,
+    /// Convert one call's raw parameter values into its arguments.
+    pub(crate) convert_arguments: ConvertArguments,
 }
+
+/// Converts the raw parameter values of the named tool into its arguments.
+pub(crate) type ConvertArguments =
+    fn(&ToolSchemas, &str, Vec<(String, String)>) -> Map<String, Value>;
+
+/// The schema conversion of [`ToolSchemas`], shared by the family.
+pub(crate) const SCHEMA_ARGUMENTS: ConvertArguments = ToolSchemas::convert_params_with_schema;
 
 const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     parser_name: "Qwen Coder",
@@ -62,6 +74,8 @@ const QWEN_CODER_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: TOOL_CALL_END,
     trim_parameter_newlines: true,
     structural_tag_builder: Some(&Model::Qwen3Coder),
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 type QwenCoderInput<'i> = Attributed<'i, QwenCoderMarkers>;
@@ -191,7 +205,9 @@ impl Qwen3CoderToolParser {
     fn apply_event(&mut self, event: QwenCoderEvent, output: &mut ToolParserOutput) -> Result<()> {
         match event {
             QwenCoderEvent::Text { len: consumed_len } => {
-                output.push_text(&self.buffer.text[..consumed_len]);
+                if !self.drops_text() {
+                    output.push_text(&self.buffer.text[..consumed_len]);
+                }
             }
             QwenCoderEvent::ToolCallStart => {
                 self.mode = QwenCoderMode::ToolCall {
@@ -200,7 +216,8 @@ impl Qwen3CoderToolParser {
             }
             QwenCoderEvent::ToolCall { name, raw_params } => {
                 self.mode = QwenCoderMode::Text;
-                let arguments = self.tool_parameters.convert_params_with_schema(&name, raw_params);
+                let arguments =
+                    (self.config.convert_arguments)(&self.tool_parameters, &name, raw_params);
                 // The template renders JSON values with Python separators.
                 let arguments = JsonStyle::Spaced
                     .to_string(&arguments)
@@ -215,6 +232,11 @@ impl Qwen3CoderToolParser {
             }
         }
         Ok(())
+    }
+
+    /// Whether text from here on is dropped: a call has ended the content.
+    fn drops_text(&self) -> bool {
+        self.config.drop_text_after_calls && self.emitted_tool_count > 0
     }
 
     fn reset(&mut self) -> String {
@@ -281,7 +303,9 @@ impl ToolParser for Qwen3CoderToolParser {
                     parser: self.config.parser_name,
                 });
             }
-            output.push_text(&self.buffer.text);
+            if !self.drops_text() {
+                output.push_text(&self.buffer.text);
+            }
         }
         let _ = self.reset();
         Ok(output)
@@ -797,6 +821,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let mut parser = Qwen3CoderToolParser::new(&tools, &tokenizer());
         let output = parser

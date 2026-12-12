@@ -14,15 +14,20 @@
 pub mod types;
 
 mod convert;
+mod custom;
+mod store;
 mod streaming;
 mod tools;
 mod validate;
+
+pub(crate) use self::store::ResponseStore;
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
 use asynk_strim_attr::{TryYielder, try_stream};
-use axum::extract::{Path, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use axum::response::sse::Event;
 use axum::response::{IntoResponse, Response};
@@ -37,13 +42,16 @@ use vllm_llm::RequestTimestamps;
 
 pub(crate) use self::convert::prepare_responses_request;
 use self::convert::{build_response, build_usage};
+use self::store::{CancelOutcome, EventLog, FinishLogOnDrop, Frame};
 use self::streaming::{OutputItemStreamer, ResponseStreamEvent, SequencedEvent};
 use self::types::{
-    IncompleteDetails, ResponseError, ResponseItemStatus, ResponseOutputItem, ResponsesRequest,
-    ResponsesResponse,
+    IncompleteDetails, RawMessageAndToken, ResponseError, ResponseItemStatus, ResponseOutputItem,
+    ResponsesRequest, ResponsesResponse,
 };
 use crate::config::ApiServerOptions;
-use crate::error::{ApiError, chat_request_error, engine_error, server_error};
+use crate::error::{
+    ApiError, bail_invalid_request, chat_request_error, engine_error, server_error,
+};
 use crate::routes::openai::utils::metrics::PerRequestMetrics;
 use crate::routes::openai::utils::validate_max_output_tokens;
 use crate::routes::output_log::{
@@ -67,7 +75,21 @@ pub async fn create_responses(
         .resolve_model_with_loras(body.model.as_deref().filter(|model| !model.is_empty()))
         .await;
 
-    let prepared = prepare_responses_request(body, &lora_resolution, request_context)?;
+    let store_enabled = state.api_server_options.enable_responses_api_store;
+    let store_response = store_enabled && body.store.unwrap_or(true);
+    let background = body.background.unwrap_or(false);
+    let previous = match body.previous_response_id.as_deref() {
+        Some(id) => Some(state.responses.previous(id).ok_or_else(|| response_not_found(id))?),
+        None => None,
+    };
+
+    let prepared = prepare_responses_request(
+        body,
+        &lora_resolution,
+        request_context,
+        store_enabled,
+        previous,
+    )?;
     validate_max_output_tokens(
         "max_output_tokens",
         prepared.chat_request.sampling_params.max_tokens,
@@ -78,6 +100,11 @@ pub async fn create_responses(
         request_id = %prepared.request_id,
         engine_request_id = tracing::field::Empty,
     );
+    // Python stores the request messages when `store` is on; a later
+    // `previous_response_id` continues them.
+    let stored_messages = (store_response || background)
+        .then(|| Arc::new(prepared.chat_request.messages.clone()))
+        .filter(|_| store_response);
 
     let created_at = unix_timestamp();
     let api_server_options = state.api_server_options;
@@ -96,9 +123,76 @@ pub async fn create_responses(
         created_at,
     );
 
-    let items = OutputItemStreamer::new(prepared.include_reasoning, prepared.tool_names);
+    let mut items = OutputItemStreamer::new(
+        prepared.include_reasoning,
+        prepared.tool_names,
+        prepared.output_top_logprobs,
+    );
+    if let Some(skip_special_tokens) = prepared.raw_messages_skip_special_tokens {
+        items = items.with_raw_messages(state.chat.text().tokenizer(), skip_special_tokens);
+    }
+
+    if background {
+        let mut queued = response.clone();
+        queued.status = ResponseItemStatus::Queued;
+        let id = queued.id.clone();
+        let log = stream_requested.then(|| Arc::new(EventLog::default()));
+        state.responses.put_background(queued.clone(), stored_messages, log.clone());
+        let task_state = Arc::clone(&state);
+        let task_id = id.clone();
+        let task_log = log.clone();
+        let task = tokio::spawn(
+            async move {
+                match task_log {
+                    Some(log) => {
+                        run_background_stream(
+                            &task_state,
+                            log,
+                            responses_event_stream(
+                                chat_stream,
+                                response,
+                                items,
+                                api_server_options,
+                            ),
+                        )
+                        .await;
+                    }
+                    None => match collect_responses(
+                        chat_stream,
+                        response,
+                        items,
+                        &task_state.api_server_options,
+                    )
+                    .await
+                    {
+                        Ok(done) => task_state.responses.complete(done),
+                        Err(error) => {
+                            error!(?error, "background response failed");
+                            task_state.responses.fail(&task_id);
+                        }
+                    },
+                }
+            }
+            .instrument(request_span),
+        );
+        state.responses.set_task(&id, task.abort_handle());
+        return Ok(match log {
+            Some(log) => frames_response(log.replay(None), &api_server_options),
+            None => Json(queued).into_response(),
+        });
+    }
+
     if stream_requested {
-        let event_stream = responses_event_stream(chat_stream, response, items, api_server_options);
+        let state_for_store = Arc::clone(&state);
+        let event_stream = responses_event_stream(chat_stream, response, items, api_server_options)
+            .inspect(move |event| {
+                if store_response
+                    && let Ok(event) = event
+                    && let Some(done) = terminal_response(event)
+                {
+                    state_for_store.responses.put(done, stored_messages.clone());
+                }
+            });
         let sse_stream = responses_sse_stream(event_stream).instrument_stream(request_span);
         Ok(sse_response(
             sse_stream,
@@ -108,25 +202,113 @@ pub async fn create_responses(
         let response = collect_responses(chat_stream, response, items, &api_server_options)
             .instrument(request_span)
             .await?;
+        if store_response {
+            state.responses.put(response.clone(), stored_messages);
+        }
         Ok(Json(response).into_response())
     }
 }
 
-/// Retrieve one response (`GET /v1/responses/{response_id}`).
-///
-/// Nothing is ever stored in this frontend, so every ID is unknown.
-pub async fn retrieve_response(Path(response_id): Path<String>) -> Response {
-    response_not_found(&response_id).into_response()
+/// The final response a terminal lifecycle event carries.
+fn terminal_response(event: &ResponseStreamEvent) -> Option<ResponsesResponse> {
+    match event {
+        ResponseStreamEvent::Completed { response }
+        | ResponseStreamEvent::Incomplete { response }
+        | ResponseStreamEvent::Failed { response } => Some((**response).clone()),
+        _ => None,
+    }
 }
 
-/// Cancel one response (`POST /v1/responses/{response_id}/cancel`).
-///
-/// Nothing is ever stored in this frontend, so every ID is unknown.
-pub async fn cancel_response(Path(response_id): Path<String>) -> Response {
-    response_not_found(&response_id).into_response()
+/// Drive a background streaming request: record every event, and the final
+/// response, independently of any client. The log ends when the task does,
+/// including when a cancel aborts it.
+async fn run_background_stream(
+    state: &AppState,
+    log: Arc<EventLog>,
+    events: impl Stream<Item = Result<ResponseStreamEvent, Infallible>>,
+) {
+    let _finish = FinishLogOnDrop(Arc::clone(&log));
+    pin_mut!(events);
+    let mut sequence = 0u64;
+    while let Some(Ok(event)) = events.next().await {
+        if let Some(done) = terminal_response(&event) {
+            // Before the frame, so a client that saw it can `GET` the result.
+            state.responses.complete(done);
+        }
+        let data = serde_json::to_string(&SequencedEvent::new(&event, sequence))
+            .expect("serialize response event");
+        log.push(Frame {
+            event_type: event.event_type(),
+            data,
+        });
+        sequence += 1;
+    }
 }
 
-/// The error for a response ID, which is always unknown without a store.
+/// Serve stored frames as an SSE response.
+fn frames_response(
+    frames: impl Stream<Item = Frame> + Send + 'static,
+    options: &ApiServerOptions,
+) -> Response {
+    let events = frames.map(|frame| {
+        Ok::<_, Infallible>(Event::default().event(frame.event_type).data(frame.data))
+    });
+    sse_response(events, options.sse_keep_alive_interval)
+}
+
+/// Query of `GET /v1/responses/{response_id}`.
+#[derive(Debug, serde::Deserialize)]
+pub struct RetrieveParams {
+    starting_after: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+}
+
+/// Retrieve one response (`GET /v1/responses/{response_id}`), or with
+/// `stream=true` replay its events after `starting_after`.
+///
+/// Like Python, a stored response that has no event log (anything but a
+/// background streaming request) cannot be replayed.
+pub async fn retrieve_response(
+    State(state): State<Arc<AppState>>,
+    Path(response_id): Path<String>,
+    params: Result<Query<RetrieveParams>, QueryRejection>,
+) -> Result<Response, ApiError> {
+    let Query(params) = params?;
+    let response = state
+        .responses
+        .get(&response_id)
+        .ok_or_else(|| response_not_found(&response_id))?;
+    if !params.stream {
+        return Ok(Json(response).into_response());
+    }
+    let Some(log) = state.responses.events(&response_id) else {
+        bail_invalid_request!(param = "response_id", "Unknown response_id: {response_id}");
+    };
+    Ok(frames_response(
+        log.replay(params.starting_after),
+        &state.api_server_options,
+    ))
+}
+
+/// Cancel one response (`POST /v1/responses/{response_id}/cancel`): only a
+/// queued or in-progress background response can be cancelled.
+pub async fn cancel_response(
+    State(state): State<Arc<AppState>>,
+    Path(response_id): Path<String>,
+) -> Result<Response, ApiError> {
+    match state.responses.cancel(&response_id) {
+        CancelOutcome::NotFound => Err(response_not_found(&response_id)),
+        CancelOutcome::NotCancellable => bail_invalid_request!(
+            param = "response_id",
+            "Cannot cancel a synchronous response."
+        ),
+        CancelOutcome::Cancelled(response) => Ok(Json(response).into_response()),
+    }
+}
+
+/// The error for an ID the store does not hold, which is every ID without the
+/// store.
 fn response_not_found(response_id: &str) -> ApiError {
     ApiError::not_found(format!("Response with id '{response_id}' not found."))
 }
@@ -198,11 +380,13 @@ async fn collect_responses(
         );
     }
 
+    let raw_messages = items.take_raw_messages();
     Ok(completed_response(
         response,
         items.into_output_items(),
         terminal,
         *enable_per_request_metrics,
+        raw_messages,
     ))
 }
 
@@ -266,8 +450,10 @@ fn completed_response(
         first_content_token_ts,
     }: TerminalOutput,
     enable_per_request_metrics: bool,
+    raw_messages: Option<(Vec<RawMessageAndToken>, Vec<RawMessageAndToken>)>,
 ) -> ResponsesResponse {
     let status = response_status(&finish_reason);
+    let (input_messages, output_messages) = raw_messages.unzip();
     ResponsesResponse {
         status,
         incomplete_details: (status == ResponseItemStatus::Incomplete).then(|| IncompleteDetails {
@@ -284,6 +470,8 @@ fn completed_response(
         }),
         kv_transfer_params,
         ec_transfer_params,
+        input_messages,
+        output_messages,
         ..response
     }
 }
@@ -406,6 +594,7 @@ async fn responses_event_stream(
     for event in items.on_stream_end(terminal.as_ref().map(|output| &output.finish_reason)) {
         y.yield_ok(event).await;
     }
+    let raw_messages = items.take_raw_messages();
     let output = items.into_output_items();
 
     let final_response = match terminal {
@@ -426,9 +615,13 @@ async fn responses_event_stream(
                 Some(&terminal.usage),
             )
         }
-        Some(terminal) => {
-            completed_response(response, output, terminal, enable_per_request_metrics)
-        }
+        Some(terminal) => completed_response(
+            response,
+            output,
+            terminal,
+            enable_per_request_metrics,
+            raw_messages,
+        ),
     };
     y.yield_ok(terminal_event(Arc::new(final_response))).await;
     Ok(())

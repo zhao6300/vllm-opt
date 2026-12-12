@@ -146,6 +146,11 @@ class ParserEngineConfig:
     # Reject tool calls whose names are absent from the request tools.
     validate_tool_names: bool = False
 
+    # Terminals whose trailing partial prefix is dropped at end of stream
+    # instead of being flushed as content, e.g. a tool-call opener cut by
+    # `max_tokens`. Only visible text states are affected.
+    drop_partial_terminals: frozenset[str] = field(default_factory=frozenset)
+
     def __post_init__(self) -> None:
         if self.arg_value_extender is not None and (
             self.arg_converter is None or not self.stream_arg_deltas

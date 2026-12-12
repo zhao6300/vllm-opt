@@ -691,9 +691,9 @@ fn render_fake_message_content(
     placeholder: &str,
 ) -> vllm_chat::Result<String> {
     match message {
-        ChatMessage::System { content }
+        ChatMessage::System { content, .. }
         | ChatMessage::Developer { content, .. }
-        | ChatMessage::User { content }
+        | ChatMessage::User { content, .. }
         | ChatMessage::ToolResponse { content, .. }
         | ChatMessage::Custom { content, .. } => render_fake_content(content, placeholder),
         ChatMessage::Assistant { .. } => message.text_content(),
@@ -937,6 +937,7 @@ fn test_render_state(max_model_len: Option<u32>) -> RenderState {
         text: TextRequestProcessor::new(backend.clone(), max_model_len.unwrap_or(u32::MAX)),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }
 }
 
@@ -954,6 +955,7 @@ async fn test_app_with_dev_mode(dev_mode_enabled: bool) -> (axum::Router, MockEn
         )),
         RouteGates {
             dev_mode: dev_mode_enabled,
+            deployment_info: true,
             scale_out: true,
             ..RouteGates::default()
         },
@@ -1182,10 +1184,10 @@ async fn malformed_fields_are_located_through_flattened_members() {
         located.push(format!("{route}: {location}"));
     }
     expect_test::expect![[r#"
-        /v1/messages: message "system"
-        /v1/messages: message "max_tokens"
-        /v1/messages: message "tool_choice.type"
-        /v1/messages/count_tokens: message "tool_choice.type"
+        /v1/messages: "body.system"
+        /v1/messages: "body.max_tokens"
+        /v1/messages: "body.tool_choice.type"
+        /v1/messages/count_tokens: "body.tool_choice.type"
         /v1/messages/render: "body.messages"
         /v1/messages/render: "body.tool_choice.type"
         /v1/messages/render: "body.max_tokens"
@@ -1207,8 +1209,8 @@ async fn malformed_fields_are_located_through_flattened_members() {
         /v1/responses: null
         /v1/responses: null
         /v1/responses: "body.user"
-        /v1/messages/count_tokens: message "tool_choice.type"
-        /v1/messages/render: "body.system"
+        /v1/messages/count_tokens: "body.tool_choice.type"
+        /v1/messages/render: "body.messages.0.role"
         /v1/responses/render: "body.prompt_cache_options.mode"
         /v1/responses/render: "body.user"
         /v1/responses: "body.prompt_cache_options.comparison_response_id""#]]
@@ -2108,6 +2110,7 @@ async fn test_dev_mode_app_with_ready(
         ),
         RouteGates {
             dev_mode: true,
+            deployment_info: true,
             ..RouteGates::default()
         },
     );
@@ -2232,6 +2235,7 @@ where
             state,
             RouteGates {
                 dev_mode: true,
+                deployment_info: true,
                 runtime_lora_updating: true,
                 scale_out: true,
             },
@@ -2377,6 +2381,26 @@ async fn scale_out_render_routes_follow_scale_out_gate() {
     assert_eq!(json["request_id"], "chatcmpl-chat");
     assert_eq!(json["model"], "model");
     assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"request_id": "resp", "input": "hello", "max_output_tokens": 8}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert_eq!(json["request_id"], "resp_resp");
+    assert_eq!(json["sampling_params"]["max_tokens"], 8);
+    assert!(!json["token_ids"].as_array().expect("token IDs").is_empty());
+
+    let (status, json) = post_json(
+        &mut enabled,
+        "/v1/responses/render",
+        json!({"input": "hello", "previous_response_id": "resp_x"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
+    assert_eq!(json["error"]["param"], "previous_response_id");
 
     let (status, json) = post_json(
         &mut enabled,
@@ -3116,6 +3140,7 @@ async fn render_list_models_reports_configured_max_model_len() {
 async fn render_accepts_lora_adapter_model() {
     let mut app = build_render_router(Arc::new(RenderState {
         lora_modules: vec!["adapter-a=org/adapter-a".parse().expect("lora module")],
+        anthropic: Default::default(),
         ..test_render_state(Some(128))
     }));
 
@@ -3319,6 +3344,7 @@ fn completion_suffix_render_app(chat_renderer: DynChatRenderer) -> axum::Router 
         text: TextRequestProcessor::new(backend.clone(), 128),
         chat: ChatRequestProcessor::new(backend, None, None),
         lora_modules: Vec::new(),
+        anthropic: Default::default(),
     }))
 }
 
@@ -3728,6 +3754,7 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
             chat: ChatRequestProcessor::new(backend.clone(), None, None)
                 .with_exclude_tools_when_tool_choice_none(exclude),
             lora_modules: Vec::new(),
+            anthropic: Default::default(),
         }));
         let (status, json) = post_json(
             &mut app,
@@ -4150,6 +4177,69 @@ async fn api_key_auth_rejects_missing_token_on_guarded_route() {
     let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
     let json: serde_json::Value = serde_json::from_slice(&body).expect("json body");
     assert_eq!(json, json!({ "error": "Unauthorized" }));
+}
+
+/// Like the Anthropic API, a key is also accepted in `x-api-key`; either
+/// header may carry it. The Anthropic routes answer 401 in Anthropic's shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn api_key_auth_accepts_x_api_key_and_answers_anthropic_routes_in_kind() {
+    let (app, _engine_task) = test_app_with_api_keys(vec!["secret".to_string()]).await;
+    let status = |method: &'static str, uri: &'static str, headers: &[(&str, &str)]| {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::empty()).expect("build request");
+        let mut app = app.clone();
+        async move {
+            let response = app.call(request).await.expect("call app");
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+            (
+                status,
+                serde_json::from_slice::<serde_json::Value>(&body).ok(),
+            )
+        }
+    };
+
+    for (headers, expected) in [
+        (&[("x-api-key", "secret")][..], StatusCode::OK),
+        (&[("x-api-key", "wrong")][..], StatusCode::UNAUTHORIZED),
+        (
+            &[("x-api-key", "Bearer secret")][..],
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            &[("x-api-key", "dummy"), ("authorization", "Bearer secret")][..],
+            StatusCode::OK,
+        ),
+        (
+            &[("x-api-key", "secret"), ("authorization", "Bearer dummy")][..],
+            StatusCode::OK,
+        ),
+    ] {
+        assert_eq!(
+            status("GET", "/v1/models", headers).await.0,
+            expected,
+            "{headers:?}"
+        );
+    }
+
+    let (code, body) = status("POST", "/v1/messages", &[("x-api-key", "wrong")]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        body,
+        Some(json!({
+            "type": "error",
+            "error": {"type": "authentication_error", "message": "Unauthorized"},
+        }))
+    );
+    let (code, body) = status("POST", "/v1/messages/count_tokens", &[]).await;
+    assert_eq!(code, StatusCode::UNAUTHORIZED);
+    assert_eq!(body.unwrap()["error"]["type"], "authentication_error");
+    let (_, body) = status("GET", "/v1/models", &[]).await;
+    assert_eq!(body, Some(json!({ "error": "Unauthorized" })));
 }
 
 /// The root path is stripped up to a path segment boundary, like Starlette's
@@ -4580,23 +4670,70 @@ async fn cors_explicit_headers_union_safelisted_headers() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
-async fn version_returns_engine_vllm_version() {
-    let (mut app, _engine_task) = test_app().await;
-    let response = app
-        .call(Request::builder().uri("/version").body(Body::empty()).expect("build request"))
-        .await
-        .expect("call app");
+async fn version_is_exposed_only_with_deployment_info() {
+    let mut seen = Vec::new();
+    for expose_deployment_info in [false, true] {
+        let (chat, engine_task) = test_chat_with_engine_handle().await;
+        let app = build_router(Arc::new(
+            AppState::new(vec!["model".to_string()], chat).with_api_server_options(
+                ApiServerOptions {
+                    expose_deployment_info,
+                    ..Default::default()
+                },
+            ),
+        ));
+        let response = app
+            .oneshot(Request::builder().uri("/version").body(Body::empty()).expect("build request"))
+            .await
+            .expect("call app");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        let mut json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
+        if let Some(version) = json.get_mut("rust_frontend_version") {
+            assert_eq!(version, vllm_build_info::VERSION);
+            *version = json!("<rust_frontend_version>");
+        }
+        seen.push(format!("{expose_deployment_info}: {status} {json}"));
+        engine_task.abort_and_join().await;
+    }
+    expect_test::expect![[r#"
+        false: 403 Forbidden {"error":"Deployment information is not exposed"}
+        true: 200 OK {"version":"test-vllm-version","rust_frontend_version":"<rust_frontend_version>"}"#]].assert_eq(&seen.join("\n"));
+}
 
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
-    let json: serde_json::Value = serde_json::from_slice(&body).expect("decode json");
-    assert_eq!(
-        json,
-        json!({
-            "version": "test-vllm-version",
-            "rust_frontend_version": vllm_build_info::VERSION,
-        })
-    );
+/// `/server_info` needs `VLLM_EXPOSE_DEPLOYMENT_INFO` on top of
+/// `VLLM_SERVER_DEV_MODE`, like Python.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn server_info_needs_deployment_info_in_dev_mode() {
+    let mut seen = Vec::new();
+    for expose_deployment_info in [false, true] {
+        let (chat, engine_task) = test_chat_with_engine_handle().await;
+        let app = build_router(Arc::new(
+            (AppState::new(vec!["model".to_string()], chat).with_engine_core_client())
+                .with_api_server_options(ApiServerOptions {
+                    server_dev_mode: true,
+                    expose_deployment_info,
+                    ..Default::default()
+                }),
+        ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/server_info?config_format=yaml")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+        seen.push(format!("{expose_deployment_info}: {}", response.status()));
+        engine_task.abort_and_join().await;
+    }
+    // A registered route rejects the query (400); an unregistered one is 404.
+    expect_test::expect![[r#"
+        false: 404 Not Found
+        true: 400 Bad Request"#]]
+    .assert_eq(&seen.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13339,6 +13476,100 @@ async fn named_tool_choice_uses_stop_finish_reason() {
         assert!(text.contains("\"finish_reason\":\"stop\""), "{text}");
         assert!(!text.contains("\"finish_reason\":\"tool_calls\""), "{text}");
     }
+}
+
+/// A call to a namespaced tool reports the namespace apart from the name
+/// inside it, in both response modes; other calls carry no namespace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn namespaced_tool_calls_report_the_namespace_apart() {
+    let mut results = Vec::new();
+    for stream in [false, true] {
+        let (app, engine_task) = test_app_with_backend_and_stream_output_specs(
+            Arc::new(FakeChatBackend::with_model_id("Qwen/Qwen3-0.6B")),
+            vec![
+                (
+                    bytes_to_token_ids(
+                        b"<tool_call>\n{\"name\":\"weather::get_forecast\", \"arguments\":{\"city\":\"Paris\"}}\n</tool_call>",
+                    ),
+                    None,
+                ),
+                (
+                    bytes_to_token_ids(
+                        b"<tool_call>\n{\"name\":\"plain\", \"arguments\":{}}\n</tool_call>",
+                    ),
+                    Some(EngineCoreFinishReason::Stop),
+                ),
+            ],
+        )
+        .await;
+
+        let response = app
+            .clone()
+            .call(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "model": "Qwen/Qwen1.5-0.5B-Chat",
+                            "stream": stream,
+                            "messages": [{"role": "user", "content": "hello"}],
+                            "tools": [
+                                {
+                                    "type": "function",
+                                    "namespace": {"name": "weather", "description": "Weather"},
+                                    "function": {"name": "get_forecast", "parameters": {"type": "object"}}
+                                },
+                                {"type": "function", "function": {"name": "plain"}}
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .expect("build request"),
+            )
+            .await
+            .expect("call app");
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.expect("read body");
+        engine_task.await.expect("mock engine task");
+        let text = String::from_utf8(body.to_vec()).expect("utf8 body");
+        let tool_calls: Vec<_> = if stream {
+            sse_json_payloads(&text)
+                .iter()
+                .filter_map(|chunk| chunk["choices"][0]["delta"]["tool_calls"].as_array())
+                .flatten()
+                .map(|delta| {
+                    let mut delta = delta.clone();
+                    delta.as_object_mut().unwrap().remove("id");
+                    delta.to_string()
+                })
+                .collect()
+        } else {
+            let json: serde_json::Value = serde_json::from_str(&text).expect("json body");
+            (json["choices"][0]["message"]["tool_calls"].as_array().expect("tool calls"))
+                .iter()
+                .map(|call| {
+                    let mut call = call.clone();
+                    call.as_object_mut().unwrap().remove("id");
+                    call.to_string()
+                })
+                .collect()
+        };
+        results.push(format!("stream={stream}:\n{}", tool_calls.join("\n")));
+    }
+
+    expect_test::expect![[r#"
+        stream=false:
+        {"namespace":"weather","type":"function","function":{"name":"get_forecast","arguments":"{\"city\":\"Paris\"}"}}
+        {"function":{"name":"plain","arguments":"{}"},"type":"function"}
+        stream=true:
+        {"index":0,"namespace":"weather","type":"function","function":{"name":"get_forecast"}}
+        {"index":0,"function":{"arguments":"{\"city\":\"Paris\"}"}}
+        {"index":1,"function":{"name":"plain"},"type":"function"}
+        {"index":1,"function":{"arguments":"{}"}}"#]].assert_eq(&results.join("\n"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -130,6 +130,9 @@ from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
 
+# Pricing a deep backlog takes milliseconds: a load snapshot reuses it this long.
+_PENDING_PREFILL_MS_MAX_AGE_S = 0.025
+
 
 HANDSHAKE_TIMEOUT_MINS = 5
 
@@ -233,13 +236,26 @@ class EngineCore:
         # to eliminate pipeline bubbles.
         self.batch_queue_size = vllm_config.max_concurrent_batches
         self.batch_queue: (
-            deque[tuple[Future[ModelRunnerOutput], SchedulerOutput, Future[Any]]] | None
+            deque[
+                tuple[
+                    Future[ModelRunnerOutput],
+                    SchedulerOutput,
+                    Future[Any],
+                    float | None,
+                ]
+            ]
+            | None
         ) = None
         if self.batch_queue_size > 1:
             logger.debug("Batch queue is enabled with size %d", self.batch_queue_size)
             self.batch_queue = deque(maxlen=self.batch_queue_size)
         # Step awaiting prior outputs before sampling (see step_with_batch_queue).
-        self.deferred_step: tuple[SchedulerOutput, Future[Any]] | None = None
+        self.deferred_step: tuple[SchedulerOutput, Future[Any], float | None] | None = (
+            None
+        )
+        # Completion boundary of the last timed model execution, so a batch
+        # queued behind others is charged only the interval it adds.
+        self._last_model_completion_time: float | None = None
         # Not with DP, whose busy loop runs a dummy batch on idle steps.
         parallel_config = vllm_config.parallel_config
         self._pp_admission = (
@@ -710,6 +726,40 @@ class EngineCore:
         interval = self.prefill_schedule_interval
         return interval > 1 and self.num_executed_steps % interval != 0
 
+    def _record_compute_time(
+        self,
+        scheduler_output: SchedulerOutput,
+        started_at: float | None,
+    ) -> None:
+        """Report this step's execution time to adaptive compute fairness."""
+        if started_at is None:
+            return
+        completed_at = time.perf_counter()
+
+        # Multiple batches can already be queued on the executor when this
+        # batch is dispatched. Attribute only the wall-clock interval this
+        # completion adds after the previous batch, rather than charging the
+        # same executor queue residency to every in-flight batch.
+        previous_completion = self._last_model_completion_time
+        service_started_at = started_at
+        if previous_completion is not None:
+            service_started_at = max(service_started_at, previous_completion)
+        elapsed_seconds = max(completed_at - service_started_at, 0.0)
+        self._last_model_completion_time = (
+            completed_at
+            if previous_completion is None
+            else max(completed_at, previous_completion)
+        )
+        service_class = scheduler_output.compute_service_class
+        if service_class is None:
+            return
+        self.scheduler.record_compute_time(
+            service_class,
+            elapsed_seconds,
+            contended=scheduler_output.compute_contention,
+            scheduled_tokens=scheduler_output.compute_service_tokens,
+        )
+
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
@@ -723,12 +773,16 @@ class EngineCore:
         scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
         if scheduler_output.total_num_scheduled_tokens > 0:
             self.num_executed_steps += 1
+        started_at = (
+            time.perf_counter() if scheduler_output.compute_timing_enabled else None
+        )
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+            self._record_compute_time(scheduler_output, started_at)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -800,6 +854,9 @@ class EngineCore:
         # Workers need a deferred step's sample_tokens() before the next step.
         if self.deferred_step is None and self.scheduler.should_schedule():
             scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+            started_at = (
+                time.perf_counter() if scheduler_output.compute_timing_enabled else None
+            )
             with self.log_error_detail(scheduler_output):
                 exec_future = self.model_executor.execute_model(
                     scheduler_output, non_block=True
@@ -831,11 +888,13 @@ class EngineCore:
                 else:
                     # We need to defer sampling until we have processed the model
                     # outputs from the prior steps.
-                    self.deferred_step = (scheduler_output, exec_future)
+                    self.deferred_step = (scheduler_output, exec_future, started_at)
 
             if self.deferred_step is None:
                 # Add this step's future to the queue.
-                batch_queue.appendleft((future, scheduler_output, exec_future))
+                batch_queue.appendleft(
+                    (future, scheduler_output, exec_future, started_at)
+                )
                 if len(batch_queue) < self.batch_queue_size and (
                     model_executed or self.scheduler.should_schedule()
                 ):
@@ -854,7 +913,7 @@ class EngineCore:
             return None, model_executed
 
         # Block until the next result is available.
-        future, scheduler_output, exec_model_fut = batch_queue.pop()
+        future, scheduler_output, exec_model_fut, started_at = batch_queue.pop()
         with self.log_error_detail(scheduler_output):
             model_output = self._wait_for_output(future)
             if model_output is None:
@@ -862,6 +921,7 @@ class EngineCore:
                 # call failed - raise that exception.
                 exec_model_fut.result()
                 raise RuntimeError("unexpected error")
+            self._record_compute_time(scheduler_output, started_at)
         iteration_details = self._untimed_iteration_details(scheduler_output)
 
         # Before processing the model output, process any aborts that happened
@@ -879,9 +939,11 @@ class EngineCore:
         # With async scheduling depth > 2, wait until no queued step shares a
         # request with the deferred one.
         if self.deferred_step is not None and not any(
-            so.shares_requests_with(self.deferred_step[0]) for _, so, _ in batch_queue
+            so.shares_requests_with(self.deferred_step[0]) for _, so, *_ in batch_queue
         ):
-            deferred_scheduler_output, exec_future = self.deferred_step
+            deferred_scheduler_output, exec_future, deferred_started_at = (
+                self.deferred_step
+            )
             self.deferred_step = None
             # Update the deferred scheduler output before computing its grammar
             # bitmask.
@@ -899,7 +961,9 @@ class EngineCore:
                 deferred_scheduler_output
             )
             future = self.model_executor.sample_tokens(grammar_output, non_block=True)
-            batch_queue.appendleft((future, deferred_scheduler_output, exec_future))
+            batch_queue.appendleft(
+                (future, deferred_scheduler_output, exec_future, deferred_started_at)
+            )
 
         return engine_core_outputs, model_executed
 
@@ -1448,7 +1512,7 @@ class EngineCoreProc(EngineCore):
             # Only publish request queue stats to coordinator for "internal"
             # and "hybrid" LB modes.
             self.publish_dp_lb_stats = internal_dp_balancing
-            self.last_counts = (0, 0)
+            self.last_counts = (0, 0, 0, 0)
 
             self.addresses = addresses
             self.process_input_queue_block = True
@@ -1891,12 +1955,23 @@ class EngineCoreProc(EngineCore):
         if not self.publish_dp_lb_stats:
             return
 
-        # Publish our request counts (if they've changed).
-        counts = self.scheduler.get_request_counts()
+        # Publish our request counts (if they've changed). The pending prefill
+        # tokens change on their own while a chunked prefill advances, so they
+        # are part of the change key.
+        counts = (
+            *self.scheduler.get_request_counts(),
+            self.scheduler.get_pending_prefill_tokens(),
+            round(self.scheduler.get_pending_prefill_ms(_PENDING_PREFILL_MS_MAX_AGE_S)),
+        )
         if counts != self.last_counts:
             self.last_counts = counts
             stats = SchedulerStats(
-                *counts, kv_cache_usage=self.scheduler.get_kv_cache_usage()
+                num_running_reqs=counts[0],
+                num_waiting_reqs=counts[1],
+                pending_prefill_tokens=counts[2],
+                pending_prefill_ms=float(counts[3]),
+                prefill_ms_per_token=self.scheduler.get_prefill_ms_per_token(),
+                kv_cache_usage=self.scheduler.get_kv_cache_usage(),
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
 
@@ -2277,7 +2352,11 @@ class EngineCoreProc(EngineCore):
                 else None
             ),
             prefix_hash_config=self.prefix_hash_config,
-            cache_config_info=self.vllm_config.cache_config.metrics_info(),
+            cache_config_info=(
+                self.vllm_config.cache_config.metrics_info()
+                if envs.VLLM_EXPOSE_DEPLOYMENT_INFO
+                else None
+            ),
             config_hash=self._config_hash(),
             enable_expert_parallel=parallel_config.enable_expert_parallel,
             supports_prompt_logprobs=(
@@ -2911,17 +2990,52 @@ class DPEngineCoreProc(EngineCoreProc):
             return
 
         # Publish our request counts (if they've changed), stamped with the
-        # lockstep-synchronized step counter and wave number.
-        counts = self.scheduler.get_request_counts()
+        # lockstep-synchronized step counter and wave number. The pending
+        # prefill tokens change on their own while a chunked prefill advances,
+        # so they are part of the change key.
+        counts = (
+            *self.scheduler.get_request_counts(),
+            self.scheduler.get_pending_prefill_tokens(),
+            round(self.scheduler.get_pending_prefill_ms(_PENDING_PREFILL_MS_MAX_AGE_S)),
+        )
         if counts != self.last_counts:
             self.last_counts = counts
             stats = SchedulerStats(
-                *counts,
+                num_running_reqs=counts[0],
+                num_waiting_reqs=counts[1],
+                pending_prefill_tokens=counts[2],
+                pending_prefill_ms=float(counts[3]),
+                prefill_ms_per_token=self.scheduler.get_prefill_ms_per_token(),
                 kv_cache_usage=self.scheduler.get_kv_cache_usage(),
                 step_counter=self.step_counter,
                 current_wave=self.current_wave,
             )
             self.output_queue.put_nowait((-1, EngineCoreOutputs(scheduler_stats=stats)))
+
+    def _align_prefill_cap_over_dp(self) -> None:
+        """Agree on the DP group's smallest prefill chunk.
+
+        Every MoE step waits for its slowest rank, so a rank whose budget
+        admits a long chunk makes the others idle. Taking the MIN keeps the
+        prefill work of a step equal across ranks. Runs with the DP state sync
+        (every `dp_sync_interval` steps), so the agreed cap can trail the local
+        one by that many steps.
+        """
+        scheduler = self.scheduler
+        # A shared token target equalizes the token part of the ranks' steps, and
+        # each rank caps its own attention part; there is no minimum to agree on.
+        if (
+            scheduler.prefill_cost_model is None
+            or scheduler.prefill_target is not None
+            or self.dp_group is None
+        ):
+            return
+        cap = scheduler.time_budget_prefill_cap()
+        if cap is None:
+            return
+        from vllm.distributed.utils import all_reduce_int
+
+        scheduler.set_prefill_cap_override(all_reduce_int(self.dp_group, cap))
 
     def _should_throttle_prefills(self) -> bool:
         # Throttle new prefills to cadence-aligned steps for DP balancing.
@@ -2962,6 +3076,8 @@ class DPEngineCoreProc(EngineCoreProc):
                 elif not state.commit_requested and state.is_ready_for_switch():
                     self.process_input_queue_block = True
 
+            # The step id every DP rank gives the same pass, for the cost fit.
+            self.scheduler.dp_step = (self.current_wave << 24) | self.step_counter
             executed = self._process_engine_step()
             self._maybe_publish_request_counts()
 
@@ -3025,6 +3141,11 @@ class DPEngineCoreProc(EngineCoreProc):
     def _has_global_unfinished_reqs(self, local_unfinished: bool) -> bool:
         # Sync step 1 too: an idle pause needs one dummy batch, not a full interval.
         self.step_counter += 1
+        if (fitter := getattr(self.scheduler, "cost_fit", None)) is not None:
+            # A no-op when the prefill hold carries the steps on its own rows.
+            fitter.tick(self.dp_group, self.step_counter)
+        # A scheduler with per-step DP state (the prefill hold) forces the sync
+        # every step and rides on it.
         scheduler_state = self.scheduler.collect_dp_state()
         if scheduler_state is None and (
             self.step_counter != 1 and self.step_counter % self.dp_sync_interval != 0
@@ -3040,9 +3161,14 @@ class DPEngineCoreProc(EngineCoreProc):
             )
         )
         if scheduler_states is not None:
+            # Also agrees on the group's prefill cap, from the same rows.
             self.scheduler.update_dp_state(
                 scheduler_states, all_idle=not has_unfinished
             )
+        else:
+            # Same cadence as the sync above: one more small collective per DP
+            # interval, not per step.
+            self._align_prefill_cap_over_dp()
 
         if pause_consensus:
             self.ignore_start_dp_wave = True

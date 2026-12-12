@@ -991,6 +991,25 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
 
+        model_config = vllm_config.model_config
+        additional = vllm_config.additional_config
+        if (
+            model_config is None
+            or getattr(model_config.hf_config, "model_type", None) != "deepseek_v41"
+            or not isinstance(additional, dict)
+            or not additional.get("deepseek_v41_pp_sp", False)
+        ):
+            return
+        parallel = vllm_config.parallel_config
+        if not parallel.enable_expert_parallel or parallel.tensor_parallel_size < 2:
+            raise ValueError("DeepSeek V4.1 PP+SP requires EP and TP >= 2")
+        if parallel.data_parallel_size == 1:
+            if parallel.all2all_backend != "allgather_reducescatter":
+                raise ValueError(
+                    "DeepSeek V4.1 PP+SP with DP=1 requires allgather_reducescatter"
+                )
+            parallel.enable_sequence_parallel_moe = True
+
     @staticmethod
     def verify_and_update_model_config(model_config: "ModelConfig") -> None:
         quant_config = getattr(model_config.hf_config, "quantization_config", None)
@@ -1744,13 +1763,17 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
             )
         spec_config = vllm_config.speculative_config
         if spec_config is not None and spec_config.method not in {
+            "dflash",
+            "dflash2",
+            "dspark",
             "mtp",
             "ngram",
             "ngram_gpu",
         }:
             raise NotImplementedError(
-                "Qwen4Exp speculative decoding supports only its native MTP "
-                "checkpoint and linear n-gram proposers"
+                "Qwen4Exp speculative decoding supports only DSpark, "
+                "DFlash/DFlash2, its native MTP checkpoint, and linear n-gram "
+                "proposers"
             )
 
 

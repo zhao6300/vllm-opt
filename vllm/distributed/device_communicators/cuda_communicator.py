@@ -2,12 +2,19 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from typing import TYPE_CHECKING
+
 import torch
 from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
 from vllm._aiter_ops import rocm_aiter_ops
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import VllmConfig, get_current_vllm_config_or_none
+from vllm.device_allocator.alloc_conf import (
+    EXPANDABLE_SEGMENTS,
+    conf_flag_enabled,
+    current_alloc_conf,
+)
 from vllm.distributed.device_communicators.all_reduce_utils import (
     NCCL_SYMM_MEM_ALL_REDUCE_CONFIG,
     should_nccl_symm_mem_ag_rs,
@@ -25,11 +32,37 @@ from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
 
+if TYPE_CHECKING:
+    from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
+        B12xPcieAllReduce,
+        B12xPcieDmaAllReduce,
+    )
+
 logger = init_logger(__name__)
 
 # Since NCCL 2.29.2, ncclSymkPickKernel accepts registered input with
 # non-registered output for ReduceScatter (ncclSymSendRegRecvNonreg).
 NCCL_DIRECT_SYMM_RS_OUTPUT_MIN_VERSION = 22902
+
+
+def registers_graph_buffers(config: VllmConfig | None) -> bool:
+    """Whether custom all-reduce can IPC-register the buffers a CUDA graph reads.
+
+    `cudaIpcGetMemHandle` rejects memory that CUDA VMM maps, which is what
+    PyTorch's `expandable_segments` allocator and the cuMem graph pool hand
+    out, and it fails capture with "invalid argument". Their inputs are copied
+    into the pre-registered buffer instead.
+
+    Args:
+        config: The vLLM config, or None outside an engine.
+
+    Returns:
+        True when graph buffers can be registered.
+
+    """
+    if conf_flag_enabled(current_alloc_conf(), EXPANDABLE_SEGMENTS):
+        return False
+    return config is None or not config.use_cumem_cudagraph_pool
 
 
 class CudaCommunicator(DeviceCommunicatorBase):
@@ -60,6 +93,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_torch_symm_mem = False
             use_flashinfer_allreduce = False
             use_flashinfer_pcie_ipc_allreduce = False
+            use_b12x_pcie_allreduce = False
+            use_b12x_pcie_dma_allreduce = False
+            b12x_sp_kind = ""
             use_aiter_allreduce = False
         else:
             from vllm.distributed.parallel_state import _ENABLE_CUSTOM_ALL_REDUCE
@@ -73,6 +109,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = (
                 envs.VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
                 and not envs.VLLM_BATCH_INVARIANT
+            )
+            # b12x's oneshot all-reduce has no fixed reduction order either.
+            use_b12x_pcie_allreduce = (
+                envs.VLLM_ALLREDUCE_USE_B12X_PCIE and not envs.VLLM_BATCH_INVARIANT
+            )
+            # Sequence parallelism's all-gather / reduce-scatter on b12x.
+            b12x_sp_kind = envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP.strip().lower()
+            if b12x_sp_kind not in ("bf16", "fp8"):
+                b12x_sp_kind = ""
+            # The DMA ring sums in ring order, which differs across ranks.
+            use_b12x_pcie_dma_allreduce = (
+                envs.VLLM_ALLREDUCE_USE_B12X_PCIE_DMA and not envs.VLLM_BATCH_INVARIANT
             )
             # Neither AITER nor QuickReduce all-reduce has a fixed reduction order.
             use_aiter_allreduce = (
@@ -117,13 +165,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE); stays None otherwise.
+        self.b12x_pcie_ar_comm: B12xPcieAllReduce | None = None
+        # Opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP); "" otherwise.
+        self.b12x_sp_kind = b12x_sp_kind if self.world_size > 1 else ""
+        # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE_DMA); stays None otherwise.
+        self.b12x_pcie_dma_ar_comm: B12xPcieDmaAllReduce | None = None
         self.aiter_ar_comm: AiterCustomAllreduce | None = None
         self.use_aiter_ag_rs: bool = False
         self.use_aiter_tp_all_gather: bool = False
 
-        # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
-        config = get_current_vllm_config_or_none()
-        register = config is None or not config.use_cumem_cudagraph_pool
+        register = registers_graph_buffers(get_current_vllm_config_or_none())
 
         if use_torch_symm_mem and current_platform.is_cuda():
             self.symm_mem_comm = SymmMemCommunicator(
@@ -146,6 +198,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+            )
+
+        if use_b12x_pcie_allreduce and self.world_size > 1:
+            from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
+                B12xPcieAllReduce as _B12xPcieAllReduce,
+            )
+
+            self.b12x_pcie_ar_comm = _B12xPcieAllReduce(
+                group=self.cpu_group, device=self.device
+            )
+
+        if use_b12x_pcie_dma_allreduce and self.world_size > 1:
+            from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
+                B12xPcieDmaAllReduce as _B12xPcieDmaAllReduce,
+            )
+
+            self.b12x_pcie_dma_ar_comm = _B12xPcieDmaAllReduce(
+                group=self.cpu_group, device=self.device
             )
 
         if self.use_aiter_allreduce and self.world_size > 1:
@@ -423,6 +493,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             out = qr_comm.quick_all_reduce(input_)
             assert out is not None
             return out
+        b12x_pcie_ar_comm = self.b12x_pcie_ar_comm
+        if b12x_pcie_ar_comm is not None and b12x_pcie_ar_comm.should_use(input_):
+            out = b12x_pcie_ar_comm.all_reduce(input_)
+            if out is not None:
+                return out
+        b12x_pcie_dma_ar_comm = self.b12x_pcie_dma_ar_comm
+        if b12x_pcie_dma_ar_comm is not None and b12x_pcie_dma_ar_comm.should_use(
+            input_
+        ):
+            return b12x_pcie_dma_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
@@ -483,12 +563,36 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        if self.b12x_sp_kind:
+            from .b12x_pcie_twoshot import all_gather as b12x_all_gather
+
+            out = b12x_all_gather(
+                self.cpu_group,
+                self.world_size,
+                self.b12x_sp_kind,
+                envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS,
+                input_,
+            )
+            if out is not None:
+                return out
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None
         return ca_comm.custom_all_gather(input_.contiguous())
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        if self.b12x_sp_kind:
+            from .b12x_pcie_twoshot import reduce_scatter as b12x_reduce_scatter
+
+            out = b12x_reduce_scatter(
+                self.cpu_group,
+                self.world_size,
+                self.b12x_sp_kind,
+                envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS,
+                input_,
+            )
+            if out is not None:
+                return out
         ca_comm = self.ca_comm
         if ca_comm is None:
             return None
@@ -886,6 +990,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_ar_comm is not None:
             self.fi_ar_comm.destroy()
             self.fi_ar_comm = None
+        if self.b12x_pcie_ar_comm is not None:
+            self.b12x_pcie_ar_comm.destroy()
+            self.b12x_pcie_ar_comm = None
+        if self.b12x_pcie_dma_ar_comm is not None:
+            self.b12x_pcie_dma_ar_comm.destroy()
+            self.b12x_pcie_dma_ar_comm = None
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None

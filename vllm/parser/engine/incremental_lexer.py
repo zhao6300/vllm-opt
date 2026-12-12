@@ -136,7 +136,11 @@ class IncrementalLexer:
         self._token_counts.extend(char_token_counts)
         return self._drain()
 
-    def flush(self) -> list[LexToken]:
+    def flush(
+        self, *, drop_partial_terminals: frozenset[str] | None = None
+    ) -> list[LexToken]:
+        if drop_partial_terminals and self.buffer:
+            self._drop_trailing_partial(drop_partial_terminals)
         tokens: list[LexToken] = []
         if self.buffer:
             tokens.extend(self._drain(final=True))
@@ -147,6 +151,28 @@ class IncrementalLexer:
             self.buffer = ""
             self._token_counts.clear()
         return tokens
+
+    def _drop_trailing_partial(self, names: frozenset[str]) -> None:
+        """Discard a trailing proper prefix of a terminal in `names`.
+
+        At end of stream the lexer would otherwise flush an incomplete marker,
+        such as a DSML opener cut by `max_tokens`, as content.
+        """
+        buf = self.buffer
+        drop = 0
+        for literal, name in self._literal_strings:
+            # Only DSML-style markers start with `<`; a bare `"` is also a
+            # prefix of `">` but is ordinary argument text. A single `<` is
+            # left to the normal flush so plain text keeps its last character.
+            if name not in names or not literal.startswith("<"):
+                continue
+            for length in range(min(len(buf), len(literal) - 1), max(drop, 1), -1):
+                if buf.endswith(literal[:length]):
+                    drop = length
+                    break
+        if drop:
+            self.buffer = buf[:-drop]
+            del self._token_counts[len(self.buffer) :]
 
     @staticmethod
     def _char_token_counts(

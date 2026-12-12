@@ -17,6 +17,7 @@ mod minimax_m2;
 mod minimax_m3;
 mod mistral;
 mod parameters;
+mod qwen4;
 mod qwen_coder;
 mod seed_oss;
 mod step5;
@@ -44,6 +45,7 @@ pub use minimax_m3::MinimaxM3ToolParser;
 pub use mistral::MistralToolParser;
 pub(crate) use parameters::{ToolSchemas, convert_integer_text, convert_number_text};
 pub use qwen_coder::Qwen3CoderToolParser;
+pub use qwen4::Qwen4ToolParser;
 pub use seed_oss::SeedOssToolParser;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,6 +70,11 @@ pub struct Tool {
     /// Whether the tool's schema is loaded on demand (tool search). Only chat
     /// templates consume it; the tool stays callable for parsing and grammars.
     pub defer_loading: Option<bool>,
+    /// The client's `function` object as sent, with the tool's namespace under
+    /// `namespace`, for chat templates that render the declaration whole.
+    /// `None` for a tool declared another way (gRPC, Anthropic, Responses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition: Option<serde_json::Map<String, Value>>,
 }
 
 /// One tool-call update emitted while parsing assistant text.

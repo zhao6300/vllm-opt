@@ -56,6 +56,7 @@ class PPMicrobatchCap:
             if request.num_computed_tokens >= request.num_prompt_tokens
             and not scheduler._needs_no_more_steps(request)
         )
+        # Shared with the prefill hold; counts SWA bounded replay of a hit.
         num_prefill_tokens = scheduler.prefill_estimator.num_prefill_tokens
         for request in itertools.chain(*waiting_queues):
             if prefill >= budget * self.pp_size:

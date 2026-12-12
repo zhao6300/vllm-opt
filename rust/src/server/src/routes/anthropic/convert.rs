@@ -1,387 +1,889 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-use serde_json::{Value, json};
-use thiserror_ext::AsReport as _;
-use vllm_chat::{
-    AssistantContentBlock, AssistantMessageExt as _, AssistantToolCall, ChatContent,
-    ChatContentPart, ChatMessage, ChatOptions, ChatRequest, ChatTool, ChatToolChoice, EffortValue,
-    GenerationPromptMode, ResolvedToolContext, SamplingParams,
-};
-use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
+//! Lower an Anthropic request into the OpenAI chat-completions request the
+//! chat route serves.
+//!
+//! Port of `AnthropicServingMessages.to_chat_completion_request` in
+//! `vllm/entrypoints/anthropic/serving.py`, which builds a
+//! `ChatCompletionRequest` the same way.
+
+use indexmap::IndexMap;
+use serde_json::{Map, Value};
+use serde_json_fmt::JsonFormat;
 
 use super::types::{
-    AssistantContent, AssistantInputBlock, ClientTool, ImageSource, InputMessage, MessagesInput,
-    MessagesRequest, OutputConfig, OutputEffort, OutputFormat, TextBlock, TextContent,
-    ThinkingConfig, ToolChoice, ToolChoiceKind, ToolResultBlock, ToolResultContent, UserContent,
-    UserInputBlock,
+    ContentBlock, Effort, MessageContent, MessagesRequest, PromptFields, Role, ThinkingConfig,
+    Tool as AnthropicTool, ToolChange, ToolChangeKind, ToolChoiceKind, ToolResultContent,
+    python_repr, python_str,
 };
-use super::validate::{validate_messages_input, validate_messages_request};
-use crate::error::{ApiError, chat_request_error, invalid_request};
-use crate::lora::LoraModelResolution;
-use crate::routes::openai::utils::types::VllmXargs;
-use crate::utils::{
-    ResolvedRequestContext, merge_ec_transfer_params, merge_kv_transfer_params, resolve_session_id,
-    strip_billing_header_line,
+use crate::error::{ApiError, bail_invalid_request};
+use crate::routes::openai::ChatCompletionRequest;
+use crate::routes::openai::utils::structured_outputs::{JsonSchemaFormat, ResponseFormat};
+use crate::routes::openai::utils::types::{
+    ChatMessage, ContentPart, Function, FunctionCallResponse, FunctionChoice, ImageUrl,
+    MessageContent as ChatContent, ReasoningEffort, StreamOptions, StringOrArray, Tool, ToolCall,
+    ToolChoice, ToolChoiceObject, ToolChoiceValue,
 };
+use crate::utils::unix_timestamp;
 
-pub(in crate::routes) fn prepare_messages_request(
-    body: MessagesRequest,
-    model: &LoraModelResolution,
-    mut request_context: ResolvedRequestContext,
-) -> Result<ChatRequest, ApiError> {
-    validate_messages_request(&body)?;
-    request_context.session_id = resolve_session_id(
-        &request_context,
-        None,
-        body.vllm_xargs.as_ref().map(VllmXargs::as_map),
+/// Claude Code's attribution header, which carries a per-request hash that
+/// defeats prefix caching.
+const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header";
+
+/// Text substituted for an attachment the server cannot parse, so the model
+/// can tell the user it was not read. Same text as Python's
+/// `unsupported_attachment_note()`.
+const UNSUPPORTED_ATTACHMENT_NOTE: &str = "[附件无法被服务器解析，内容未包含在本次对话中。\
+                                           请告知用户该附件未被读取，并请用户粘贴文本内容或改发图片。]";
+
+/// How a request is lowered, resolved per server (see `probe.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PromptPolicy {
+    /// Whether the chat template requires system-first ordering, so inline
+    /// system messages are merged into the leading system prompt.
+    pub merge_inline_system: bool,
+    /// `reasoning_effort` for `thinking.type` `disabled`/`between_tools`.
+    pub disabled_thinking_effort: ReasoningEffort,
+}
+
+/// Lower the prompt fields: messages, tools, tool choice, output format and
+/// thinking. Sampling fields are the caller's; see [`messages_chat_request`].
+pub fn prompt_chat_request(
+    prompt: PromptFields,
+    policy: PromptPolicy,
+) -> Result<ChatCompletionRequest, ApiError> {
+    let tools = resolve_tools(&prompt)?;
+    let PromptFields {
+        model,
+        messages,
+        system,
+        output_config,
+        thinking,
+        tool_choice,
+        tools: _,
+        chat_template_kwargs,
+    } = prompt;
+
+    let mut chat_messages = Vec::new();
+    convert_system(
+        system.as_ref(),
+        &messages,
+        policy.merge_inline_system,
+        &mut chat_messages,
     );
-    let mut request = prepare_chat_request(body.input, model, request_context)?;
-    request.sampling_params.max_tokens = Some(body.max_tokens);
-    request.sampling_params.min_tokens = body.min_tokens;
-    request.sampling_params.temperature = body.temperature;
-    request.sampling_params.top_p = body.top_p;
-    request.sampling_params.top_k = body.top_k;
-    request.sampling_params.watermarking = body.watermarking;
-    request.sampling_params.vllm_xargs = merge_kv_transfer_params(
-        merge_ec_transfer_params(
-            body.vllm_xargs.map(VllmXargs::into_inner),
-            body.ec_transfer_params.as_ref(),
-        ),
-        body.kv_transfer_params.as_ref(),
-    );
-    request.decode_options.stop_strings = body.stop_sequences;
-    request.decode_options.min_tokens = body.min_tokens.unwrap_or(0);
-    request.intermediate = body.stream == Some(true);
-    request.cache_salt = body.cache_salt;
+    convert_messages(messages, policy.merge_inline_system, &mut chat_messages);
+
+    let mut request = ChatCompletionRequest {
+        model: Some(model),
+        messages: chat_messages,
+        chat_template_kwargs,
+        ..Default::default()
+    };
+
+    // `_handle_output_config`.
+    if let Some(output_config) = output_config {
+        if let Some(schema) = output_config.format.and_then(|format| format.schema) {
+            request.response_format = Some(ResponseFormat::JsonSchema {
+                json_schema: JsonSchemaFormat {
+                    name: "json_schema".to_string(),
+                    description: None,
+                    schema: Value::Object(schema),
+                    strict: None,
+                },
+            });
+        }
+        if let Some(effort) = output_config.effort {
+            request.reasoning_effort = Some(effort.into());
+        }
+    }
+
+    // `_handle_thinking`. `display` is intentionally ignored: suppressing
+    // reasoning would mark it ended for structured outputs and drop it from
+    // multi-turn history.
+    match thinking {
+        // "none" clears enable_thinking for templates that honor it; models
+        // that cannot disable thinking are configured with a low effort.
+        Some(thinking) if thinking.is_disabled() => {
+            request.reasoning_effort = Some(policy.disabled_thinking_effort);
+        }
+        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
+            request.thinking_token_budget = Some(budget_tokens);
+        }
+        // "adaptive" pins nothing: the model chooses depth beneath the
+        // ceiling already set from output_config.effort.
+        _ => {}
+    }
+
+    // `_convert_tool_choice`.
+    if let Some(choice) = tool_choice {
+        request.parallel_tool_calls = Some(!choice.disable_parallel_tool_use.unwrap_or(false));
+        request.tool_choice = Some(match choice.kind {
+            ToolChoiceKind::Auto => ToolChoice::Value(ToolChoiceValue::Auto),
+            ToolChoiceKind::Any => ToolChoice::Value(ToolChoiceValue::Required),
+            ToolChoiceKind::None => ToolChoice::Value(ToolChoiceValue::None),
+            ToolChoiceKind::Tool => ToolChoice::Object(ToolChoiceObject::Function {
+                function: FunctionChoice {
+                    name: choice.name.unwrap_or_default(),
+                },
+            }),
+        });
+    }
+
+    // `_convert_tools`.
+    if let Some(tools) = tools {
+        request.tools = Some(tools.into_iter().map(function_tool).collect());
+        request.tool_choice.get_or_insert(ToolChoice::Value(ToolChoiceValue::Auto));
+    }
+
     Ok(request)
 }
 
-pub(super) fn prepare_chat_request(
-    mut input: MessagesInput,
-    model: &LoraModelResolution,
-    request_context: ResolvedRequestContext,
-) -> Result<ChatRequest, ApiError> {
-    input.strip_system_billing_headers();
-    validate_messages_input(&input)?;
-    model.model_names.check(Some(&input.model))?;
-    let OutputConfig { effort, format } = input.output_config.unwrap_or_default();
-    let (response_format, structured_outputs) = match format {
-        Some(OutputFormat::JsonSchema { schema }) => {
-            let params = StructuredOutputsParams::json(Value::Object(schema));
-            params.validate().map_err(|error| {
-                ApiError::invalid_request(error.to_report_string(), Some("output_config.format"))
-            })?;
-            let schema = params.constraint.as_json().expect("constructed with a JSON schema");
-            let format = json!({
-                "type": "json_schema",
-                "json_schema": {"name": "json_schema", "schema": schema},
-            });
-            (Some(format), Some(params))
-        }
-        None => (None, None),
-    };
-    let reasoning_effort = effort.map(EffortValue::from);
-    let (reasoning_effort, thinking_token_budget) = match input.thinking {
-        Some(ThinkingConfig::Disabled | ThinkingConfig::BetweenTools) => {
-            (Some("none".into()), None)
-        }
-        Some(ThinkingConfig::Enabled { budget_tokens, .. }) => {
-            (reasoning_effort, Some(budget_tokens))
-        }
-        Some(ThinkingConfig::Adaptive { .. }) | None => (reasoning_effort, None),
-    };
-    let mut messages = Vec::new();
-    if let Some(system) = input.system {
-        let text = match system {
-            TextContent::Text(text) => text,
-            TextContent::Blocks(blocks) => {
-                blocks.into_iter().map(|TextBlock::Text { text, .. }| text).collect()
-            }
-        };
-        if !text.is_empty() {
-            messages.push(ChatMessage::system(text));
-        }
-    }
-    for message in input.messages {
-        append_message(&mut messages, message);
-    }
-    let tool_context = resolve_tool_context(&messages, input.tools, input.tool_choice)?;
-    // A final turn that calls tools is closed history: continuing it cuts the
-    // prompt after its text and drops the calls.
-    let continuation = matches!(messages.last(), Some(ChatMessage::Assistant { content })
-        if content.iter().any(|b| matches!(b, AssistantContentBlock::Text { text } if !text.is_empty()))
-            && !content.has_tool_calls());
-    Ok(ChatRequest {
-        request_id: request_context.request_id,
-        messages,
-        sampling_params: SamplingParams {
-            thinking_token_budget,
-            structured_outputs,
-            ..Default::default()
-        },
-        chat_options: ChatOptions {
-            reasoning_effort,
-            response_format,
-            template_kwargs: input.chat_template_kwargs.unwrap_or_default(),
-            generation_prompt_mode: if continuation {
-                GenerationPromptMode::ContinueFinalAssistant
-            } else {
-                GenerationPromptMode::StartNewAssistant
-            },
-            ..Default::default()
-        },
-        tool_context,
-        decode_options: Default::default(),
-        intermediate: false,
-        prompt_truncation: None,
-        priority: request_context.priority.unwrap_or(0),
-        documents: None,
-        cache_salt: None,
-        add_special_tokens: false,
-        data_parallel_rank: request_context.data_parallel_rank,
-        session_id: request_context.session_id,
-        lora_request: model.lora_request.clone(),
-        return_prompt_text: false,
+/// Lower a `/v1/messages` request: the prompt plus Python's
+/// `_build_base_request` sampling fields and `_handle_streaming_options`.
+#[expect(deprecated)]
+pub fn messages_chat_request(
+    request: MessagesRequest,
+    policy: PromptPolicy,
+) -> Result<ChatCompletionRequest, ApiError> {
+    let MessagesRequest {
+        prompt,
+        max_tokens,
+        _metadata: _,
+        stop_sequences,
+        stream,
+        temperature,
+        top_k,
+        top_p,
+        mm_payload,
+        return_mm_kwargs,
+        cache_salt,
+        watermarking,
+        min_tokens,
+        kv_transfer_params,
+        ec_transfer_params,
+        vllm_xargs,
+    } = request;
+    let max_tokens = u32::try_from(max_tokens).unwrap_or(u32::MAX);
+    Ok(ChatCompletionRequest {
+        max_tokens: Some(max_tokens),
+        max_completion_tokens: Some(max_tokens),
+        stop: stop_sequences.map(StringOrArray::Array),
+        temperature,
+        top_p,
+        top_k,
+        // Python's default is 0 too, so 0 stays unset like a chat request's.
+        min_tokens: (min_tokens != 0).then_some(min_tokens),
+        watermarking,
+        cache_salt,
+        kv_transfer_params,
+        ec_transfer_params,
+        vllm_xargs,
+        stream,
+        stream_options: stream.then_some(StreamOptions {
+            include_usage: Some(true),
+            continuous_usage_stats: Some(true),
+        }),
+        mm_payload,
+        return_mm_kwargs,
+        ..prompt_chat_request(prompt, policy)?
     })
 }
 
-fn resolve_tool_context(
-    messages: &[ChatMessage],
-    tools: Option<Vec<ClientTool>>,
-    tool_choice: Option<ToolChoice>,
-) -> Result<ResolvedToolContext, ApiError> {
-    let tools = tools
-        .unwrap_or_default()
-        .into_iter()
-        .map(ChatTool::try_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    let (tool_choice, parallel) = match tool_choice {
-        Some(choice) => (
-            Some(match choice.kind {
-                ToolChoiceKind::Auto => ChatToolChoice::Auto,
-                ToolChoiceKind::Any => ChatToolChoice::Required,
-                ToolChoiceKind::None => ChatToolChoice::None,
-                ToolChoiceKind::Tool { name } => ChatToolChoice::Function { name },
-            }),
-            !choice.disable_parallel_tool_use.unwrap_or(false),
-        ),
-        None => (None, true),
-    };
-    ResolvedToolContext::new(messages, tools, tool_choice, parallel)
-        .map_err(|error| chat_request_error("invalid Messages tools", error))
+impl From<Effort> for ReasoningEffort {
+    fn from(effort: Effort) -> Self {
+        match effort {
+            Effort::Low => Self::Low,
+            Effort::Medium => Self::Medium,
+            Effort::High => Self::High,
+            Effort::XHigh => Self::XHigh,
+            Effort::Max => Self::Max,
+        }
+    }
 }
 
-impl MessagesInput {
-    fn strip_system_billing_headers(&mut self) {
-        if let Some(system_content) = &mut self.system {
-            system_content.strip_billing_headers();
+fn function_tool(tool: AnthropicTool) -> Tool {
+    Tool {
+        tool_type: "function".to_string(),
+        function: Function {
+            name: tool.name,
+            description: tool.description,
+            parameters: Some(tool.input_schema),
+            strict: tool.strict,
+            defer_loading: tool.defer_loading,
+        },
+        defer_loading: None,
+        namespace: None,
+        function_json: None,
+    }
+}
+
+/// Apply `tool_addition`/`tool_removal` blocks in `messages` to `tools`.
+///
+/// Chat templates see a single tool list, so this resolves the tools in effect
+/// at the end of the conversation: a tool added by reference is no longer
+/// deferred, a tool added by value is declared, and a removed tool is dropped.
+fn resolve_tools(prompt: &PromptFields) -> Result<Option<Vec<AnthropicTool>>, ApiError> {
+    let changes: Vec<_> = prompt
+        .messages
+        .iter()
+        .flat_map(|message| message.content.blocks())
+        .filter_map(ContentBlock::tool_change)
+        .collect();
+    if changes.is_empty() {
+        return Ok(prompt.tools.clone());
+    }
+
+    // Like a Python dict: a repeated name keeps its first position.
+    let mut tools: IndexMap<String, AnthropicTool> = prompt
+        .tools
+        .iter()
+        .flatten()
+        .map(|tool| (tool.name.clone(), tool.clone()))
+        .collect();
+    let mut removed = std::collections::HashSet::new();
+    for (kind, change) in changes {
+        let name = match change {
+            ToolChange::ToolDefinition { definition } => {
+                tools.insert(definition.name.clone(), definition.clone());
+                definition.name.clone()
+            }
+            ToolChange::ToolReference { name } => {
+                let Some(tool) = tools.get_mut(name) else {
+                    bail_invalid_request!(
+                        "{} references tool {}, which is not declared in tools",
+                        kind.block_type(),
+                        python_repr(&Value::String(name.clone()))
+                    );
+                };
+                if kind == ToolChangeKind::Addition {
+                    tool.defer_loading = None;
+                }
+                name.clone()
+            }
+        };
+        if kind == ToolChangeKind::Removal {
+            removed.insert(name);
+        } else {
+            removed.remove(&name);
         }
-        self.messages.retain_mut(|message| match message {
-            InputMessage::System { content } => content.strip_billing_headers(),
-            _ => true,
+    }
+    Ok(Some(
+        tools
+            .into_iter()
+            .filter(|(name, _)| !removed.contains(name))
+            .map(|(_, tool)| tool)
+            .collect(),
+    ))
+}
+
+/// Text of a system prompt or system message, without billing headers.
+/// `None` when it has no text blocks.
+fn system_text(content: &MessageContent) -> Option<String> {
+    match content {
+        MessageContent::Text(text) => {
+            (!text.starts_with(BILLING_HEADER_PREFIX)).then(|| text.clone())
+        }
+        MessageContent::Blocks(blocks) => {
+            let parts: Vec<&str> = blocks
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text: Some(text) }
+                        if !text.is_empty() && !text.starts_with(BILLING_HEADER_PREFIX) =>
+                    {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect();
+            (!parts.is_empty()).then(|| parts.concat())
+        }
+    }
+}
+
+/// `_convert_system_message`: the top-level `system` field, plus inline
+/// system messages when they must be merged, joined with no separator.
+fn convert_system(
+    system: Option<&MessageContent>,
+    messages: &[super::types::Message],
+    merge_inline_system: bool,
+    out: &mut Vec<ChatMessage>,
+) {
+    let mut parts: Vec<String> = Vec::new();
+    match system {
+        Some(MessageContent::Text(text)) if !text.is_empty() => parts.push(text.clone()),
+        Some(MessageContent::Blocks(blocks)) => {
+            for block in blocks {
+                if let ContentBlock::Text { text: Some(text) } = block
+                    && !text.is_empty()
+                    && !text.starts_with(BILLING_HEADER_PREFIX)
+                {
+                    parts.push(text.clone());
+                }
+            }
+        }
+        _ => {}
+    }
+    if merge_inline_system {
+        parts.extend(
+            messages
+                .iter()
+                .filter(|message| message.role == Role::System)
+                .filter_map(|message| system_text(&message.content))
+                .filter(|text| !text.is_empty()),
+        );
+    }
+    if !parts.is_empty() {
+        out.push(ChatMessage::System {
+            content: ChatContent::Text(parts.concat()),
+            name: None,
+            response_format: None,
         });
     }
 }
 
-fn append_message(messages: &mut Vec<ChatMessage>, message: InputMessage) {
-    match message {
-        InputMessage::System { content } => {
-            messages.push(ChatMessage::developer(content.into_content(), None));
+/// `_convert_messages`.
+fn convert_messages(
+    messages: Vec<super::types::Message>,
+    merge_inline_system: bool,
+    out: &mut Vec<ChatMessage>,
+) {
+    for message in messages {
+        if message.role == Role::System {
+            // Merged into the leading system prompt when required.
+            if !merge_inline_system
+                && let Some(text) = system_text(&message.content)
+                && !text.is_empty()
+            {
+                out.push(ChatMessage::System {
+                    content: ChatContent::Text(text),
+                    name: None,
+                    response_format: None,
+                });
+            }
+            continue;
         }
-        InputMessage::Assistant { content } => messages.push(match content {
-            AssistantContent::Text(text) => ChatMessage::assistant_text(text),
-            AssistantContent::Blocks(blocks) => ChatMessage::assistant_blocks(
-                blocks
+        let converted = match message.content {
+            MessageContent::Text(text) => ConvertedContent {
+                content: Some(ChatContent::Text(text)),
+                ..Default::default()
+            },
+            MessageContent::Blocks(blocks) => convert_blocks(blocks, message.role, out),
+        };
+        match message.role {
+            // A user message left without content (only tool results) is
+            // dropped; its reasoning and tool calls have no user slot.
+            Role::User => {
+                if let Some(content) = converted.content {
+                    out.push(ChatMessage::User {
+                        content,
+                        name: None,
+                        task: None,
+                    });
+                }
+            }
+            Role::Assistant => out.push(ChatMessage::Assistant {
+                content: converted.content,
+                name: None,
+                tool_calls: (!converted.tool_calls.is_empty()).then_some(converted.tool_calls),
+                reasoning: (!converted.reasoning.is_empty()).then(|| converted.reasoning.concat()),
+                task: None,
+                refusal: None,
+            }),
+            Role::System => unreachable!("system messages are handled above"),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ConvertedContent {
+    content: Option<ChatContent>,
+    tool_calls: Vec<ToolCall>,
+    reasoning: Vec<String>,
+}
+
+/// `_convert_message_content`: tool results of a user message become tool
+/// messages in `out`, ahead of the message itself.
+fn convert_blocks(
+    blocks: Vec<ContentBlock>,
+    role: Role,
+    out: &mut Vec<ChatMessage>,
+) -> ConvertedContent {
+    let mut parts = Vec::new();
+    let mut converted = ConvertedContent::default();
+    for block in blocks {
+        match block {
+            ContentBlock::Text { text: Some(text) } if !text.is_empty() => {
+                parts.push(ContentPart::Text { text });
+            }
+            ContentBlock::Image {
+                source: Some(source),
+            } if !source.is_empty() => parts.push(image_part(&source)),
+            ContentBlock::Document {} => parts.push(ContentPart::Text {
+                text: UNSUPPORTED_ATTACHMENT_NOTE.to_string(),
+            }),
+            ContentBlock::Thinking {
+                thinking: Some(thinking),
+            } => converted.reasoning.push(thinking),
+            ContentBlock::ToolUse { id, name, input } => converted.tool_calls.push(ToolCall {
+                id: id.unwrap_or_else(|| format!("call_{}", unix_timestamp())),
+                tool_type: "function".to_string(),
+                function: FunctionCallResponse {
+                    name: name.unwrap_or_default(),
+                    arguments: Some(python_json_dumps(&Value::Object(input.unwrap_or_default()))),
+                    namespace: None,
+                },
+                namespace: None,
+            }),
+            ContentBlock::ToolResult {
+                tool_use_id,
+                content,
+            } => match role {
+                Role::User => convert_user_tool_result(tool_use_id, content, out),
+                _ => {
+                    let text = match content {
+                        None => String::new(),
+                        Some(ToolResultContent::Text(text)) => text,
+                        Some(ToolResultContent::Items(items)) if items.is_empty() => String::new(),
+                        Some(ToolResultContent::Items(items)) => python_repr(&Value::Array(
+                            items.into_iter().map(Value::Object).collect(),
+                        )),
+                    };
+                    parts.push(ContentPart::Text {
+                        text: format!("Tool result: {text}"),
+                    });
+                }
+            },
+            // Redacted thinking is opaque; tool references are expanded inside
+            // tool results; tool changes only reach the tool list.
+            _ => {}
+        }
+    }
+    converted.content = match parts.len() {
+        0 => None,
+        1 if matches!(parts[0], ContentPart::Text { .. }) => {
+            let Some(ContentPart::Text { text }) = parts.pop() else {
+                unreachable!()
+            };
+            Some(ChatContent::Text(text))
+        }
+        _ => Some(ChatContent::Parts(parts)),
+    };
+    converted
+}
+
+/// `_convert_user_tool_result`: one tool message, then a user message with
+/// any images the result carried.
+fn convert_user_tool_result(
+    tool_use_id: Option<String>,
+    content: Option<ToolResultContent>,
+    out: &mut Vec<ChatMessage>,
+) {
+    let mut text = String::new();
+    let mut image_urls = Vec::new();
+    let mut tool_references = Vec::new();
+    match content {
+        Some(ToolResultContent::Text(content)) => text = content,
+        Some(ToolResultContent::Items(items)) => {
+            let mut text_parts: Vec<String> = Vec::new();
+            for item in items {
+                match item.get("type").and_then(Value::as_str) {
+                    Some("text") => {
+                        text_parts.push(item.get("text").map(python_str).unwrap_or_default())
+                    }
+                    Some("image") => {
+                        let source = item
+                            .get("source")
+                            .and_then(Value::as_object)
+                            .cloned()
+                            .unwrap_or_default();
+                        image_urls.push(image_source_url(&source));
+                    }
+                    Some("tool_reference") => {
+                        let name = ["tool_name", "name"]
+                            .into_iter()
+                            .filter_map(|key| item.get(key))
+                            .find(|value| super::types::python_truthy(value));
+                        if let Some(name) = name {
+                            tool_references.push(ContentPart::ToolReference {
+                                name: python_str(name),
+                            });
+                        }
+                    }
+                    Some("document") => text_parts.push(UNSUPPORTED_ATTACHMENT_NOTE.to_string()),
+                    _ => {}
+                }
+            }
+            text = text_parts.join("\n");
+        }
+        None => {}
+    }
+
+    let content = if tool_references.is_empty() {
+        ChatContent::Text(text)
+    } else {
+        // One tool message per tool_result. Chat templates that expand tool
+        // references check the first content part.
+        if !text.is_empty() {
+            tool_references.push(ContentPart::Text { text });
+        }
+        ChatContent::Parts(tool_references)
+    };
+    out.push(ChatMessage::Tool {
+        content,
+        tool_call_id: tool_use_id.unwrap_or_default(),
+    });
+    if !image_urls.is_empty() {
+        out.push(ChatMessage::User {
+            content: ChatContent::Parts(
+                image_urls
                     .into_iter()
-                    .filter_map(|block| match block {
-                        AssistantInputBlock::Text { text } => {
-                            Some(AssistantContentBlock::Text { text })
-                        }
-                        AssistantInputBlock::Thinking { thinking, .. } => {
-                            Some(AssistantContentBlock::Reasoning { text: thinking })
-                        }
-                        AssistantInputBlock::ToolUse { id, name, input } => {
-                            Some(AssistantContentBlock::ToolCall(AssistantToolCall {
-                                id,
-                                name,
-                                arguments: Value::Object(input).to_string(),
-                            }))
-                        }
-                        AssistantInputBlock::RedactedThinking { .. } => None,
+                    .map(|url| ContentPart::ImageUrl {
+                        image_url: ImageUrl { url, detail: None },
+                        uuid: None,
                     })
                     .collect(),
             ),
-        }),
-        InputMessage::User {
-            content: UserContent::Text(text),
-        } => {
-            if !text.is_empty() {
-                messages.push(ChatMessage::user(text));
-            }
-        }
-        InputMessage::User {
-            content: UserContent::Blocks(blocks),
-        } => append_user_blocks(messages, blocks),
+            name: None,
+            task: None,
+        });
     }
 }
 
-fn append_user_blocks(messages: &mut Vec<ChatMessage>, blocks: Vec<UserInputBlock>) {
-    let mut parts = Vec::new();
-    for block in blocks {
-        match block {
-            UserInputBlock::Text { text } if !text.is_empty() => {
-                parts.push(ChatContentPart::text(text));
-            }
-            UserInputBlock::Text { .. } => {}
-            UserInputBlock::Image { source } => parts.push(source.into_part()),
-            UserInputBlock::ToolResult {
-                tool_use_id,
-                content,
-            } => {
-                if !parts.is_empty() {
-                    messages.push(ChatMessage::user(parts_to_content(std::mem::take(
-                        &mut parts,
-                    ))));
-                }
-                append_tool_result(messages, tool_use_id, content);
-            }
-        }
-    }
-    if !parts.is_empty() {
-        messages.push(ChatMessage::user(parts_to_content(parts)));
+fn image_part(source: &Map<String, Value>) -> ContentPart {
+    ContentPart::ImageUrl {
+        image_url: ImageUrl {
+            url: image_source_url(source),
+            detail: None,
+        },
+        uuid: None,
     }
 }
 
-fn parts_to_content(mut parts: Vec<ChatContentPart>) -> ChatContent {
-    if let [ChatContentPart::Text { text }] = parts.as_mut_slice() {
-        ChatContent::Text(std::mem::take(text))
-    } else {
-        ChatContent::Parts(parts)
+/// `_convert_image_source_to_url`: a `url` source is passed through; any
+/// other is base64 data turned into a data URI.
+fn image_source_url(source: &Map<String, Value>) -> String {
+    let field =
+        |key: &str, default: &str| source.get(key).map_or_else(|| default.to_string(), python_str);
+    if source.get("type").and_then(Value::as_str) == Some("url") {
+        return field("url", "");
     }
+    format!(
+        "data:{};base64,{}",
+        field("media_type", "image/jpeg"),
+        field("data", "")
+    )
 }
 
-impl ImageSource {
-    fn into_part(self) -> ChatContentPart {
-        ChatContentPart::image_url(match self {
-            Self::Url { url } => url,
-            Self::Base64 { media_type, data } => {
-                format!("data:{};base64,{data}", media_type.as_str())
-            }
-        })
-    }
+/// Python's `json.dumps` with default arguments: `", "`/`": "` separators
+/// and non-ASCII escaped. Floats are not reformatted to Python's `repr`.
+fn python_json_dumps(value: &Value) -> String {
+    JsonFormat::new()
+        .comma(", ")
+        .and_then(|format| format.colon(": "))
+        .expect("valid JSON separators")
+        .ascii(true)
+        .format_to_string(value)
+        .expect("serialize a JSON value")
 }
 
-fn append_tool_result(
-    messages: &mut Vec<ChatMessage>,
-    id: String,
-    content: Option<ToolResultContent>,
-) {
-    let mut images = Vec::new();
-    let content = match content {
-        None => ChatContent::Text(String::new()),
-        Some(ToolResultContent::Text(text)) => ChatContent::Text(text),
-        Some(ToolResultContent::Blocks(blocks)) => {
-            let mut text = Vec::new();
-            let mut references = Vec::new();
-            for block in blocks {
-                match block {
-                    ToolResultBlock::Text { text: part } => text.push(part),
-                    ToolResultBlock::Image { source } => images.push(source.into_part()),
-                    ToolResultBlock::ToolReference { tool_name } => {
-                        references.push(ChatContentPart::tool_reference(tool_name))
-                    }
-                }
-            }
-            let text = text.join("\n");
-            if references.is_empty() {
-                ChatContent::Text(text)
-            } else {
-                if !text.is_empty() {
-                    references.push(ChatContentPart::text(text));
-                }
-                ChatContent::Parts(references)
-            }
-        }
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::routes::anthropic::types::CountTokensRequest;
+
+    const POLICY: PromptPolicy = PromptPolicy {
+        merge_inline_system: false,
+        disabled_thinking_effort: ReasoningEffort::None,
     };
-    messages.push(ChatMessage::tool_response(content, id));
-    // Match Python's rendering of image-bearing results for templates whose tool role is text-only.
-    if !images.is_empty() {
-        messages.push(ChatMessage::user(ChatContent::Parts(images)));
-    }
-}
 
-impl TryFrom<ClientTool> for ChatTool {
-    type Error = ApiError;
-
-    fn try_from(tool: ClientTool) -> Result<Self, ApiError> {
-        if let Some(kind) = tool.kind
-            && kind != "custom"
-        {
-            return Err(invalid_request!(
-                param = "tools",
-                "tool type '{kind}' is not supported; only custom tools are supported"
-            ));
-        }
-        if tool.name.is_empty()
-            || tool.name.len() > 128
-            || !tool.name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        {
-            return Err(invalid_request!(param = "tools", "Invalid tool name"));
-        }
-        let mut input_schema = tool
-            .input_schema
-            .ok_or_else(|| invalid_request!(param = "tools", "Tool input_schema is required"))?;
-        let schema_type = input_schema.entry("type").or_insert_with(|| Value::from("object"));
-        if schema_type.as_str() != Some("object") {
-            return Err(invalid_request!(
-                param = "tools",
-                "Tool input schemas must have type object"
-            ));
-        }
-        Ok(Self {
-            name: tool.name,
-            description: tool.description,
-            parameters: Value::Object(input_schema),
-            strict: tool.strict,
-            defer_loading: tool.defer_loading,
-        })
-    }
-}
-
-impl From<OutputEffort> for EffortValue {
-    fn from(effort: OutputEffort) -> Self {
-        Self::from(match effort {
-            OutputEffort::Low => "low",
-            OutputEffort::Medium => "medium",
-            OutputEffort::High => "high",
-            OutputEffort::XHigh => "xhigh",
-            OutputEffort::Max => "max",
-        })
-    }
-}
-
-impl TextContent {
-    /// Strip leading billing header lines and return whether content remains.
-    fn strip_billing_headers(&mut self) -> bool {
-        match self {
-            Self::Text(text) => strip_billing_header_line(text),
-            Self::Blocks(blocks) => {
-                blocks.retain_mut(|TextBlock::Text { text, .. }| strip_billing_header_line(text));
-                !blocks.is_empty()
-            }
-        }
+    fn lower(body: Value, policy: PromptPolicy) -> Value {
+        let request: MessagesRequest = serde_json::from_value(body).unwrap();
+        request.validate().unwrap();
+        let chat = messages_chat_request(request, policy).unwrap();
+        serde_json::to_value(chat).unwrap()
     }
 
-    fn into_content(self) -> ChatContent {
-        match self {
-            Self::Text(text) => ChatContent::Text(text),
-            Self::Blocks(blocks) => parts_to_content(
-                blocks
-                    .into_iter()
-                    .map(|TextBlock::Text { text, .. }| ChatContentPart::text(text))
-                    .collect(),
+    fn messages(body: Value, policy: PromptPolicy) -> Value {
+        lower(body, policy)["messages"].clone()
+    }
+
+    fn body(messages: Value) -> Value {
+        json!({"model": "m", "max_tokens": 64, "messages": messages})
+    }
+
+    #[test]
+    fn sampling_fields_and_streaming_options() {
+        let chat = lower(
+            json!({
+                "model": "m", "max_tokens": 64, "stream": true, "stop_sequences": ["x"],
+                "temperature": 0.5, "top_p": 0.9, "top_k": 4, "min_tokens": 2,
+                "cache_salt": "salt", "watermarking": true, "vllm_xargs": {"a": 1},
+                "messages": [{"role": "user", "content": "hi"}]
+            }),
+            POLICY,
+        );
+        expect_test::expect![[r#"{"model":"m","max_tokens":64,"max_completion_tokens":64,"stop":["x"],"stream":true,"stream_options":{"include_usage":true,"continuous_usage_stats":true},"temperature":0.5,"top_p":0.8999999761581421,"watermarking":true,"top_k":4,"min_tokens":2,"cache_salt":"salt","vllm_xargs":{"a":1}}"#]]
+        .assert_eq(&{
+            let mut chat = chat;
+            let map = chat.as_object_mut().unwrap();
+            map.retain(|key, _| {
+                [
+                    "model",
+                    "max_tokens",
+                    "max_completion_tokens",
+                    "stop",
+                    "temperature",
+                    "top_p",
+                    "top_k",
+                    "min_tokens",
+                    "cache_salt",
+                    "watermarking",
+                    "vllm_xargs",
+                    "stream",
+                    "stream_options",
+                    "tools",
+                    "tool_choice",
+                ]
+                .contains(&key.as_str())
+            });
+            chat.to_string()
+        });
+    }
+
+    #[test]
+    fn system_prompt_drops_billing_headers_and_keeps_inline_system_in_place() {
+        let messages_value = json!([
+            {"role": "user", "content": "a"},
+            {"role": "system", "content": "reminder"},
+            {"role": "system", "content": ""},
+            {"role": "user", "content": "b"},
+        ]);
+        let mut request = body(messages_value);
+        request["system"] = json!([
+            {"type": "text", "text": "x-anthropic-billing-header: cc=1"},
+            {"type": "text", "text": "You are "},
+            {"type": "text", "text": "Claude."},
+        ]);
+        expect_test::expect![[r#"
+            [{"role":"system","content":"You are Claude."},{"role":"user","content":"a"},{"role":"system","content":"reminder"},{"role":"user","content":"b"}]"#]]
+        .assert_eq(&messages(request.clone(), POLICY).to_string());
+        expect_test::expect![[r#"
+            [{"role":"system","content":"You are Claude.reminder"},{"role":"user","content":"a"},{"role":"user","content":"b"}]"#]]
+        .assert_eq(
+            &messages(
+                request,
+                PromptPolicy {
+                    merge_inline_system: true,
+                    ..POLICY
+                },
+            )
+            .to_string(),
+        );
+    }
+
+    #[test]
+    fn blocks_become_parts_reasoning_tool_calls_and_tool_messages() {
+        let converted = messages(
+            body(json!([
+                {"role": "user", "content": [
+                    {"type": "text", "text": "look"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAA"}},
+                    {"type": "image", "source": {"type": "url", "url": "https://x/y.png"}},
+                    {"type": "document", "source": {}},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "hm", "signature": "s"},
+                    {"type": "redacted_thinking", "data": "opaque"},
+                    {"type": "text", "text": "calling"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "f", "input": {"q": "é", "n": 1}},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": [
+                        {"type": "text", "text": "r1"},
+                        {"type": "text", "text": "r2"},
+                        {"type": "image", "source": {"data": "BBB"}},
+                    ]},
+                    {"type": "text", "text": "next"},
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_2", "content": [
+                        {"type": "tool_reference", "tool_name": "g"},
+                        {"type": "text", "text": "found"},
+                    ]},
+                ]},
+                {"role": "assistant", "content": [
+                    {"type": "tool_result", "tool_use_id": "x", "content": [{"type": "text", "text": "it's"}]},
+                ]},
+            ])),
+            POLICY,
+        );
+        expect_test::expect![[r#"
+            [
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "look"
+                  },
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "data:image/png;base64,AAA"
+                    }
+                  },
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "https://x/y.png"
+                    }
+                  },
+                  {
+                    "type": "text",
+                    "text": "[附件无法被服务器解析，内容未包含在本次对话中。请告知用户该附件未被读取，并请用户粘贴文本内容或改发图片。]"
+                  }
+                ]
+              },
+              {
+                "role": "assistant",
+                "content": "calling",
+                "tool_calls": [
+                  {
+                    "id": "toolu_1",
+                    "type": "function",
+                    "function": {
+                      "name": "f",
+                      "arguments": "{\"q\": \"\\u00e9\", \"n\": 1}"
+                    }
+                  }
+                ],
+                "reasoning": "hm"
+              },
+              {
+                "role": "tool",
+                "content": "r1\nr2",
+                "tool_call_id": "toolu_1"
+              },
+              {
+                "role": "user",
+                "content": [
+                  {
+                    "type": "image_url",
+                    "image_url": {
+                      "url": "data:image/jpeg;base64,BBB"
+                    }
+                  }
+                ]
+              },
+              {
+                "role": "user",
+                "content": "next"
+              },
+              {
+                "role": "tool",
+                "content": [
+                  {
+                    "type": "tool_reference",
+                    "name": "g"
+                  },
+                  {
+                    "type": "text",
+                    "text": "found"
+                  }
+                ],
+                "tool_call_id": "toolu_2"
+              },
+              {
+                "role": "assistant",
+                "content": "Tool result: [{'type': 'text', 'text': \"it's\"}]"
+              }
+            ]"#]]
+        .assert_eq(&serde_json::to_string_pretty(&converted).unwrap());
+    }
+
+    #[test]
+    fn tools_tool_choice_output_config_and_thinking() {
+        let mut request = body(json!([{"role": "user", "content": "hi"}]));
+        request["tools"] =
+            json!([{"name": "f", "description": "d", "input_schema": {}, "strict": true}]);
+        request["tool_choice"] = json!({"type": "any", "disable_parallel_tool_use": true});
+        request["output_config"] = json!({"effort": "high", "format": {"type": "json_schema", "schema": {"type": "object"}}});
+        request["thinking"] = json!({"type": "disabled"});
+        let chat = lower(
+            request,
+            PromptPolicy {
+                disabled_thinking_effort: ReasoningEffort::Low,
+                ..POLICY
+            },
+        );
+        expect_test::expect![[r#"
+            [{"type":"function","function":{"name":"f","description":"d","parameters":{"type":"object"},"strict":true}}] "required" false "low" {"type":"json_schema","json_schema":{"name":"json_schema","schema":{"type":"object"}}}"#]]
+        .assert_eq(&format!(
+            "{} {} {} {} {}",
+            chat["tools"],
+            chat["tool_choice"],
+            chat["parallel_tool_calls"],
+            chat["reasoning_effort"],
+            chat["response_format"]
+        ));
+
+        let mut request = body(json!([{"role": "user", "content": "hi"}]));
+        request["tools"] = json!([]);
+        request["thinking"] = json!({"type": "enabled", "budget_tokens": 1024});
+        request["max_tokens"] = json!(2048);
+        request["tool_choice"] = json!({"type": "tool", "name": "f"});
+        let chat = lower(request, POLICY);
+        expect_test::expect![[r#"[] {"type":"function","function":{"name":"f"}} 1024"#]].assert_eq(
+            &format!(
+                "{} {} {}",
+                chat["tools"], chat["tool_choice"], chat["thinking_token_budget"]
             ),
-        }
+        );
+    }
+
+    #[test]
+    fn mid_conversation_tool_changes_resolve_the_tool_list() {
+        let request: CountTokensRequest = serde_json::from_value(json!({
+            "model": "m",
+            "tools": [
+                {"name": "a", "input_schema": {}, "defer_loading": true},
+                {"name": "b", "input_schema": {}},
+            ],
+            "messages": [
+                {"role": "system", "content": [
+                    {"type": "tool_addition", "tool": {"type": "tool_reference", "name": "a"}},
+                    {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "b"}},
+                    {"type": "tool_addition", "tool": {"type": "tool_definition",
+                     "definition": {"name": "c", "input_schema": {"type": "object"}}}},
+                ]},
+                {"role": "user", "content": "hi"},
+            ],
+        }))
+        .unwrap();
+        request.validate().unwrap();
+        let chat = prompt_chat_request(request.prompt, POLICY).unwrap();
+        let names: Vec<_> = chat
+            .tools
+            .unwrap()
+            .into_iter()
+            .map(|tool| (tool.function.name, tool.function.defer_loading))
+            .collect();
+        assert_eq!(names, [("a".to_string(), None), ("c".to_string(), None)]);
+
+        let request: CountTokensRequest = serde_json::from_value(json!({
+            "model": "m",
+            "messages": [{"role": "system", "content": [
+                {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "x"}},
+            ]}],
+        }))
+        .unwrap();
+        let error = prompt_chat_request(request.prompt, POLICY).unwrap_err();
+        assert_eq!(
+            error.to_error_response().error.message,
+            "tool_removal references tool 'x', which is not declared in tools"
+        );
     }
 }

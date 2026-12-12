@@ -357,6 +357,46 @@ flashinfer_trtllm_batch_decode_sparse_mla_dsv4 = _lazy_import_wrapper(
     "trtllm_batch_decode_sparse_mla_dsv4",
     fallback_fn=_missing_sparse_mla,
 )
+flashinfer_dsv41_fp4_quantize_append = _lazy_import_wrapper(
+    "flashinfer.mla._sparse_mla_sm120",
+    "dsv41_fp4_quantize_append_sparse_mla_cache",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_dsv41_fp4_quantize_pack = _lazy_import_wrapper(
+    "flashinfer.mla._sparse_mla_sm120",
+    "dsv41_fp4_quantize_pack_sparse_mla_cache",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_dsv41_fp8_quantize_append = _lazy_import_wrapper(
+    "flashinfer.mla._sparse_mla_sm120",
+    "dsv41_fp8_quantize_append_sparse_mla_cache",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_sm120_fp8_paged_mqa_logits = _lazy_import_wrapper(
+    "flashinfer.sm120_paged_mqa_logits",
+    "fp8_paged_mqa_logits",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_dsa_indexer_det_topk = _lazy_import_wrapper(
+    "flashinfer.dsa_indexer",
+    "dsa_indexer_det_topk",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_sm120_paged_logits_stride = _lazy_import_wrapper(
+    "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits.sm120_paged_mqa",
+    "paged_logits_stride",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_sm120_paged_mqa_route_available = _lazy_import_wrapper(
+    "flashinfer.experimental.deepgemm_sm120_paged_mqa_logits.sm120_paged_mqa",
+    "route_available",
+    fallback_fn=_missing_sparse_mla,
+)
+flashinfer_sm12x_mega_gate_plan = _lazy_import_wrapper(
+    "flashinfer.experimental.sm12x_mega_gate.mega_gate",
+    "MegaGateSm12xPlan",
+    fallback_fn=_missing_sparse_mla,
+)
 flashinfer_xqa_batch_decode_with_kv_cache = _lazy_import_wrapper(
     "flashinfer.decode",
     "xqa_batch_decode_with_kv_cache",
@@ -559,19 +599,182 @@ def prims_ts_sparse_mla_format_error(kv_cache_format: str) -> str | None:
 
 
 @functools.cache
-def has_flashinfer_sparse_mla_sm120_config(num_q_heads: int, top_k: int) -> bool:
-    """Return whether FlashInfer ships an SM120 DSV4 decode specialization.
+def has_flashinfer_sparse_mla_sm120_config(
+    num_q_heads: int,
+    top_k: int,
+    *,
+    dsv41: bool = False,
+) -> bool:
+    """Return whether FlashInfer has the requested SM120 DSV4 dispatch shape.
 
-    The public sparse MLA API predates some DSV4 shapes, so checking only that
-    the callable exists can select a package that later aborts or rejects a
-    valid vLLM configuration. Inspect FlashInfer's dispatch table until it
-    exposes a public capability query.
+    FlashInfer keeps independent dispatch tables for DSV4 and DSV4.1. The
+    latter is selected by the V4.1 mixed FP8/FP4 cache path, so checking the
+    legacy DSV4 table for that path can accept or reject the wrong shape.
     """
     if not has_flashinfer_sparse_mla_sm120():
         return False
     mod = _get_submodule("flashinfer.mla._sparse_mla_sm120")
-    dispatch = getattr(mod, "_DECODE_DSV4_DISPATCH", None) if mod else None
+    dispatch_name = "_DECODE_DSV4_1_DISPATCH" if dsv41 else "_DECODE_DSV4_DISPATCH"
+    dispatch = getattr(mod, dispatch_name, None) if mod else None
     return dispatch is not None and (int(num_q_heads), int(top_k)) in dispatch
+
+
+@functools.cache
+def has_flashinfer_sparse_mla_sm120_cake(num_q_heads: int) -> bool:
+    """Return whether FlashInfer ships the SM120 DSv4.1 `cake` decode kernel.
+
+    That kernel is the only consumer of the footer-scale V4.1 KV layout, so a
+    build without it cannot serve a cache written in that layout.
+    """
+    if not has_flashinfer_sparse_mla_sm120():
+        return False
+    mod = _get_submodule("flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed")
+    supported_heads = (
+        getattr(mod, "cake_sparse_mla_sm120_dsv41_mixed_supported_heads", None)
+        if mod
+        else None
+    )
+    if not callable(supported_heads):
+        return False
+    try:
+        return int(num_q_heads) in supported_heads()
+    except (TypeError, ValueError):
+        return False
+
+
+@functools.cache
+def has_flashinfer_sm12x_mega_gate() -> bool:
+    """Return whether FlashInfer ships the SM12x fused BF16 routing gate.
+
+    The kernel contract checked here is the one vLLM relies on: a prepared plan
+    whose `run()` returns `(expert_indices int64, weights FP32)` normalized
+    over the top-k, plus the `sqrtsoftplus` scoring the DeepSeek-V4.1 gate
+    uses. Whether the installed CuTe DSL can target the current device is a
+    separate, per-device question answered at plan construction.
+    """
+    mod = _get_submodule("flashinfer.experimental.sm12x_mega_gate.mega_gate")
+    return (
+        mod is not None
+        and callable(getattr(mod, "MegaGateSm12xPlan", None))
+        and "sqrtsoftplus" in getattr(mod, "SCORING_FUNCS", ())
+    )
+
+
+@functools.cache
+def sm12x_mega_gate_arch_error() -> str | None:
+    """Why the SM12x Mega Gate cannot run on this device, else None."""
+    if not has_flashinfer_sm12x_mega_gate():
+        return "FlashInfer has no SM12x Mega Gate"
+    mod = _get_submodule("flashinfer.experimental.sm12x_mega_gate.mega_gate")
+    device_facts = getattr(mod, "device_facts", None)
+    if not callable(device_facts):
+        return "FlashInfer SM12x Mega Gate has no device_facts"
+    try:
+        device_facts(torch.accelerator.current_device_index())
+    except (RuntimeError, TypeError, ValueError) as e:
+        return str(e)
+    return None
+
+
+@functools.cache
+def has_flashinfer_sm120_paged_mqa_logits() -> bool:
+    """Return whether FlashInfer ships the SM120 paged FP8 MQA logits pair.
+
+    Needs both the logits program and its scheduler: the scheduler's buffer is
+    not interchangeable with DeepGEMM's, so the two must come from the same
+    build.
+    """
+    mod = _get_submodule("flashinfer.sm120_paged_mqa_logits")
+    return mod is not None and all(
+        callable(getattr(mod, name, None))
+        for name in (
+            "get_paged_mqa_logits_metadata",
+            "fp8_paged_mqa_logits",
+        )
+    )
+
+
+@functools.cache
+def sm120_indexer_logits_enabled() -> bool:
+    """Whether the opt-in SM120 paged FP8 MQA logits may replace DeepGEMM's."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_sm120_paged_mqa_logits()
+
+
+@functools.cache
+def has_flashinfer_dsa_indexer_sm120() -> bool:
+    """Return whether FlashInfer ships the SM120 fused DSA indexer top-k."""
+    mod = _get_submodule("flashinfer.dsa_indexer")
+    return mod is not None and callable(getattr(mod, "dsa_indexer_det_topk", None))
+
+
+@functools.cache
+def sm120_fused_indexer_topk_enabled() -> bool:
+    """Whether the opt-in SM120 fused indexer top-k may replace the chain."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_dsa_indexer_sm120()
+
+
+@functools.cache
+def sm120_fused_indexer_topk_roles() -> frozenset[str]:
+    """The indexer roles the opt-in fused kernel may replace.
+
+    One or more of `plain`, `source` and `consumer`; unknown entries are
+    dropped with a warning.
+    """
+    raw = envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES
+    roles = frozenset(part.strip().lower() for part in raw.split(",") if part.strip())
+    unknown = roles - {"plain", "source", "consumer"}
+    if unknown:
+        logger.warning_once(
+            "Ignoring unknown VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES "
+            "entries: %s",
+            ", ".join(sorted(unknown)),
+        )
+    return roles & {"plain", "source", "consumer"}
+
+
+@functools.cache
+def sm120_fused_indexer_topk_prefill_enabled() -> bool:
+    """Whether the ragged SM120 fused indexer top-k may replace prefill's chain."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_dsa_indexer_sm120()
+
+
+@functools.cache
+def dsv41_fp8_cache_writer_enabled() -> bool:
+    """Whether the opt-in SM120 writer may publish DeepSeek-V4.1 FP8 records."""
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER:
+        return False
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+    ):
+        return False
+    return has_flashinfer_dsv41_fp8_cache_writer()
+
+
+@functools.cache
+def has_flashinfer_dsv41_fp8_cache_writer() -> bool:
+    """Return whether FlashInfer ships the DeepSeek-V4.1 FP8 record writer."""
+    mod = _get_submodule("flashinfer.mla._sparse_mla_sm120")
+    return mod is not None and callable(
+        getattr(mod, "dsv41_fp8_quantize_append_sparse_mla_cache", None)
+    )
 
 
 @functools.cache
@@ -1525,6 +1728,8 @@ __all__ = [
     "trtllm_fp4_block_scale_moe",
     "flashinfer_trtllm_batch_decode_with_kv_cache_mla",
     "flashinfer_trtllm_batch_decode_sparse_mla_dsv4",
+    "flashinfer_dsv41_fp4_quantize_append",
+    "flashinfer_dsv41_fp4_quantize_pack",
     "flashinfer_xqa_batch_decode_with_kv_cache",
     "flashinfer_recurrent_kda",
     "flashinfer_fused_kda_decode",
@@ -1543,6 +1748,22 @@ __all__ = [
     "has_flashinfer_bf16_fp4",
     "has_flashinfer_b12x_moe",
     "has_flashinfer_b12x_gemm",
+    "flashinfer_dsv41_fp8_quantize_append",
+    "flashinfer_sm120_fp8_paged_mqa_logits",
+    "flashinfer_sm120_paged_logits_stride",
+    "flashinfer_sm120_paged_mqa_route_available",
+    "flashinfer_sm12x_mega_gate_plan",
+    "has_flashinfer_sm12x_mega_gate",
+    "sm12x_mega_gate_arch_error",
+    "has_flashinfer_sm120_paged_mqa_logits",
+    "sm120_indexer_logits_enabled",
+    "flashinfer_dsa_indexer_det_topk",
+    "has_flashinfer_dsa_indexer_sm120",
+    "sm120_fused_indexer_topk_enabled",
+    "sm120_fused_indexer_topk_roles",
+    "sm120_fused_indexer_topk_prefill_enabled",
+    "has_flashinfer_dsv41_fp8_cache_writer",
+    "dsv41_fp8_cache_writer_enabled",
     "has_flashinfer_fp8_blockscale_gemm",
     "has_nvidia_artifactory",
     "supports_trtllm_attention",

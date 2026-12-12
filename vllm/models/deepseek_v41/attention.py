@@ -5,6 +5,7 @@
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -46,12 +47,16 @@ if TYPE_CHECKING:
     from vllm.models.deepseek_v41.nvidia.ops.candidate_indexer import (
         CandidateIndexer,
     )
+    from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
+        ChunkedAllReduce,
+    )
     from vllm.v1.attention.backends.mla.sparse_swa import (
         DeepseekSparseSWAMetadata,
     )
 
 from vllm.config import (
     CacheConfig,
+    CUDAGraphMode,
     VllmConfig,
     get_current_vllm_config,
 )
@@ -76,6 +81,7 @@ from vllm.models.deepseek_v41.compressor import DeepseekCompressor
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.multi_stream_utils import (
+    capturing_full_cudagraph,
     execute_in_parallel,
     maybe_execute_in_parallel,
 )
@@ -198,10 +204,14 @@ def _indexer_k_cache_head_dim(index_head_dim: int, use_fp4_kv: bool) -> int:
 # UE8M0 scale per 32 dims, each token's 512 data bytes followed by its 16 scale
 # bytes -- only in its SM100 sparse-decode kernels. Every other arch keeps the
 # V4 record: 448 fp8 NoPE + 64 bf16 RoPE plus 7 UE8M0 scales of 64 dims and a
-# pad byte (584 B, 576 B pages). The Ampere kernels decode the V4.1 records
-# too (nvidia/specialized_decode/ampere).
+# pad byte (584 B, 576 B pages). FlashInfer's SM12x sparse MLA and the Ampere
+# kernels decode the V4.1 records too (nvidia/specialized_decode/ampere).
 def _use_v41_mxfp8_kv_record() -> bool:
-    if current_platform.is_device_capability_family(100):
+    if (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+        or current_platform.is_device_capability_family(121)
+    ):
         return True
     if not current_platform.is_cuda():
         return False
@@ -268,6 +278,134 @@ def _resolve_dsv4_kv_cache_dtype(
     return kv_cache_dtype, torch.bfloat16
 
 
+@dataclass(frozen=True, kw_only=True)
+class DeepseekV41MLAAttentionSpec(MLAAttentionSpec):
+    """Type marker for DeepSeek-V4.1 compressed-KV cache specs."""
+
+    kernel_block_states: ClassVar[int] = 64
+    """Compressed states a DSv4.1 kernel page must hold. The sparse-MLA and
+    indexer kernels both read 64-state pages, so the kernel block size is
+    `kernel_block_states * tokens_per_state` tokens (capped by the manager
+    block size)."""
+
+
+def _compressed_cache_spec(
+    vllm_config: VllmConfig,
+    head_dim: int,
+    compress_ratio: int,
+    cache_dtype: str,
+    cache_torch_dtype: torch.dtype,
+    use_fp4_extra_kv: bool = False,
+) -> MLAAttentionSpec:
+    uses_packed_ds_mla_layout = cache_dtype in (
+        "fp8_ds_mla",
+        "nvfp4_ds_mla",
+    )
+    if cache_dtype == "nvfp4_ds_mla":
+        state_content_bytes = 288
+    elif uses_packed_ds_mla_layout:
+        state_content_bytes = 528 if _use_v41_mxfp8_kv_record() else 584
+    else:
+        state_content_bytes = None
+    block_size = max(vllm_config.cache_config.block_size, 64 * compress_ratio)
+    return DeepseekV41MLAAttentionSpec(
+        block_size=block_size,
+        num_kv_heads=1,
+        head_size=head_dim,
+        dtype=torch.uint8 if uses_packed_ds_mla_layout else cache_torch_dtype,
+        tokens_per_state=compress_ratio,
+        cache_dtype_str=cache_dtype,
+        alignment=576
+        if uses_packed_ds_mla_layout and not _use_v41_mxfp8_kv_record()
+        else 512,
+        model_version="deepseek_v4",
+        kv_quant_mode=get_kv_quant_mode(cache_dtype),
+        state_content_bytes=state_content_bytes,
+    )
+
+
+def _swa_bytes_per_token_for_cache_dtype(
+    cache_dtype: str,
+    kv_mxfp8: bool,
+) -> int:
+    return 528 if kv_mxfp8 else 584
+
+
+class DeepseekV4PipelineCache(nn.Module, AttentionLayerBase):
+    """Weight-free replica registered under the original KV source's layer name."""
+
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        prefix: str,
+        source_layer: int,
+        attn_cls: type["DeepseekV4Attention"],
+    ) -> None:
+        super().__init__()
+        config = vllm_config.model_config.hf_config
+        cache_config = vllm_config.cache_config
+        self.head_dim = config.head_dim
+        self.compress_ratio = config.compress_ratios[source_layer]
+        self.kv_cache_dtype, self.kv_cache_torch_dtype = _resolve_dsv4_kv_cache_dtype(
+            attn_cls.use_fp8_ds_mla_layout,
+            cache_config.cache_dtype,
+            cache_config,
+            attn_cls.packed_kv_cache_dtype(),
+        )
+        self.backend_cls = attn_cls.backend_cls
+        self.prefix = prefix
+        self.kv_cache = torch.tensor([])
+        context = vllm_config.compilation_config.static_forward_context
+        if prefix in context:
+            raise ValueError(f"Duplicate pipeline cache name: {prefix}")
+        context[prefix] = self
+
+    def bind_kv_cache(self, kv_cache: torch.Tensor) -> None:
+        self.kv_cache = kv_cache.squeeze(1)
+
+    def get_attn_backend(self) -> type[AttentionBackend]:
+        return self.backend_cls
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return FullAttentionManager.layer_config(
+            _compressed_cache_spec(
+                vllm_config,
+                self.head_dim,
+                self.compress_ratio,
+                self.kv_cache_dtype,
+                self.kv_cache_torch_dtype,
+            )
+        )
+
+    def forward(self):
+        raise RuntimeError("Pipeline cache replicas do not execute attention")
+
+
+def make_pipeline_cache_replica(
+    vllm_config: VllmConfig,
+    source_prefix: str,
+    source_layer: int,
+    kind: str,
+    attn_cls: type["DeepseekV4Attention"],
+) -> "DeepseekV4PipelineCache | DeepseekV4IndexerCache":
+    if kind == "kv":
+        return DeepseekV4PipelineCache(
+            vllm_config, source_prefix, source_layer, attn_cls
+        )
+    if kind != "index_k":
+        raise ValueError(f"Unsupported pipeline cache kind: {kind}")
+    config = vllm_config.model_config.hf_config
+    return DeepseekV4IndexerCache(
+        head_dim=_indexer_k_cache_head_dim(
+            config.index_head_dim, dsa_indexer_uses_fp4(vllm_config)
+        ),
+        dtype=torch.uint8,
+        prefix=f"{source_prefix}.indexer.k_cache",
+        cache_config=vllm_config.cache_config,
+        compress_ratio=config.compress_ratios[source_layer],
+    )
+
+
 class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
     """DeepseekV4 MLA attention layer.
 
@@ -309,8 +447,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         """
         return False
 
-    @property
-    def packed_kv_cache_dtype(self) -> CacheDType:
+    @classmethod
+    def packed_kv_cache_dtype(cls) -> CacheDType:
         """The packed KV record this layer's kernel prefers.
 
         What an unspecific `--kv-cache-dtype` (`auto` / `fp8`) resolves
@@ -318,6 +456,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         an NVFP4 compressed cache.
         """
         return "fp8_ds_mla"
+
+    @classmethod
+    def uses_footer_scale_layout(cls) -> bool:
+        """Whether this layer writes and reads V4.1 page-footer scale records.
+
+        The page footer groups a page's scales after its value rows instead of
+        keeping each token's scales beside its own values. Only FlashInfer's
+        SM120 `cake` kernels read it; every other backend needs the default
+        inline records.
+        """
+        return False
 
     @classmethod
     @abstractmethod
@@ -513,6 +662,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # Set by ``bind_gemm_rs`` when the decoder layer runs sequence
         # parallel and the fused GEMM + reduce-scatter kernel accepts wo_b.
         self.gemm_rs: GemmRsAr | None = None
+        # Set by the NVIDIA model (VLLM_DSV41_CHUNKED_AR_TOKENS) when wo_b
+        # reduces its results.
+        self.chunked_all_reduce: ChunkedAllReduce | None = None
         # Set by the NVIDIA decoder layer from _shard_fused_wqa_wkv.
         self.shard_fused_wqa_wkv = False
 
@@ -596,6 +748,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # [1] doubles as post-GEMM event1. Reuse is safe: GEMM fully joins
         # before post-GEMM starts.
         self.ln_events = [torch.cuda.Event() for _ in range(4)]
+        # Fork and join of the indexer query projection's aux stream.
+        self.index_q_events = [torch.cuda.Event() for _ in range(2)]
 
         assert cache_config is not None, "DeepseekV4 attention requires cache_config"
         # ---- Attention / KV-cache setup ----
@@ -610,12 +764,26 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self._uses_fp8_ds_mla_layout(),
             cache_config.cache_dtype,
             cache_config,
-            self.packed_kv_cache_dtype,
+            self.packed_kv_cache_dtype(),
         )
         self.kv_mxfp8 = _use_v41_mxfp8_kv_record()
-        self.swa_bytes_per_token = 528 if self.kv_mxfp8 else 584
-        # nvfp4_ds_mla keeps the MXFP8 sliding-window record and stores the
-        # compressed cache as NVFP4 (256 B of e2m1 pairs + 32 e4m3 scales).
+        # Page-footer scale layout of the V4.1 packed caches. Off for every
+        # backend but SM120 FlashInfer's opt-in `cake` decode.
+        self.kv_footer_scale = self.uses_footer_scale_layout()
+        if not self.kv_footer_scale and envs.VLLM_FLASHINFER_DSV41_SM120_CAKE:
+            logger.warning_once(
+                "VLLM_FLASHINFER_DSV41_SM120_CAKE is set but %s keeps the "
+                "inline-scale KV records; only the SM120/SM121 FlashInfer "
+                "sparse-MLA layer reads the page-footer layout.",
+                type(self).__name__,
+            )
+
+        self.swa_bytes_per_token = _swa_bytes_per_token_for_cache_dtype(
+            self.kv_cache_dtype,
+            self.kv_mxfp8,
+        )
+        # ``nvfp4_ds_mla`` stores the compressed cache in the 288-byte
+        # V4.1 FP4 record while the sliding-window record remains FP8.
         self.compressed_bytes_per_token = (
             288 if self.kv_cache_dtype == "nvfp4_ds_mla" else self.swa_bytes_per_token
         )
@@ -686,6 +854,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 rotate=True,
                 prefix=f"{prefix}.compressor",
                 k_cache_prefix=self.prefix,
+                footer_scale=self.kv_footer_scale,
             )
         # Prefix of the attention layer owning this layer's compressed KV
         # cache (self for kv sources).
@@ -839,6 +1008,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 if cache.dtype == torch.float8_e4m3fn
                 else None,
                 self.kv_mxfp8,
+                kv_footer_scale=self.kv_footer_scale,
             )
         if self.compressor is not None:
             latent = self.compressor(kv_score, positions)
@@ -870,6 +1040,14 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         else:
             gemm_rs.warn_incompatible_projection()
 
+    def _wo_b_partial(self, z: torch.Tensor) -> torch.Tensor:
+        """`wo_b` without its TP all-reduce."""
+        reduce_results, self.wo_b.reduce_results = self.wo_b.reduce_results, False
+        try:
+            return self.wo_b(z)
+        finally:
+            self.wo_b.reduce_results = reduce_results
+
     def _wo_b_proj(self, z: torch.Tensor | QuantizedActivation) -> torch.Tensor:
         """Apply `wo_b`; with GEMM-RS bound, also reduce-scatter the result.
 
@@ -879,6 +1057,17 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         unreduced TP partial.
         """
         if self.gemm_rs is None:
+            chunked = self.chunked_all_reduce
+            if (
+                chunked is not None
+                and isinstance(z, torch.Tensor)
+                and chunked.applies(z.shape[0])
+            ):
+                return chunked(
+                    z.shape[0],
+                    lambda a, b: self._wo_b_partial(z[a:b]),
+                    chunked.wo_b_split,
+                )
             return self.wo_b(z)
         if isinstance(z, torch.Tensor) and self.gemm_rs.should_run(z):
             return self.gemm_rs.apply(z, self.wo_b)
@@ -926,6 +1115,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.q_norm.weight.data,
                 self.kv_norm.weight.data,
                 self.eps,
+                early_trigger=envs.VLLM_DSV41_EARLY_PDL_TRIGGER,
             )
             return qr_quant, None, kv
         qr, kv = fused_q_kv_rmsnorm(
@@ -936,6 +1126,29 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             self.eps,
         )
         return qr, None, kv
+
+    def _index_q_overlap_stream(
+        self, positions: torch.Tensor
+    ) -> torch.cuda.Stream | None:
+        """Aux stream for the indexer query projection
+        (`VLLM_DSV41_INDEXER_Q_OVERLAP`), or None to keep it in place.
+
+        Only while capturing a FULL graph, as the module's other forks of
+        decode-size batches, and without PCP, whose collectives stay on one
+        stream."""
+        aux_streams = self.aux_stream_list
+        if (
+            not envs.VLLM_DSV41_INDEXER_Q_OVERLAP
+            or self.indexer is None
+            or aux_streams is None
+            or len(aux_streams) < 2
+            or self.use_pcp
+            or not current_platform.is_cuda()
+            or not 0 < positions.shape[0] <= envs.VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD
+            or not capturing_full_cudagraph()
+        ):
+            return None
+        return aux_streams[1]
 
     def _prepare_and_attn(
         self,
@@ -976,6 +1189,22 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             aux_streams[0] if aux_streams is not None and not self.use_pcp else None
         )
 
+        # VLLM_DSV41_INDEXER_Q_OVERLAP: the indexer's queries need only qr, so
+        # project them on aux stream 1 beside the Q chain and the compressor;
+        # the join below precedes every reader.
+        index_q_stream = self._index_q_overlap_stream(positions)
+        early_index_q = None
+        if index_q_stream is not None:
+            assert indexer is not None
+            fork, join = self.index_q_events
+            fork.record()
+            with torch.cuda.stream(index_q_stream):
+                fork.wait()
+                early_index_q = indexer.forward_q(
+                    qr, qr_scale, indexer_weights, positions, self.indexer_rotary_emb
+                )
+                join.record()
+
         if compressor is not None:
             # Q projection / KV insertion on the default stream overlaps the
             # compressor on aux stream 0 (sequential on ROCm).
@@ -1012,6 +1241,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 qr_scale,
                 cache_latent=cache_latent,
                 cache_positions=cache_positions,
+                early_q=early_index_q,
             )
 
         if compressor is not None:
@@ -1026,6 +1256,8 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             )
         else:
             indexer_result = prepare_indexer()
+        if index_q_stream is not None:
+            self.index_q_events[1].wait()
         index_q, index_q_scale, index_weights_out = indexer_result
 
         self._sparse_indexer_and_attn(
@@ -1196,6 +1428,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 if cache_dtype == torch.float8_e4m3fn
                 else None,
                 self.kv_mxfp8,
+                kv_footer_scale=self.kv_footer_scale,
             )
             # The fused op now only prepares the rank-local queries.
             slot_mapping = slot_mapping[:0]
@@ -1236,6 +1469,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
                 self.kv_mxfp8,
                 not self.accepts_unnormed_unroped_query,  # apply_q_rope
                 self.accepts_unnormed_unroped_query,  # is_q_interleaved
+                self.kv_footer_scale,
             )
             if copy_q:
                 out = q.new_empty((q.shape[0], self.padded_heads, q.shape[2]))
@@ -1308,8 +1542,12 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
         # to the decode kernel's TMA stride; plain bf16 / per-tensor fp8 rows
         # use natural element-size pages.
         uses_fp8_ds_mla_layout = self.kv_cache_dtype in ("fp8_ds_mla", "nvfp4_ds_mla")
-        return MLAAttentionSpec(
-            block_size=vllm_config.cache_config.block_size,
+        block_size = max(
+            vllm_config.cache_config.block_size,
+            64 * self.compress_ratio,
+        )
+        return DeepseekV41MLAAttentionSpec(
+            block_size=block_size,
             num_kv_heads=1,
             max_tp_shards=1,
             head_size=self.head_dim,
@@ -1320,9 +1558,9 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase, ABC):
             model_version="deepseek_v4",
             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
             # Packed record width; head_size stays semantic (512).
-            state_content_bytes=(
-                self.compressed_bytes_per_token if uses_fp8_ds_mla_layout else None
-            ),
+            state_content_bytes=self.compressed_bytes_per_token
+            if uses_fp8_ds_mla_layout
+            else None,
         )
 
     def _compressed_kv_cache(self) -> torch.Tensor:
@@ -1380,8 +1618,12 @@ class DeepseekV4IndexerCache(torch.nn.Module, AttentionLayerBase):
         page_alignment = (
             576 if uses_fp8_ds_mla_layout and not _use_v41_mxfp8_kv_record() else 512
         )
-        spec = MLAAttentionSpec(
-            block_size=self.cache_config.block_size,
+        block_size = max(
+            vllm_config.cache_config.block_size,
+            64 * self.compress_ratio,
+        )
+        spec = DeepseekV41MLAAttentionSpec(
+            block_size=block_size,
             num_kv_heads=1,
             max_tp_shards=1,
             head_size=self.head_dim,
@@ -1668,6 +1910,27 @@ class DeepseekV4Indexer(nn.Module):
             q, q_scale = q_quant, None
         return q, q_scale, weights
 
+    def _short_context_topk_is_uncaptured(self, num_decode_tokens: int) -> bool:
+        """Whether this step's rows can never be replayed from a graph.
+
+        A captured step has no Python at replay, so it always runs the full
+        scoring path. Taking the eager short-context fast path instead would
+        give one request two different candidate orders (ascending vs the
+        kernel's unordered slots) depending on whether its step was captured.
+        Prefill rows are captured whenever the mixed mode is not NONE; decode
+        rows are also captured under FULL_DECODE_ONLY, whose eager fallback
+        (a batch past the capture sizes, or any DP rank asking for eager) hits
+        the same rows.
+        """
+        mode = self.vllm_config.compilation_config.cudagraph_mode
+        if mode is None or mode == CUDAGraphMode.NONE:
+            return True
+        if mode.mixed_mode() != CUDAGraphMode.NONE:
+            return False
+        # The default top-k kernels also list a short row ascending, so the
+        # decode-row restriction can be lifted when they are in use.
+        return num_decode_tokens == 0 or envs.VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE
+
     def forward(
         self,
         qr: torch.Tensor | QuantizedActivation,
@@ -1679,7 +1942,11 @@ class DeepseekV4Indexer(nn.Module):
         *,
         cache_latent: torch.Tensor | None = None,
         cache_positions: torch.Tensor | None = None,
+        early_q: tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]
+        | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
+        """`early_q` is `forward_q`'s result for these rows, already queued (on
+        an aux stream the caller joins); it replaces the projection here."""
         if cache_latent is None:
             cache_latent = latent
         if cache_positions is None:
@@ -1690,6 +1957,9 @@ class DeepseekV4Indexer(nn.Module):
             if (
                 indexer_metadata.max_seq_len // self.compress_ratio <= self.topk_tokens
                 and not torch.cuda.is_current_stream_capturing()
+                and self._short_context_topk_is_uncaptured(
+                    indexer_metadata.num_decode_tokens
+                )
             ):
                 # candidates num smaller than topk, every candidate is selected
                 # but we still need to build k cache
@@ -1716,6 +1986,8 @@ class DeepseekV4Indexer(nn.Module):
             # (skip_k_cache_insert=True).
             self._produce_k(cache_latent, cache_positions, rotary_emb)
 
+        if early_q is not None:
+            return early_q
         return self.forward_q(qr, qr_scale, indexer_weights, positions, rotary_emb)
 
     def _wq_b_proj(

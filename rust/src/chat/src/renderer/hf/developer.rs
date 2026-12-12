@@ -116,13 +116,16 @@ impl DeveloperRole {
         if leading.iter().any(is_developer) {
             let mut content = ChatContent::Text(String::new());
             for message in leading {
-                if let ChatMessage::System { content: next }
+                if let ChatMessage::System { content: next, .. }
                 | ChatMessage::Developer { content: next, .. } = message
                 {
                     content.append(next.clone());
                 }
             }
-            lowered.push(ChatMessage::System { content });
+            lowered.push(ChatMessage::System {
+                content,
+                response_format: None,
+            });
         } else {
             lowered.extend_from_slice(leading);
         }
@@ -138,12 +141,16 @@ impl DeveloperRole {
                     },
                     _ => lowered.push(ChatMessage::System {
                         content: content.clone(),
+                        response_format: None,
                     }),
                 },
-                ChatMessage::User { content } if pending.is_some() => {
+                ChatMessage::User { content, .. } if pending.is_some() => {
                     let mut merged = pending.take().expect("checked above");
                     merged.append(content.clone());
-                    lowered.push(ChatMessage::User { content: merged });
+                    lowered.push(ChatMessage::User {
+                        content: merged,
+                        task: None,
+                    });
                 }
                 message => {
                     if let Some(pending) = pending.take() {
@@ -164,8 +171,11 @@ impl DeveloperRole {
 /// turn, or add it as a user turn if the previous turn is not one.
 fn join_previous_user(lowered: &mut Vec<ChatMessage>, developer: ChatContent) {
     match lowered.last_mut() {
-        Some(ChatMessage::User { content }) => content.append(developer),
-        _ => lowered.push(ChatMessage::User { content: developer }),
+        Some(ChatMessage::User { content, .. }) => content.append(developer),
+        _ => lowered.push(ChatMessage::User {
+            content: developer,
+            task: None,
+        }),
     }
 }
 

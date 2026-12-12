@@ -5,7 +5,7 @@ the next stage (NCCL, or an alternative selected by `VLLM_PP_TRANSPORT`), and th
 last stage's per-step broadcasts to the earlier stages."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,7 @@ from vllm.sequence import IntermediateTensors
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.parallel_state import GroupCoordinator, Handle
+    from vllm.v1.worker.gpu.pp_send_ring import PPSendRing
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
 logger = init_logger(__name__)
@@ -113,12 +114,18 @@ class PPTransport(ABC):
 class NcclTransport(PPTransport):
     """`PPTransport` over the PP group's own send and receive. Each TP rank
     sends its rows of a sequence-parallel tensor, and a slice of any other
-    tensor, which the next stage all-gathers."""
+    tensor, which the next stage all-gathers. Tensors named in `whole_keys`
+    (model-owned state, not token slices) go between matching TP ranks whole.
+
+    With a `send_ring`, each send is copied into the ring's next slot, so the
+    next forward may overwrite its outputs at once and only reusing a slot
+    waits."""
 
     def __init__(
         self,
         pp_group: "GroupCoordinator",
         recv_specs: dict[str, IntermediateTensorSpec],
+        whole_keys: Iterable[str] = (),
     ):
         # Every stage's intermediate tensors, as its model declares them.
         specs: list[dict[str, IntermediateTensorSpec]] = [{}] * pp_group.world_size
@@ -126,15 +133,21 @@ class NcclTransport(PPTransport):
         rank = pp_group.rank_in_group
         self.send_specs = {} if pp_group.is_last_rank else specs[rank + 1]
         # Sequence-parallel tensors go between matching TP ranks whole.
+        whole_keys = frozenset(whole_keys)
         self.send_all_gather = {
-            k: False for k, s in self.send_specs.items() if s.sequence_parallel
+            k: False
+            for k, s in self.send_specs.items()
+            if s.sequence_parallel or k in whole_keys
         }
         self.recv_all_gather = {
-            k: False for k, s in specs[rank].items() if s.sequence_parallel
+            k: False
+            for k, s in specs[rank].items()
+            if s.sequence_parallel or k in whole_keys
         }
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
         self.send_work: list[Handle] = []
+        self.send_ring: PPSendRing | None = None
 
     def wait_sends(self) -> None:
         for handle in self.send_work:
@@ -145,12 +158,20 @@ class NcclTransport(PPTransport):
         from vllm.distributed.parallel_state import get_tp_group
 
         check_intermediate_tensors(tensors, self.send_specs)
-        handles = pp_group.isend_tensor_dict(
-            tensors,
-            all_gather_group=get_tp_group(),
-            all_gather_tensors=self.send_all_gather,
-        )
-        self.send_work = handles[1:]
+
+        def send(tensors: dict) -> "list[Handle]":
+            return pp_group.isend_tensor_dict(
+                tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=self.send_all_gather,
+            )
+
+        if self.send_ring is not None:
+            # The ring guards its slots' buffers; nothing waits at the next step.
+            self.send_ring.send(tensors, send)
+            self.send_work = []
+        else:
+            self.send_work = send(tensors)[1:]
 
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         from vllm.distributed.parallel_state import get_tp_group
@@ -213,6 +234,7 @@ def create_pp_transport(
     vllm_config: "VllmConfig",
     persistent: IntermediateTensors | None,
     pp_handler: "PPHandler | None" = None,
+    whole_keys: Iterable[str] = (),
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None without PP, and NCCL under
     "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
@@ -225,6 +247,7 @@ def create_pp_transport(
         pp_handler: The model runner's PP handler, which knows which of them are
             sequence parallel, and whose broadcasts are moved to the transport
             where it can carry them.
+        whole_keys: Intermediate tensors the NCCL transport sends whole.
 
     """
     from vllm.distributed.parallel_state import get_pp_group
@@ -238,7 +261,7 @@ def create_pp_transport(
     )
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
     from vllm.distributed.pp_transport.copy_engine import (
         CopyEngineTransport,
         CopyEngineUnavailable,
@@ -250,7 +273,7 @@ def create_pp_transport(
             "PP transport: NCCL (SDMA copy engines on ROCm are opt-in: "
             "VLLM_PP_TRANSPORT=copy_engine)"
         )
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
 
     try:
         transport = CopyEngineTransport(
@@ -264,7 +287,7 @@ def create_pp_transport(
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
     if pp_handler is not None:
         pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(

@@ -5,7 +5,7 @@ use vllm_tokenizer::DecodedText;
 use xgrammar_structural_tag::Model;
 use xgrammar_structural_tag::format::Format;
 
-use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig, SCHEMA_ARGUMENTS};
 use super::{Result, ToolParser, ToolParserContext, ToolParserOutput};
 use crate::output_grammar::{self, OutputGrammarContext};
 
@@ -18,6 +18,8 @@ const MIMO_CONFIG: QwenCoderConfig = QwenCoderConfig {
     trim_parameter_newlines: false,
     // MiMo's template emits compact tags without the newlines Qwen3-Coder uses.
     structural_tag_builder: Some(&Model::Mimo),
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 /// MiMo V2 uses Qwen Coder's XML grammar with unframed content and parameter values.
@@ -82,6 +84,7 @@ mod tests {
             description: None,
             strict: None,
             defer_loading: None,
+            definition: None,
             parameters: json!({"type": "object", "properties": {
                 "flag": {"type": "boolean"}, "empty": {"type": ["string", "null"]},
                 "text": {"type": "string"}, "literal": {"type": "string"}, "payload": {"type": "object"}
@@ -128,6 +131,7 @@ mod tests {
             description: None,
             strict: None,
             defer_loading: None,
+            definition: None,
             parameters: json!({"type": "object", "properties": {}}),
         }];
         let format = MiMoToolParser::create(ToolParserContext {

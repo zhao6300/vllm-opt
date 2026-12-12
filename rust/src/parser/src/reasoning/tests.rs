@@ -10,11 +10,11 @@ use xgrammar_structural_tag::format::{Format, TokenValue};
 
 use super::{
     CohereCmdReasoningParser, DeepSeekR1ReasoningParser, DeepSeekV3ReasoningParser,
-    DeepSeekV4ReasoningParser, DelimitedReasoningParser, DelimitedReasoningParserBuilder,
-    Glm45ReasoningParser, Glm47ReasoningParser, KimiK2ReasoningParser, KimiReasoningParser,
-    MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser, Qwen3ReasoningParser, ReasoningDelta,
-    ReasoningParser, ReasoningParserContext, Result, SeedOssReasoningParser,
-    Step3p5ReasoningParser,
+    DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser, DelimitedReasoningParser,
+    DelimitedReasoningParserBuilder, Glm45ReasoningParser, Glm47ReasoningParser,
+    KimiK2ReasoningParser, KimiReasoningParser, MiniMaxM2ReasoningParser, MiniMaxM3ReasoningParser,
+    Qwen3ReasoningParser, ReasoningDelta, ReasoningParser, ReasoningParserContext, Result,
+    SeedOssReasoningParser, Step3p5ReasoningParser,
 };
 use crate::output_grammar::OutputGrammarContext;
 
@@ -226,6 +226,18 @@ fn delimited_families() -> Vec<FamilyCase> {
             "</think>",
         ),
         (
+            "deepseek_v4",
+            DeepSeekV4ReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
+        (
+            "deepseek_v41",
+            DeepSeekV41ReasoningParser::create,
+            THINK_START_ID,
+            "</think>",
+        ),
+        (
             "glm45",
             Glm45ReasoningParser::create,
             THINK_START_ID,
@@ -234,12 +246,6 @@ fn delimited_families() -> Vec<FamilyCase> {
         (
             "glm47",
             Glm47ReasoningParser::create,
-            THINK_START_ID,
-            "</think>",
-        ),
-        (
-            "deepseek_v4",
-            DeepSeekV4ReasoningParser::create,
             THINK_START_ID,
             "</think>",
         ),
@@ -371,6 +377,9 @@ type ImplicitEndCase = (
     Option<&'static str>,
 );
 
+/// DeepSeek V4 and V4.1 are not among them: a block inside reasoning streams as
+/// reasoning and is replayed only if reasoning never closes (see the
+/// `deepseek_v41_*` tests).
 fn implicit_end_families() -> Vec<ImplicitEndCase> {
     vec![
         (
@@ -396,12 +405,6 @@ fn implicit_end_families() -> Vec<ImplicitEndCase> {
             MiniMaxM2ReasoningParser::create,
             "<minimax:tool_call>",
             Some("<minimax:tool_call>"),
-        ),
-        (
-            "deepseek_v4",
-            DeepSeekV4ReasoningParser::create,
-            "<｜DSML｜tool_calls>",
-            None,
         ),
         (
             "kimi_k2",
@@ -787,4 +790,122 @@ fn grammar_excludes_opener_tokens_from_reasoning() {
             std::iter::once("</think>").chain(token).map(TokenValue::from).collect();
         assert_eq!(body.exclude_tokens, expected, "{name}");
     }
+}
+
+/// Stream `chunks` after a `<think>` prompt and return the whole reasoning and
+/// content, finishing as the model ended the output or as the engine cut it.
+fn deepseek_v41_split(chunks: &[&str], truncated: bool) -> (String, String) {
+    let tokenizer = fake_tokenizer();
+    let mut parser = DeepSeekV41ReasoningParser::new(Arc::new(tokenizer.clone())).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+    let mut deltas: Vec<_> = decode_chunks(&tokenizer, chunks)
+        .into_iter()
+        .map(|chunk| parser.push(chunk).unwrap())
+        .collect();
+    deltas.push(if truncated {
+        parser.finish_truncated().unwrap()
+    } else {
+        parser.finish().unwrap()
+    });
+    let join = |text: fn(&ReasoningDelta) -> Option<&str>| {
+        deltas.iter().filter_map(text).collect::<String>()
+    };
+    (join(reasoning_str), join(content_str))
+}
+
+/// A block inside reasoning streams as reasoning at once. When the model ends
+/// its output with reasoning still open, the block is also replayed as
+/// content for the tool parser, text after it included.
+#[test]
+fn deepseek_v41_unclosed_block_streams_as_reasoning_and_replays_at_end() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(
+        &mut parser,
+        "plan\n<｜DSML｜ calls>call</｜DSML｜ calls>after",
+    );
+    assert_eq!(
+        reasoning_str(&delta),
+        Some("plan\n<｜DSML｜ calls>call</｜DSML｜ calls>after")
+    );
+    assert_eq!(content_str(&delta), None);
+
+    let finish = parser.finish().unwrap();
+    assert_eq!(reasoning_str(&finish), None);
+    assert_eq!(
+        content_str(&finish),
+        Some("<｜DSML｜ calls>call</｜DSML｜ calls>after")
+    );
+}
+
+#[test]
+fn deepseek_v41_think_end_makes_earlier_blocks_drafts() {
+    assert_eq!(
+        deepseek_v41_split(
+            &[
+                "a<｜DSML｜ calls>draft</｜DSML｜ ca",
+                "lls>more</think>answer"
+            ],
+            false
+        ),
+        (
+            "a<｜DSML｜ calls>draft</｜DSML｜ calls>more".to_string(),
+            "answer".to_string()
+        )
+    );
+}
+
+/// A tool call ends the turn, so only the last block is replayed.
+#[test]
+fn deepseek_v41_unclosed_reasoning_replays_only_the_last_block() {
+    assert_eq!(
+        deepseek_v41_split(
+            &["<｜DSML｜ calls>first", " then <｜DSML｜ tool_calls>second"],
+            false
+        ),
+        (
+            "<｜DSML｜ calls>first then <｜DSML｜ tool_calls>second".to_string(),
+            "<｜DSML｜ tool_calls>second".to_string()
+        )
+    );
+}
+
+/// A stream the engine cut off was cut inside reasoning: its block is a draft.
+#[test]
+fn deepseek_v41_truncated_reasoning_replays_no_block() {
+    assert_eq!(
+        deepseek_v41_split(&["plan<｜DSML｜ calls>call"], true),
+        ("plan<｜DSML｜ calls>call".to_string(), String::new())
+    );
+}
+
+#[test]
+fn deepseek_v41_orphan_invoke_stays_reasoning() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(&mut parser, "plan\n<｜DSML｜ invoke name=\"f\">");
+
+    assert_eq!(
+        reasoning_str(&delta),
+        Some("plan\n<｜DSML｜ invoke name=\"f\">")
+    );
+    assert_eq!(content_str(&delta), None);
+}
+
+#[test]
+fn deepseek_v41_partial_wrapper_at_eos_is_dropped() {
+    let tokenizer = Arc::new(fake_tokenizer());
+    let mut parser = DeepSeekV41ReasoningParser::new(tokenizer).unwrap();
+    parser.initialize(&[THINK_START_ID]).unwrap();
+
+    let delta = push_str(&mut parser, "plan\n<｜DSML｜ cal");
+    assert_eq!(reasoning_str(&delta), Some("plan\n"));
+
+    let finish = parser.finish().unwrap();
+    assert_eq!(reasoning_str(&finish), None);
+    assert_eq!(content_str(&finish), None);
 }

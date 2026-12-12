@@ -3,6 +3,7 @@
 
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fusion.quant_activation import (
     QuantizedActivation,
@@ -63,7 +64,11 @@ def _pad_n(
 
 
 class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
-    """MXFP8 W8A8 GEMM via FlashInfer CUTLASS (SM100+)."""
+    """MXFP8 W8A8 GEMM via FlashInfer's `mm_mxfp8` (SM100+).
+
+    The GEMM runner comes from `VLLM_MXFP8_GEMM_BACKEND` (default `cutlass`);
+    the weight layout packed at load time is the one every runner expects.
+    """
 
     supports_pre_processed_weights = True
 
@@ -127,12 +132,15 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
         N = layer.output_size_per_partition
 
         qa = as_quantized_activation(x, self.input_quant_key())
+        input_shape = qa.orig_shape if qa is not None else x.shape
+        out_dtype = qa.orig_dtype if qa is not None else layer.params_dtype
+        if input_shape[0] == 0:
+            return torch.empty((0, N), device=weight.device, dtype=out_dtype)
+
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale
-            out_dtype, input_shape = qa.orig_dtype, qa.orig_shape
         else:
             assert isinstance(x, torch.Tensor)
-            out_dtype, input_shape = layer.params_dtype, x.shape
             input_mxfp8, input_scale = mxfp8_e4m3_quantize(
                 x.view(-1, K), is_sf_swizzled_layout=True
             )
@@ -146,7 +154,7 @@ class FlashInferCutlassMxfp8LinearKernel(Mxfp8LinearKernel):
             input_scale,
             weight_scale,
             out_dtype=out_dtype,
-            backend="cutlass",
+            backend=envs.VLLM_MXFP8_GEMM_BACKEND,
         )
         if padded_n != N:
             output = output[:, :N].contiguous()
@@ -217,12 +225,15 @@ class FlashInferCutedslMxfp8LinearKernel(Mxfp8LinearKernel):
         N = layer.output_size_per_partition
 
         qa = as_quantized_activation(x, self.input_quant_key())
+        input_shape = qa.orig_shape if qa is not None else x.shape
+        out_dtype = qa.orig_dtype if qa is not None else layer.params_dtype
+        if input_shape[0] == 0:
+            return torch.empty((0, N), device=weight.device, dtype=out_dtype)
+
         if qa is not None:
             input_mxfp8, input_scale = qa.data, qa.scale
-            out_dtype, input_shape = qa.orig_dtype, qa.orig_shape
         else:
             assert isinstance(x, torch.Tensor)
-            out_dtype, input_shape = layer.params_dtype, x.shape
             input_mxfp8, input_scale = mxfp8_e4m3_quantize(
                 x.view(-1, K), is_sf_swizzled_layout=True
             )

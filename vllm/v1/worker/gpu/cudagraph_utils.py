@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import bisect
 import gc
 import itertools
 from collections import defaultdict
@@ -219,6 +220,8 @@ class CudaGraphManager:
             tuple[int, int, int], list[BatchExecutionDescriptor]
         ] = {}
         self._capture_descs: dict[CUDAGraphMode, list[BatchExecutionDescriptor]] = {}
+        # Token counts of the PIECEWISE graphs, ascending; the same on every rank.
+        self._piecewise_token_sizes: list[int] = []
 
         # Breakable CUDA graph (PW CUDA graph without torch.compile)
         self.use_breakable_cg = (
@@ -389,6 +392,13 @@ class CudaGraphManager:
         for mode, descs in descs_by_mode.items():
             descs.sort(key=lambda d: d.num_tokens, reverse=True)
             self._capture_descs[mode] = descs
+        self._piecewise_token_sizes = sorted(
+            {
+                d.num_tokens
+                for d in token_keyed_descs
+                if d.cg_mode == CUDAGraphMode.PIECEWISE and d.num_ubatches == 1
+            }
+        )
 
         # A uniform decode batch looks up its request count among the graphs of
         # its own query length, so one query length never shadows another.
@@ -600,6 +610,16 @@ class CudaGraphManager:
             num_ubatches=num_ubatches,
         )
 
+    def piecewise_token_bucket(self, num_tokens: int) -> int | None:
+        """Smallest captured PIECEWISE graph size that holds `num_tokens`, or
+        None when no graph does (or none is captured). The sizes do not
+        depend on LoRA or request counts, so every rank gets the same answer."""
+        if not self._graphs_captured or num_tokens <= 0:
+            return None
+        sizes = self._piecewise_token_sizes
+        i = bisect.bisect_left(sizes, num_tokens)
+        return sizes[i] if i < len(sizes) else None
+
     def run_fullgraph(self, desc: BatchExecutionDescriptor):
         """Replay a captured FULL cudagraph."""
         assert desc.cg_mode == CUDAGraphMode.FULL, (
@@ -683,6 +703,10 @@ class ModelCudaGraphManager(CudaGraphManager):
     ) -> None:
         """Capture CUDA graphs for model forward pass."""
         self.use_aux_hidden_state_outputs = use_aux_hidden_state_outputs
+        warmup_hook = getattr(model, "warmup_multi_stream_cudagraph", None)
+        if callable(warmup_hook):
+            with torch.inference_mode():
+                warmup_hook()
         if self.use_breakable_cg:
             self.init_breakable_cg_runner(model)
 
@@ -751,11 +775,27 @@ class ModelCudaGraphManager(CudaGraphManager):
                 for k, v in intermediate_tensors.tensors.items():
                     self.intermediate_tensors[k][: rows[k]] = v
 
+        capture_ops_warmup = getattr(model, "warmup_capture_ops", None)
+        if not callable(capture_ops_warmup):
+            capture_ops_warmup = None
+        # The capture loop prepares each descriptor first for its eager warmup
+        # pass and, for FULL and breakable PIECEWISE graphs, again for capture.
+        warmed_up: set[BatchExecutionDescriptor] = set()
+
         def create_forward_fn(
             desc: BatchExecutionDescriptor,
         ) -> Callable[[CUDAGraphMode], None]:
             num_tokens = desc.num_tokens
             num_reqs = desc.dummy_num_reqs(self.max_num_reqs)
+
+            if capture_ops_warmup is not None and desc not in warmed_up:
+                # Ops that only the captured path runs never execute in the
+                # eager warmup below, and building their kernels host-side is
+                # unsafe under capture. Run them once, outside the graph, in
+                # the descriptor's warmup pass.
+                warmed_up.add(desc)
+                with torch.inference_mode():
+                    capture_ops_warmup(num_tokens)
 
             # Set LoRA state before capture so kernels see correct adapters.
             if lora_capture_hook is not None:

@@ -58,6 +58,8 @@ impl IterationMetricHandles {
 /// frontend client.
 pub(crate) struct SchedulerStatsRecorder {
     engines: BTreeMap<u32, SchedulerStatsHandles>,
+    /// Export the KV connector metrics (`VLLM_EXPOSE_DEPLOYMENT_INFO`).
+    expose_deployment_info: bool,
 }
 
 impl SchedulerStatsRecorder {
@@ -66,8 +68,14 @@ impl SchedulerStatsRecorder {
         metrics: &SchedulerMetrics,
         model_name: &str,
         engines: &[ConnectedEngine],
+        expose_deployment_info: bool,
     ) -> Self {
-        Self::record_cache_config_info(metrics, engines);
+        // Like Python, which then neither creates the cache config gauge nor
+        // the KV connector metrics.
+        if expose_deployment_info {
+            Self::record_cache_config_info(metrics, engines);
+        }
+        // The device only names the KV cache in log lines.
         if let Some(engine) = engines.first() {
             metrics.set_kv_cache_device(engine.ready_response.kv_cache_device());
         }
@@ -76,7 +84,12 @@ impl SchedulerStatsRecorder {
             .filter_map(|engine| {
                 let ready = &engine.ready_response;
                 let config = SchedulerSeriesConfig {
-                    kv_connectors: &ready.kv_connectors,
+                    // The KV connector metrics are deployment info.
+                    kv_connectors: if expose_deployment_info {
+                        &ready.kv_connectors
+                    } else {
+                        &[]
+                    },
                     kv_cache_metrics: ready.kv_cache_metrics,
                 };
                 let engine = engine.engine_id.engine_index()?;
@@ -84,7 +97,10 @@ impl SchedulerStatsRecorder {
             })
             .collect();
 
-        let recorder = Self { engines };
+        let recorder = Self {
+            engines,
+            expose_deployment_info,
+        };
         // Engines start awake, as Python sets when it creates the stat logger.
         recorder.record_sleep_state(EngineSleepState::Awake);
         recorder
@@ -164,7 +180,9 @@ impl SchedulerStatsRecorder {
             kv_cache_residency.record(&stats.kv_cache_eviction_events);
         }
 
-        if let Some(kv_connector_stats) = &stats.kv_connector_stats {
+        if self.expose_deployment_info
+            && let Some(kv_connector_stats) = &stats.kv_connector_stats
+        {
             handles.kv_connector.record(kv_connector_stats);
         }
     }
@@ -259,6 +277,7 @@ mod tests {
             &metrics.scheduler,
             "model",
             &[engine(0, &["NixlConnector"], true), engine(1, &[], false)],
+            true,
         );
         let series = metrics
             .render()
@@ -321,6 +340,7 @@ mod tests {
                 METRICS.scheduler.resolve_handles("iteration-log-test", 3, Default::default()),
             )]
             .into(),
+            expose_deployment_info: false,
         };
 
         let buffer = LogBuffer::default();

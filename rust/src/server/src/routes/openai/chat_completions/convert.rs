@@ -11,6 +11,7 @@ use vllm_chat::{
 };
 use vllm_text::BeamSearchParams;
 
+use super::namespaces::{self, ToolNamespaces};
 use super::types::ChatCompletionRequest;
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
@@ -31,7 +32,7 @@ use crate::utils::{
 /// Lowered chat request plus the public response metadata carried by every SSE
 /// chunk.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct PreparedRequest {
+pub(crate) struct PreparedRequest {
     /// Stable OpenAI-style request ID, reused as the external chat request ID.
     pub request_id: String,
     /// Public model ID echoed back to the client.
@@ -47,7 +48,7 @@ pub(super) struct PreparedRequest {
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct ResponseOptions {
+pub(crate) struct ResponseOptions {
     /// Whether the caller asked for the final streamed usage chunk.
     pub include_usage: bool,
     /// Whether every streamed chunk should carry cumulative usage.
@@ -71,6 +72,8 @@ pub(super) struct ResponseOptions {
     pub return_weight_versions: bool,
     /// Whether the request forces one named function tool.
     pub is_named_tool_choice: bool,
+    /// The request's namespaced tools, whose calls report the namespace apart.
+    pub tool_namespaces: ToolNamespaces,
 }
 
 /// Validate and lower one OpenAI chat completion request into the internal chat
@@ -78,7 +81,7 @@ pub(super) struct ResponseOptions {
 ///
 /// `lora_resolution.model_names` must be non-empty; the first entry is used as
 /// the base `model` field in responses when no LoRA adapter is selected.
-pub(super) fn prepare_chat_request(
+pub(crate) fn prepare_chat_request(
     request: ChatCompletionRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
@@ -234,6 +237,8 @@ pub(super) fn prepare_chat_request(
         return_prompt_text: request.return_prompt_text.unwrap_or(false),
     };
 
+    let tool_namespaces = ToolNamespaces::from_tools(chat_request.tools());
+
     Ok(PreparedRequest {
         request_id,
         response_model,
@@ -251,6 +256,7 @@ pub(super) fn prepare_chat_request(
             return_tokens_as_token_ids: request.return_tokens_as_token_ids,
             return_weight_versions: request.return_weight_versions.unwrap_or(false),
             is_named_tool_choice,
+            tool_namespaces,
         },
         chat_request,
     })
@@ -286,7 +292,7 @@ pub(crate) fn normalize_generation_prompt_mode(
 /// Extract the text of the last message if it has the assistant role: its text
 /// blocks, joined by newlines like the content parts they were lowered from.
 fn extract_last_assistant_content(messages: &[VllmChatMessage]) -> Option<String> {
-    let VllmChatMessage::Assistant { content } = messages.last()? else {
+    let VllmChatMessage::Assistant { content, .. } = messages.last()? else {
         return None;
     };
     let text = content
@@ -323,17 +329,32 @@ fn assistant_content(
 /// Lower one OpenAI chat message into the `vllm-chat` message shape.
 pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, ApiError> {
     match message {
-        ChatMessage::System { content, .. } => {
+        ChatMessage::System {
+            content,
+            response_format,
+            name: _,
+        } => {
             let mut content = convert_content(content)?;
             strip_system_billing_headers(&mut content);
-            Ok(VllmChatMessage::system(content))
+            Ok(VllmChatMessage::System {
+                content,
+                response_format,
+            })
         }
-        ChatMessage::User { content, .. } => Ok(VllmChatMessage::user(convert_content(content)?)),
+        ChatMessage::User {
+            content,
+            task,
+            name: _,
+        } => Ok(VllmChatMessage::User {
+            content: convert_content(content)?,
+            task,
+        }),
         ChatMessage::Assistant {
             content,
             refusal,
             tool_calls,
             reasoning,
+            task,
             name: _,
         } => {
             let mut blocks = Vec::new();
@@ -347,7 +368,10 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
                 blocks.extend(convert_assistant_tool_calls(tool_calls)?);
             }
 
-            Ok(VllmChatMessage::assistant_blocks(blocks))
+            Ok(VllmChatMessage::Assistant {
+                content: blocks,
+                task,
+            })
         }
         ChatMessage::Tool {
             content,
@@ -359,11 +383,13 @@ pub(crate) fn convert_message(message: ChatMessage) -> Result<VllmChatMessage, A
         ChatMessage::Developer {
             content,
             tools,
+            response_format,
             name: _,
-        } => Ok(VllmChatMessage::developer(
-            convert_content(content)?,
-            convert_message_tools(tools)?,
-        )),
+        } => Ok(VllmChatMessage::Developer {
+            content: convert_content(content)?,
+            tools: convert_message_tools(tools)?,
+            response_format,
+        }),
         ChatMessage::Custom { role, content } => {
             Ok(VllmChatMessage::custom(role, convert_content(content)?))
         }
@@ -438,9 +464,18 @@ fn convert_assistant_tool_calls(
                 bail_invalid_request!("Only function tool calls are supported.");
             }
 
+            // As the encoder's `tool_call.get("namespace") or
+            // function.get("namespace")`.
+            let namespace = (tool_call.namespace.filter(|namespace| !namespace.is_empty()))
+                .or(tool_call.function.namespace);
+            let name = match namespace {
+                Some(namespace) => namespaces::qualify(&tool_call.function.name, &namespace)
+                    .map_err(|message| ApiError::invalid_request(message, Some("messages")))?,
+                None => tool_call.function.name,
+            };
             Ok(AssistantContentBlock::ToolCall(AssistantToolCall {
                 id: tool_call.id,
-                name: tool_call.function.name,
+                name,
                 // Like Python, an empty `arguments` string means no arguments,
                 // the same as an absent one: clients send it for calls to tools
                 // without parameters.
@@ -467,7 +502,25 @@ fn convert_tools_with_param(
             }
             let mut function = tool.function;
             function.defer_loading = function.defer_loading.or(tool.defer_loading);
-            Ok(ChatTool::from(function))
+            // The encoder's tools_from_openai_format: the tool's namespace
+            // overrides the function's, and qualifies the name.
+            let mut definition = tool.function_json;
+            if let (Some(definition), Some(namespace)) = (&mut definition, tool.namespace) {
+                definition.insert("namespace".to_string(), namespace);
+            }
+            let namespace = definition
+                .as_ref()
+                .and_then(|definition| definition.get("namespace"))
+                .filter(|namespace| !namespace.is_null());
+            if let Some(namespace) = namespace {
+                function.name = namespaces::namespace_name(namespace)
+                    .and_then(|namespace| namespaces::qualify(&function.name, namespace))
+                    .map_err(|message| ApiError::invalid_request(message, Some(param)))?;
+            }
+            Ok(ChatTool {
+                definition,
+                ..ChatTool::from(function)
+            })
         })
         .collect()
 }
@@ -565,6 +618,7 @@ mod tests {
             messages: vec![ChatMessage::User {
                 content: MessageContent::Text("hello".to_string()),
                 name: None,
+                task: None,
             }],
             stream: true,
             ..Default::default()
@@ -863,6 +917,7 @@ mod tests {
                 parameters: serde_json::Value::Null,
                 strict: None,
                 defer_loading: None,
+                definition: json!({"name": "lookup"}).as_object().cloned(),
             }]
         );
     }
@@ -954,8 +1009,11 @@ mod tests {
                         defer_loading: None,
                     },
                     defer_loading: None,
+                    namespace: None,
+                    function_json: None,
                 }]),
                 name: None,
+                response_format: None,
             }],
             ..base_request()
         };
@@ -1065,6 +1123,7 @@ mod tests {
             name: None,
             tool_calls: None,
             reasoning: None,
+            task: None,
         }];
         request.add_generation_prompt = Some(false);
         request.continue_final_message = true;
@@ -1277,8 +1336,11 @@ mod tests {
                         defer_loading: None,
                     },
                     defer_loading: None,
+                    namespace: None,
+                    function_json: None,
                 }]),
                 name: None,
+                response_format: None,
             }],
             ..base_request()
         };
@@ -1303,6 +1365,7 @@ mod tests {
                     }),
                     strict: Some(true),
                     defer_loading: None,
+                    definition: None,
                 }]),
             )]
         );
@@ -1365,6 +1428,7 @@ mod tests {
                     },
                 ]),
                 name: None,
+                task: None,
             }],
             ..base_request()
         };
@@ -1403,6 +1467,7 @@ mod tests {
                 }]),
                 tools: None,
                 name: None,
+                response_format: None,
             }],
             ..base_request()
         };
@@ -1434,6 +1499,7 @@ mod tests {
                     uuid: Some("video-uuid".to_string()),
                 }]),
                 name: None,
+                task: None,
             }],
             ..base_request()
         };
@@ -1475,6 +1541,7 @@ mod tests {
                     },
                 ]),
                 name: None,
+                task: None,
             }],
             ..base_request()
         };
@@ -1514,6 +1581,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 reasoning: None,
+                task: None,
             }],
             ..base_request()
         };
@@ -1770,9 +1838,12 @@ mod tests {
                         function: FunctionCallResponse {
                             name: "get_weather".to_string(),
                             arguments: Some(r#"{"city":"Paris"}"#.to_string()),
+                            namespace: None,
                         },
+                        namespace: None,
                     }]),
                     reasoning: None,
+                    task: None,
                 },
                 ChatMessage::Tool {
                     content: MessageContent::Text("Sunny".to_string()),
@@ -1794,6 +1865,8 @@ mod tests {
                     defer_loading: None,
                 },
                 defer_loading: None,
+                namespace: None,
+                function_json: None,
             }]),
             tool_choice: Some(ToolChoice::Value(ToolChoiceValue::None)),
             ..base_request()
@@ -1829,6 +1902,7 @@ mod tests {
                 }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             }]
         );
         assert_eq!(prepared.chat_request.tool_choice(), &ChatToolChoice::None);
@@ -1855,7 +1929,7 @@ mod tests {
                 ResolvedRequestContext::default(),
             )
             .expect("request is valid");
-            let [VllmChatMessage::Assistant { content }] =
+            let [VllmChatMessage::Assistant { content, .. }] =
                 prepared.chat_request.messages.as_slice()
             else {
                 panic!("expected one assistant message");
@@ -1892,6 +1966,8 @@ mod tests {
                     defer_loading: None,
                 },
                 defer_loading: None,
+                namespace: None,
+                function_json: None,
             }]),
             tool_choice: Some(ToolChoice::Value(ToolChoiceValue::Required)),
             ..base_request()
@@ -1930,12 +2006,16 @@ mod tests {
                                 defer_loading: None,
                             },
                             defer_loading: None,
+                            namespace: None,
+                            function_json: None,
                         }]),
                         name: None,
+                        response_format: None,
                     },
                     ChatMessage::User {
                         content: MessageContent::Text("hello".to_string()),
                         name: None,
+                        task: None,
                     },
                 ],
                 tools: Some(Vec::new()),
@@ -2007,6 +2087,8 @@ mod tests {
                     defer_loading: None,
                 },
                 defer_loading: None,
+                namespace: None,
+                function_json: None,
             }]),
             tool_choice: Some(ToolChoice::Object(ToolChoiceObject::Function {
                 function: crate::routes::openai::utils::types::FunctionChoice {
@@ -2323,6 +2405,7 @@ mod tests {
             name: None,
             tool_calls: None,
             reasoning: None,
+            task: None,
         }];
         request.continue_final_message = true;
 
@@ -2364,6 +2447,7 @@ mod tests {
                 name: None,
                 tool_calls: None,
                 reasoning: None,
+                task: None,
             }],
             ..base_request()
         };

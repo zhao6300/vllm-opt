@@ -30,6 +30,7 @@ from vllm.utils.import_utils import (
 )
 from vllm.utils.math_utils import round_up
 
+from .b12x_pcie_rs import b12x_pcie_reduce_scatter
 from .base_device_communicator import All2AllManagerBase, Cache
 
 if TYPE_CHECKING:
@@ -52,6 +53,139 @@ class PassThroughAll2AllManager(All2AllManagerBase):
             "passthrough has no all2all handle: dispatch and combine run "
             "inside the MoE backend."
         )
+
+
+def _pack_rows(
+    tensors: list[torch.Tensor],
+) -> tuple[torch.Tensor, list[tuple[int, torch.dtype, torch.Size]]]:
+    """Copy `tensors` into one `[rows, row_bytes]` uint8 buffer.
+
+    Each row holds the concatenation of every tensor's row bytes, so a single
+    collective moves all of them and each part comes back as one slice.
+    """
+    rows = tensors[0].shape[0]
+    widths = [t.numel() // rows * t.element_size() for t in tensors]
+    packed = torch.empty(
+        (rows, sum(widths)), dtype=torch.uint8, device=tensors[0].device
+    )
+    offset = 0
+    for tensor, width in zip(tensors, widths):
+        packed[:, offset : offset + width] = tensor.reshape(rows, -1).view(torch.uint8)
+        offset += width
+    return packed, [(w, t.dtype, t.shape[1:]) for t, w in zip(tensors, widths)]
+
+
+def _unpack_rows(
+    packed: torch.Tensor, layout: list[tuple[int, torch.dtype, torch.Size]]
+) -> list[torch.Tensor]:
+    out = []
+    offset = 0
+    for width, dtype, tail in layout:
+        part = packed[:, offset : offset + width].contiguous().view(dtype)
+        out.append(part.view(-1, *tail) if tail else part.view(-1))
+        offset += width
+    return out
+
+
+def _gather_rows(
+    dist_group: Any, tensors: list[torch.Tensor], sizes: list[int]
+) -> list[torch.Tensor]:
+    """All-gatherv `tensors` along dim 0.
+
+    With `VLLM_MOE_AG_RS_PACKED_DISPATCH` the rows are packed into a single
+    buffer first: a ragged all-gatherv costs one broadcast per rank, so N
+    tensors cost N x world_size broadcasts unpacked against world_size packed.
+    """
+    rows = tensors[0].shape[0]
+    if rows > 0 and envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG:
+        # SM12x opt-in; equal shards only, None keeps the paths below.
+        from .b12x_pcie_twoshot import gather_rows
+
+        gathered = gather_rows(
+            dist_group,
+            tensors,
+            sizes,
+            envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS,
+        )
+        if gathered is not None:
+            return gathered
+    if (
+        rows > 0
+        and envs.VLLM_MOE_AG_RS_PACKED_DISPATCH
+        and all(t.shape[0] == rows for t in tensors)
+    ):
+        packed, layout = _pack_rows(tensors)
+        (gathered,) = dist_group.all_gatherv([packed], dim=0, sizes=sizes)
+        return _unpack_rows(gathered, layout)
+    return dist_group.all_gatherv(tensors, dim=0, sizes=sizes)
+
+
+def _all_to_all_rows(
+    dist_group: Any,
+    x: torch.Tensor,
+    output_split_sizes: list[int],
+    input_split_sizes: list[int],
+) -> torch.Tensor:
+    """All-to-all over dim 0, on PyNccl when the group has it (graph-safe)."""
+    communicator = dist_group.device_communicator
+    pynccl_comm = getattr(communicator, "pynccl_comm", None)
+    if x.is_cuda and pynccl_comm is not None and not pynccl_comm.disabled:
+        out = x.new_empty((sum(output_split_sizes), *x.shape[1:]))
+        pynccl_comm.all_to_all_single(out, x, output_split_sizes, input_split_sizes)
+        return out
+    return communicator.all_to_all_single(x, output_split_sizes, input_split_sizes)
+
+
+def _sum_rank_major(received: torch.Tensor, world_size: int) -> torch.Tensor:
+    """Sum `world_size` rank-major blocks in ascending rank order in fp32."""
+    rows = received.shape[0] // world_size
+    out = received.new_empty((rows, *received.shape[1:]))
+    if out.numel() == 0:
+        return out
+    if received.is_cuda:
+        from vllm.model_executor.determinism.batch_invariant import (
+            _fixed_order_sum_kernel,
+        )
+        from vllm.triton_utils import triton
+
+        numel = out.numel()
+        _fixed_order_sum_kernel[(triton.cdiv(numel, 1024),)](
+            received.view(-1),
+            out.view(-1),
+            numel,
+            numel,
+            WORLD_SIZE=world_size,
+            BLOCK_SIZE=1024,
+            LARGE=received.numel() > 2**31,
+        )
+        return out
+    blocks = received.view(world_size, rows, *received.shape[1:])
+    acc = blocks[0].float()
+    for rank in range(1, world_size):
+        acc += blocks[rank].float()
+    return out.copy_(acc)
+
+
+def _reduce_scatterv_fixed_order(
+    dist_group: Any, input_: torch.Tensor, sizes: list[int]
+) -> torch.Tensor:
+    """Sum reduce-scatter over dim 0 in which a row's result does not depend on
+    the rank that owns it.
+
+    An all-to-all hands each rank the rows it owns from every rank, rank-major;
+    they are then added in ascending rank order with an fp32 accumulator and
+    rounded once. NCCL's reduce-scatter instead adds them in an order set by
+    the destination rank.
+    """
+    world_size = dist_group.world_size
+    if world_size == 1:
+        return input_
+    assert len(sizes) == world_size and input_.shape[0] == sum(sizes)
+    rows = sizes[dist_group.rank_in_group]
+    received = _all_to_all_rows(
+        dist_group, input_.contiguous(), [rows] * world_size, list(sizes)
+    )
+    return _sum_rank_major(received, world_size)
 
 
 class AgRsAll2AllManager(All2AllManagerBase):
@@ -105,11 +239,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
-        gathered_tensors = dist_group.all_gatherv(
-            tensors_to_gather,
-            dim=0,
-            sizes=sizes,
-        )
+        gathered_tensors = _gather_rows(dist_group, tensors_to_gather, sizes)
 
         if extra_tensors is not None:
             return (gathered_tensors[0], gathered_tensors[1], gathered_tensors[2:])
@@ -135,11 +265,7 @@ class AgRsAll2AllManager(All2AllManagerBase):
         if extra_tensors is not None:
             tensors_to_gather.extend(extra_tensors)
 
-        gathered_tensors = dist_group.all_gatherv(
-            tensors_to_gather,
-            dim=0,
-            sizes=sizes,
-        )
+        gathered_tensors = _gather_rows(dist_group, tensors_to_gather, sizes)
 
         hidden_states = gathered_tensors[0]
         topk_weights = gathered_tensors[1]
@@ -159,6 +285,13 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        if envs.VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE:
+            return _reduce_scatterv_fixed_order(dist_group, hidden_states, sizes)
+        # SM12x opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS); equal
+        # shards only, None keeps NCCL.
+        reduced = b12x_pcie_reduce_scatter(dist_group, hidden_states, sizes)
+        if reduced is not None:
+            return reduced
         hidden_states = dist_group.reduce_scatterv(hidden_states, dim=0, sizes=sizes)
         return hidden_states
 
@@ -169,6 +302,9 @@ class AgRsAll2AllManager(All2AllManagerBase):
         device: torch.device,
         is_sequence_parallel: bool = False,
     ) -> torch.Tensor | None:
+        if envs.VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE:
+            # The fixed-order combine never reads a symmetric buffer.
+            return None
         dist_group = self._get_comm_group(is_sequence_parallel)
         sizes = self._get_sizes(shape[0] // dist_group.world_size, dist_group)
         if sum(sizes) != shape[0] or any(size != sizes[0] for size in sizes):
@@ -191,6 +327,13 @@ class AgRsAll2AllManager(All2AllManagerBase):
             hidden_states.shape[0] // dist_group.world_size,
             dist_group,
         )
+        if envs.VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE:
+            return output.copy_(
+                _reduce_scatterv_fixed_order(dist_group, hidden_states, sizes)
+            )
+        reduced = b12x_pcie_reduce_scatter(dist_group, hidden_states, sizes, output)
+        if reduced is not None:
+            return reduced
         return dist_group.reduce_scatterv_into_output(
             hidden_states,
             output,

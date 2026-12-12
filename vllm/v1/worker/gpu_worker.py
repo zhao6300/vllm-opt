@@ -58,7 +58,7 @@ from vllm.distributed.parallel_state import (
     resume_device_comms,
     suspend_device_comms,
 )
-from vllm.distributed.pp_transport import PPTransport
+from vllm.distributed.pp_transport import NcclTransport, PPTransport
 from vllm.distributed.utils import all_reduce_int
 from vllm.distributed.weight_transfer import (
     WeightTransferEngine,
@@ -148,6 +148,12 @@ from vllm.v1.worker.workspace import current_workspace_manager, init_workspace_m
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
+from .gpu.pp_send_ring import PPSendRing
+from .gpu.pp_step_profiler import (
+    get_pp_step_profiler,
+    init_pp_step_profiler,
+    pp_step_span,
+)
 from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
 from .utils import request_memory
 
@@ -210,6 +216,45 @@ if TYPE_CHECKING:
 _MAX_SPLIT_SIZE_MB = 21
 
 
+def _make_pp_send_ring(worker: "Worker") -> PPSendRing | None:
+    """Send buffers for a non-last PP rank's output (VLLM_PP_SEND_BUFFERS)."""
+    num_slots = envs.VLLM_PP_SEND_BUFFERS
+    if num_slots <= 0 or worker.parallel_config.pipeline_parallel_size == 1:
+        return None
+    if get_pp_group().is_last_rank:
+        return None
+    runner = worker.model_runner
+    if getattr(runner, "pipeline_payload_keys", ()):
+        # Pipeline-sharing payloads are model-owned block state, not
+        # token-major slices; keep the per-step wait for them.
+        logger.warning_once(
+            "VLLM_PP_SEND_BUFFERS is ignored with pipeline-sharing payloads."
+        )
+        return None
+    # The runner's own model object carries the aux-relay slots that
+    # reserve_aux_intermediate_tensor_slots patches in.
+    model = getattr(runner, "model", None) or runner.get_model()
+    max_num_tokens = runner.max_num_tokens
+    dtype = worker.model_config.dtype
+    device = worker.device
+
+    def make_buffers() -> dict[str, torch.Tensor]:
+        # The shapes the next rank receives into, aux relay slots included.
+        empty = model.make_empty_intermediate_tensors(
+            batch_size=max_num_tokens, dtype=dtype, device=device
+        )
+        return dict(empty.tensors)
+
+    ring = PPSendRing(num_slots, make_buffers)
+    logger.info(
+        "PP send ring: %d buffers of %.1f MiB on PP rank %d.",
+        num_slots,
+        ring.slot_nbytes / 2**20,
+        get_pp_group().rank_in_group,
+    )
+    return ring
+
+
 class Worker(WorkerBase):
     def __init__(
         self,
@@ -260,6 +305,9 @@ class Worker(WorkerBase):
 
         # Chosen by VLLM_PP_TRANSPORT in load_model; None without PP.
         self._pp_transport: PPTransport | None = None
+        # Send buffers for PP intermediate tensors (VLLM_PP_SEND_BUFFERS);
+        # built in load_model for the NCCL transport of non-last PP ranks.
+        self._pp_send_ring: PPSendRing | None = None
 
         # Resolved lazily on first sleep/wake; persists worker-process state.
         self._sleep_mode_backend: SleepModeBackend | None = None
@@ -417,6 +465,47 @@ class Worker(WorkerBase):
         tp = get_tp_group().rank_in_group
         return f"dp{dp}:pp{pp}:pcp{pcp}:tp{tp}:"
 
+    def parallel_topology(self) -> dict[str, Any]:
+        """This worker's place in the DP/PP/TP/EP groups (global ranks)."""
+        from vllm.distributed import parallel_state
+
+        pp, tp = get_pp_group(), get_tp_group()
+        ep = parallel_state._EP  # Only created for MoE models.
+        try:
+            physical_gpu: int | str = current_platform.device_id_to_physical_device_id(
+                self.local_rank
+            )
+        except (IndexError, ValueError):
+            physical_gpu = "unknown"
+        return {
+            "global_rank": get_world_group().rank,
+            "dp_rank": self.parallel_config.data_parallel_rank,
+            "pp_rank": pp.rank_in_group,
+            "pp_ranks": list(pp.ranks),
+            "tp_rank": tp.rank_in_group,
+            "ep_rank": None if ep is None else ep.rank_in_group,
+            "ep_ranks": None if ep is None else list(ep.ranks),
+            "local_rank": self.local_rank,
+            "physical_gpu": physical_gpu,
+            "device": str(self.device),
+        }
+
+    def _log_parallel_topology(self) -> None:
+        topology = self.parallel_topology()
+        logger.info(
+            "Parallel topology: global_rank=%d dp_rank=%d pp_rank=%d pp_ranks=%s "
+            "tp_rank=%d ep_rank=%s ep_ranks=%s physical_gpu=%s device=%s",
+            topology["global_rank"],
+            topology["dp_rank"],
+            topology["pp_rank"],
+            topology["pp_ranks"],
+            topology["tp_rank"],
+            topology["ep_rank"],
+            topology["ep_ranks"],
+            topology["physical_gpu"],
+            topology["device"],
+        )
+
     def compute_weight_checksums(self) -> dict[str, str]:
         prefix = self._weight_checksum_prefix()
         digests = compute_tensor_digests(self.model_runner.get_model())
@@ -539,6 +628,12 @@ class Worker(WorkerBase):
                 current_platform.dist_backend,
             )
 
+            self._log_parallel_topology()
+            init_pp_step_profiler(
+                envs.VLLM_PP_STEP_PROFILE_INTERVAL,
+                f"pp_rank={get_pp_group().rank_in_group} "
+                f"dp_rank={self.parallel_config.data_parallel_rank}",
+            )
             warn_if_flashinfer_kernels_missing()
 
             # Set random seed.
@@ -665,7 +760,17 @@ class Worker(WorkerBase):
                 self.vllm_config,
                 self.model_runner.intermediate_tensors,
                 self.model_runner.pp_handler,
+                # Pipeline payloads are model-owned state with a block axis,
+                # not token slices, so they are sent whole.
+                whole_keys=getattr(self.model_runner, "pipeline_payload_keys", ()),
             )
+
+        # Allocated before memory profiling so the KV cache budget sees them.
+        # A copy-engine transport already copies the payload out, so the ring
+        # only serves the NCCL one.
+        if isinstance(self._pp_transport, NcclTransport):
+            self._pp_send_ring = _make_pp_send_ring(self)
+            self._pp_transport.send_ring = self._pp_send_ring
 
         if has_ec_transfer():
             get_ec_transfer().start_worker_services()
@@ -1530,7 +1635,8 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        with pp_step_span("sample"):
+            return self.model_runner.sample_tokens(grammar_output)
 
     @torch.inference_mode()
     @with_gpu_sync_check
@@ -1538,18 +1644,29 @@ class Worker(WorkerBase):
     def execute_model(
         self, scheduler_output: "SchedulerOutput"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
+        profiler = get_pp_step_profiler()
+        if profiler is not None and not torch.cuda.is_current_stream_capturing():
+            profiler.begin_step()
+
         # Wait for the previous step's sends so this forward pass cannot
-        # overwrite buffers they are still reading.
+        # overwrite buffers they are still reading. With a send ring the
+        # payload was copied out, and only slot reuse waits.
         if self._pp_transport is not None:
-            self._pp_transport.wait_sends()
+            with pp_step_span("send_wait"):
+                self._pp_transport.wait_sends()
 
         intermediate_tensors = None
         forward_pass = scheduler_output.total_num_scheduled_tokens > 0
         if forward_pass and not get_pp_group().is_first_rank:
             assert self._pp_transport is not None
             intermediate_tensors = self._pp_transport.recv(get_pp_group())
+            if profiler is not None:
+                # Time the receive on its own; the runner would otherwise
+                # wait lazily inside execute_model.
+                with pp_step_span("recv_wait"):
+                    intermediate_tensors.wait_for_comm()
 
-        with self.annotate_profile(scheduler_output):
+        with self.annotate_profile(scheduler_output), pp_step_span("execute"):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )
@@ -1568,7 +1685,10 @@ class Worker(WorkerBase):
         )
 
         assert self._pp_transport is not None
-        self._pp_transport.send(output.tensors, get_pp_group())
+        # A send ring copies the payload into its next slot, which may wait for
+        # that slot's previous send.
+        with pp_step_span("send_wait"):
+            self._pp_transport.send(output.tensors, get_pp_group())
 
         if self.model_runner.is_pooling_model:
             return self.model_runner.pool()

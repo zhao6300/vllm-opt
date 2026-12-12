@@ -37,6 +37,10 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     is_sparse = True
     # Opt in only when the model's sparse indices enforce the window.
     supports_indexed_sliding_window = False
+    # No masked-MHA prefill kernel; the sparse MLA layer reads this whenever a
+    # top-k mask workspace exists, and the generic impl only sets it in
+    # `__init__`, which this subclass does not inherit.
+    masked_mha_available = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:

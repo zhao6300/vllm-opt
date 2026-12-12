@@ -35,6 +35,7 @@ mod output_channel;
 mod readiness;
 mod state;
 mod stream;
+mod token_aware;
 
 pub use health::NotReady;
 pub use state::RequestObserver;
@@ -197,6 +198,10 @@ pub struct EngineCoreClientConfig {
     /// `SchedulerStats` nor request lifecycle events, so frontend metrics
     /// derived from them are not exported.
     pub engine_stats_enabled: bool,
+    /// Whether to export the metrics that reveal the deployment,
+    /// `vllm:cache_config_info` and the KV connector metrics
+    /// (`VLLM_EXPOSE_DEPLOYMENT_INFO`). Off by default, like Python.
+    pub expose_deployment_info: bool,
     /// Whether to assign each engine a private KV event address during the
     /// handshake under [`TransportMode::HandshakeOwner`], so it publishes KV
     /// events to this frontend.
@@ -222,6 +227,7 @@ impl EngineCoreClientConfig {
             model_name: String::new(),
             client_index: 0,
             engine_stats_enabled: true,
+            expose_deployment_info: false,
             assign_kv_event_addresses: false,
         }
     }
@@ -240,6 +246,12 @@ impl EngineCoreClientConfig {
     /// Override the client index stamped onto every outgoing request.
     pub fn with_client_index(mut self, client_index: u32) -> Self {
         self.client_index = client_index;
+        self
+    }
+
+    /// Set whether to export the metrics that reveal the deployment.
+    pub fn with_expose_deployment_info(mut self, expose_deployment_info: bool) -> Self {
+        self.expose_deployment_info = expose_deployment_info;
         self
     }
 
@@ -447,6 +459,7 @@ impl EngineCoreClient {
             config.model_name.clone(),
             config.client_index,
             config.engine_stats_enabled,
+            config.expose_deployment_info,
             &engines,
         ));
         let input_watch_task =
@@ -830,12 +843,15 @@ impl EngineCoreClient {
             .unwrap_or(NonZeroU32::MIN);
         let sample_logprobs_width =
             (req.sampling_params.as_ref()).and_then(|params| params.sample_logprobs_width());
+        let num_prompt_tokens =
+            (req.prompt_token_ids.as_ref()).map(|ids| ids.shape.iter().product::<usize>());
         let (engine_id, rx) = self.inner.register_request(
             request_id.clone(),
             lora_name,
             data_parallel_rank,
             stream_interval,
             observer,
+            num_prompt_tokens,
         )?;
 
         // Construct the output stream first before actually sending the request to the engine.

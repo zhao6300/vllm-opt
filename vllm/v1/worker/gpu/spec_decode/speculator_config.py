@@ -258,6 +258,8 @@ class DraftModelSpeculatorConfig(SpeculatorConfig):
             max_logprobs=target.max_logprobs,
             hf_overrides=draft_hf_overrides,
             config_format=target.config_format,
+            # The draft shares the target's process-wide allocator.
+            enable_cumem_allocator=target.enable_cumem_allocator,
         )
 
         config_cls = _resolve_checkpoint_config_class(spec, cls)

@@ -108,6 +108,7 @@ mod tests {
             messages: vec![ChatMessage::User {
                 content: MessageContent::Text("hello".to_string()),
                 name: None,
+                task: None,
             }],
             stream: true,
             ..Default::default()
@@ -165,6 +166,8 @@ mod tests {
                     defer_loading: None,
                 },
                 defer_loading: None,
+                namespace: None,
+                function_json: None,
             }]),
             ..base_request()
         };
@@ -183,8 +186,11 @@ mod tests {
                         defer_loading: None,
                     },
                     defer_loading: None,
+                    namespace: None,
+                    function_json: None,
                 }]),
                 name: None,
+                response_format: None,
             }],
             ..base_request()
         };

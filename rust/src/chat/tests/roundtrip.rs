@@ -246,6 +246,21 @@ impl RoundtripCase {
         }
     }
 
+    /// Qwen4 renders bare reasoning tags and Qwen Coder tool tags through its
+    /// native encoder.
+    fn qwen4() -> Self {
+        Self {
+            model_id: "Qwen/Qwen4-35B-A3B",
+            assistant_stop_suffix: "<|im_end|>\n",
+            tool_call_parser: ParserSelection::Auto,
+            reasoning_parser: ParserSelection::Auto,
+            thinking_behavior: ThinkingBehavior::Toggleable { default: true },
+            json_style: JsonStyle::Spaced,
+            sort_json_keys: false,
+            with_schema: ToolCallMixVariant::WITH_SCHEMA,
+        }
+    }
+
     /// MiMo V2.6 uses bare reasoning and Qwen Coder tool tags.
     fn mimo_v26() -> Self {
         Self {
@@ -640,6 +655,7 @@ macro_rules! roundtrip_tests {
 roundtrip_tests! {
     qwen3 => [reasoning_and_content, tool_call_mix],
     qwen35 => [reasoning_and_content, tool_call_mix],
+    qwen4 => [reasoning_and_content, tool_call_mix],
     mimo_v26 => [reasoning_and_content, tool_call_mix],
     minimax_m25 => [reasoning_and_content, tool_call_mix],
     minimax_m3 => [reasoning_and_content, tool_call_mix],
@@ -1542,6 +1558,7 @@ fn test_tools() -> Vec<ChatTool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
         ChatTool {
             name: "add".to_string(),
@@ -1560,6 +1577,7 @@ fn test_tools() -> Vec<ChatTool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ]
 }

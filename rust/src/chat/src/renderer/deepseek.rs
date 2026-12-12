@@ -33,6 +33,25 @@ const DSML_TOKEN: &str = "｜DSML｜";
 const USER_SP_TOKEN: &str = "<｜User｜>";
 const SYSTEM_SP_TOKEN: &str = "<｜System｜>";
 const ASSISTANT_SP_TOKEN: &str = "<｜Assistant｜>";
+const LATEST_REMINDER_SP_TOKEN: &str = "<｜latest_reminder｜>";
+/// The role of a V4.1 latest-reminder turn (date, locale, and the like).
+const LATEST_REMINDER_ROLE: &str = "latest_reminder";
+const ACTION_SP_TOKEN: &str = "<｜action｜>";
+const QUERY_SP_TOKEN: &str = "<｜query｜>";
+const AUTHORITY_SP_TOKEN: &str = "<｜authority｜>";
+const DOMAIN_SP_TOKEN: &str = "<｜domain｜>";
+const TITLE_SP_TOKEN: &str = "<｜title｜>";
+const READ_URL_SP_TOKEN: &str = "<｜read_url｜>";
+/// The V4.1 message tasks and their tokens, as the encoder's
+/// `DS_TASK_SP_TOKENS`.
+const TASK_SP_TOKENS: [(&str, &str); 6] = [
+    ("action", ACTION_SP_TOKEN),
+    ("query", QUERY_SP_TOKEN),
+    ("authority", AUTHORITY_SP_TOKEN),
+    ("domain", DOMAIN_SP_TOKEN),
+    ("title", TITLE_SP_TOKEN),
+    ("read_url", READ_URL_SP_TOKEN),
+];
 const FIM_BEGIN_TOKEN: &str = "<｜fim▁begin｜>";
 const FIM_HOLE_TOKEN: &str = "<｜fim▁hole｜>";
 const FIM_END_TOKEN: &str = "<｜fim▁end｜>";
@@ -48,17 +67,25 @@ const V4_TEMPLATE_TOKENS: [&str; 7] = [
     DSML_TOKEN,
 ];
 
-/// Special tokens the V4.1 template writes: V4's plus the system turn and the
-/// image placeholder, which V4's vocabulary lacks.
-const V41_TEMPLATE_TOKENS: [&str; 9] = [
+/// Special tokens the V4.1 template writes: V4's plus the system and
+/// latest-reminder turns, the task tokens, and the image placeholder, which
+/// V4's vocabulary lacks.
+const V41_TEMPLATE_TOKENS: [&str; 16] = [
     BOS_TOKEN,
     EOS_TOKEN,
     SYSTEM_SP_TOKEN,
+    LATEST_REMINDER_SP_TOKEN,
     USER_SP_TOKEN,
     ASSISTANT_SP_TOKEN,
     THINKING_START_TOKEN,
     THINKING_END_TOKEN,
     DSML_TOKEN,
+    ACTION_SP_TOKEN,
+    QUERY_SP_TOKEN,
+    AUTHORITY_SP_TOKEN,
+    DOMAIN_SP_TOKEN,
+    TITLE_SP_TOKEN,
+    READ_URL_SP_TOKEN,
     DEEPSEEK_V41_IMAGE_PLACEHOLDER,
 ];
 
@@ -213,8 +240,9 @@ pub(super) fn render_request_with_media_order(
     }
 
     let mut last_tool_call_order = HashMap::new();
+    let mut previous_entry_has_task = false;
     for (message_index, message) in request.messages.iter().enumerate() {
-        if is_following_user_content(request.messages.as_slice(), message_index) {
+        if is_following_user_content(request.messages.as_slice(), message_index, dialect) {
             continue;
         }
 
@@ -226,9 +254,16 @@ pub(super) fn render_request_with_media_order(
 
         let current_render_index = render_index;
         render_index += 1;
+        let entry_task = match dialect {
+            DsDialect::V4 => None,
+            DsDialect::V41 => message_task(message),
+        };
 
         match message {
-            ChatMessage::System { content } => {
+            ChatMessage::System {
+                content,
+                response_format,
+            } => {
                 if dialect == DsDialect::V41 && current_render_index > 0 {
                     out.control(SYSTEM_SP_TOKEN);
                 }
@@ -245,8 +280,13 @@ pub(super) fn render_request_with_media_order(
                     dialect,
                     &mut media_order,
                 )?;
+                write_response_format(&mut out, response_format.as_ref(), dialect)?;
             }
-            ChatMessage::Developer { content, tools } => {
+            ChatMessage::Developer {
+                content,
+                tools,
+                response_format,
+            } => {
                 render_developer_message(
                     &mut out,
                     message_index,
@@ -255,6 +295,7 @@ pub(super) fn render_request_with_media_order(
                     dialect,
                     &mut media_order,
                 )?;
+                write_response_format(&mut out, response_format.as_ref(), dialect)?;
             }
             ChatMessage::User { .. } | ChatMessage::ToolResponse { .. } => {
                 render_user_content_block(
@@ -269,12 +310,14 @@ pub(super) fn render_request_with_media_order(
                     write_updated_tool_schemas(&mut out, request, message_index)?;
                 }
             }
-            ChatMessage::Assistant { content } => {
+            ChatMessage::Assistant { content, .. } => {
                 // Mirror Python: thinking block (reasoning + </think>) is
                 // emitted whenever thinking is active and reasoning isn't
                 // dropped - i.e. drop_thinking is off OR this turn lies
-                // strictly after the last user turn.
+                // strictly after the last user turn. A V4.1 turn answering
+                // a task has no thinking block.
                 let emit_thinking_block = thinking_mode == ThinkingMode::Thinking
+                    && !previous_entry_has_task
                     && (!drop_thinking || current_render_index > last_user_render_index);
                 let append_eos = !(message_index + 1 == request.messages.len()
                     && request.chat_options.continue_final_message());
@@ -296,28 +339,38 @@ pub(super) fn render_request_with_media_order(
                     );
                 }
             }
+            ChatMessage::Custom { role, content }
+                if dialect == DsDialect::V41 && role == LATEST_REMINDER_ROLE =>
+            {
+                out.control(LATEST_REMINDER_SP_TOKEN);
+                write_chat_content(&mut out, content, dialect, message_index, &mut media_order)?;
+            }
             ChatMessage::Custom { role, .. } => {
                 return Err(Error::UnsupportedChatRole { role: role.clone() });
             }
         }
 
-        if is_user_like_entry(message, current_render_index as usize, dialect)
-            || (dialect == DsDialect::V4 && matches!(message, ChatMessage::System { .. }))
-        {
-            // Skip the opener only at the last rendered entry when
-            // add_generation_prompt is off. Inspect the next rendered
-            // entry, not the raw index: V4 merges trailing tool results.
-            let should_write_transition = match next_rendered_entry(
-                request.messages.as_slice(),
-                message_index,
-                drop_historical_developers,
-                last_user_like_message_index,
-            ) {
-                Some(ChatMessage::Assistant { .. }) => true,
-                None => request.chat_options.add_generation_prompt(),
-                Some(_) => false,
-            };
-            if should_write_transition {
+        // Skip the opener only at the last rendered entry when
+        // add_generation_prompt is off. Inspect the next rendered
+        // entry, not the raw index: V4 merges trailing tool results.
+        // V4.1 opens the assistant turn before a latest reminder too.
+        let should_write_transition = match next_rendered_entry(
+            request.messages.as_slice(),
+            message_index,
+            drop_historical_developers,
+            last_user_like_message_index,
+            dialect,
+        ) {
+            Some(ChatMessage::Assistant { .. }) => true,
+            Some(next) => dialect == DsDialect::V41 && is_latest_reminder(next),
+            None => request.chat_options.add_generation_prompt(),
+        };
+        if should_write_transition {
+            if let Some(task) = entry_task {
+                write_task_transition(&mut out, task, thinking_mode)?;
+            } else if is_user_like_entry(message, current_render_index as usize, dialect)
+                || (dialect == DsDialect::V4 && matches!(message, ChatMessage::System { .. }))
+            {
                 write_assistant_transition(
                     &mut out,
                     thinking_mode,
@@ -326,6 +379,7 @@ pub(super) fn render_request_with_media_order(
                 );
             }
         }
+        previous_entry_has_task = entry_task.is_some();
     }
 
     Ok((out.finish()?, media_order))
@@ -432,7 +486,7 @@ fn find_last_user_render_index(
     let mut last_user_index = -1;
 
     for (message_index, message) in messages.iter().enumerate() {
-        if is_following_user_content(messages, message_index)
+        if is_following_user_content(messages, message_index, dialect)
             || (drop_historical_developers
                 && is_historical_developer(message, message_index, last_user_like_message_index))
         {
@@ -450,10 +504,13 @@ fn find_last_user_render_index(
 
 /// Return whether this message is already covered by a previous user-content
 /// entry.
-fn is_following_user_content(messages: &[ChatMessage], message_index: usize) -> bool {
+fn is_following_user_content(
+    messages: &[ChatMessage],
+    message_index: usize,
+    dialect: DsDialect,
+) -> bool {
     is_user_content_entry(&messages[message_index])
-        && message_index > 0
-        && is_user_content_entry(&messages[message_index - 1])
+        && user_content_block_bounds(messages, message_index, dialect).0 != message_index
 }
 
 /// Return whether one message contributes content to a V4 user turn.
@@ -484,12 +541,17 @@ fn starts_user_turn(
 ) -> bool {
     let message = &messages[message_index];
     if dialect == DsDialect::V41 && is_user_content_entry(message) {
-        let (block_start, block_end) = user_content_block_bounds(messages, message_index);
+        let (block_start, block_end) = user_content_block_bounds(messages, message_index, dialect);
         return messages[block_start..block_end]
             .iter()
             .any(|message| matches!(message, ChatMessage::User { .. }));
     }
     is_user_like_entry(message, render_index, dialect)
+}
+
+/// Return whether `message` is a V4.1 latest-reminder turn.
+fn is_latest_reminder(message: &ChatMessage) -> bool {
+    matches!(message, ChatMessage::Custom { role, .. } if role == LATEST_REMINDER_ROLE)
 }
 
 /// Return whether a developer entry precedes another user-like turn.
@@ -512,10 +574,11 @@ fn next_rendered_entry(
     message_index: usize,
     drop_historical_developers: bool,
     last_user_like_message_index: Option<usize>,
+    dialect: DsDialect,
 ) -> Option<&ChatMessage> {
     let mut next_index = message_index + 1;
     while next_index < messages.len()
-        && (is_following_user_content(messages, next_index)
+        && (is_following_user_content(messages, next_index, dialect)
             || (drop_historical_developers
                 && is_historical_developer(
                     &messages[next_index],
@@ -569,7 +632,7 @@ Otherwise, output directly after </think> with tool calls or final response.
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, dialect)?;
     }
 
     out.control(
@@ -578,8 +641,22 @@ Otherwise, output directly after </think> with tool calls or final response.
     Ok(())
 }
 
-/// Serialize one typed tool schema into the JSON shape embedded in the prompt.
-fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()> {
+/// Serialize one tool declaration into the JSON embedded in the prompt.
+///
+/// On V4.1 a tool declared with a function object renders that object whole,
+/// as the encoder's `tools_from_openai_format` does; other tools render their
+/// typed fields.
+fn render_tool_schema(
+    out: &mut PromptWriter<'_>,
+    tool: &ChatTool,
+    dialect: DsDialect,
+) -> Result<()> {
+    if dialect == DsDialect::V41
+        && let Some(definition) = &tool.definition
+    {
+        out.ordinary(&json_dumps(&v41_tool_declaration(tool, definition))?);
+        return Ok(());
+    }
     out.ordinary(&json_dumps(&RenderedToolSchema {
         name: &tool.name,
         description: tool.description.as_deref(),
@@ -587,6 +664,23 @@ fn render_tool_schema(out: &mut PromptWriter<'_>, tool: &ChatTool) -> Result<()>
         strict: tool.strict,
     })?);
     Ok(())
+}
+
+/// The function object of a V4.1 tool declaration, as the encoder rewrites it:
+/// the qualified name in place of the name, no `namespace` key, and the
+/// namespace's description, if any, on a line before the tool's.
+fn v41_tool_declaration(tool: &ChatTool, definition: &Map<String, Value>) -> Map<String, Value> {
+    let mut declaration = definition.clone();
+    declaration.insert("name".to_owned(), Value::String(tool.name.clone()));
+    let namespace = declaration.shift_remove("namespace");
+    if let Some(Value::String(prefix)) = namespace.as_ref().and_then(|ns| ns.get("description"))
+        && !prefix.is_empty()
+    {
+        let description = declaration.get("description").and_then(Value::as_str).unwrap_or("");
+        let description = format!("{prefix}\n{description}");
+        declaration.insert("description".to_owned(), Value::String(description));
+    }
+    declaration
 }
 
 /// Return whether the tool's schema is loaded on demand by tool search.
@@ -603,7 +697,8 @@ fn write_updated_tool_schemas(
     message_index: usize,
 ) -> Result<()> {
     let messages = request.messages.as_slice();
-    let (block_start, block_end) = user_content_block_bounds(messages, message_index);
+    let (block_start, block_end) =
+        user_content_block_bounds(messages, message_index, DsDialect::V41);
     // A referenced tool is missing only when `tool_choice: none` excluded the
     // request-level tools from the prompt; it stays unlisted then.
     let tools = messages[block_start..block_end]
@@ -624,7 +719,7 @@ fn write_updated_tool_schemas(
         if index > 0 {
             out.control("\n");
         }
-        render_tool_schema(out, tool)?;
+        render_tool_schema(out, tool, DsDialect::V41)?;
     }
     Ok(())
 }
@@ -678,7 +773,7 @@ fn render_user_content_block(
     dialect: DsDialect,
     media_order: &mut Vec<MediaPartSource>,
 ) -> Result<()> {
-    let (block_start, block_end) = user_content_block_bounds(messages, message_index);
+    let (block_start, block_end) = user_content_block_bounds(messages, message_index, dialect);
     let mut sorted_tool_indices =
         sorted_tool_response_indices(messages, block_start, block_end, tool_call_order).into_iter();
 
@@ -688,7 +783,7 @@ fn render_user_content_block(
             out.control("\n\n");
         }
         match &messages[message_index] {
-            ChatMessage::User { content } => {
+            ChatMessage::User { content, .. } => {
                 write_chat_content(out, content, dialect, message_index, media_order)?;
             }
             ChatMessage::ToolResponse { .. } => {
@@ -707,19 +802,46 @@ fn render_user_content_block(
     Ok(())
 }
 
-/// Return the contiguous user-content block containing `actual_index`.
-fn user_content_block_bounds(messages: &[ChatMessage], actual_index: usize) -> (usize, usize) {
+/// Return the contiguous user-content block containing `actual_index`. In
+/// V4.1 a user message does not join a block that a user message with a task
+/// opened, as the encoder's `merge_tool_messages`.
+fn user_content_block_bounds(
+    messages: &[ChatMessage],
+    actual_index: usize,
+    dialect: DsDialect,
+) -> (usize, usize) {
+    let starts_block = |block_start: usize, index: usize| {
+        dialect == DsDialect::V41
+            && matches!(messages[index], ChatMessage::User { .. })
+            && message_task(&messages[block_start]).is_some()
+    };
     let mut block_start = actual_index;
     while block_start > 0 && is_user_content_entry(&messages[block_start - 1]) {
         block_start -= 1;
     }
+    for index in block_start + 1..=actual_index {
+        if starts_block(block_start, index) {
+            block_start = index;
+        }
+    }
 
     let mut block_end = actual_index + 1;
-    while block_end < messages.len() && is_user_content_entry(&messages[block_end]) {
+    while block_end < messages.len()
+        && is_user_content_entry(&messages[block_end])
+        && !starts_block(block_start, block_end)
+    {
         block_end += 1;
     }
 
     (block_start, block_end)
+}
+
+/// The task a user or assistant message asks the model to perform next.
+fn message_task(message: &ChatMessage) -> Option<&str> {
+    match message {
+        ChatMessage::User { task, .. } | ChatMessage::Assistant { task, .. } => task.as_deref(),
+        _ => None,
+    }
 }
 
 fn sorted_tool_response_indices(
@@ -771,6 +893,54 @@ fn write_assistant_transition(
     } else {
         out.control(THINKING_END_TOKEN);
     }
+}
+
+/// Append a V4.1 task's token after its turn, in place of the assistant
+/// transition; an action task opens the assistant turn before its token.
+fn write_task_transition(
+    out: &mut PromptWriter<'_>,
+    task: &str,
+    thinking_mode: ThinkingMode,
+) -> Result<()> {
+    let Some(&(_, task_token)) = TASK_SP_TOKENS.iter().find(|(name, _)| *name == task) else {
+        let tasks = TASK_SP_TOKENS.map(|(name, _)| name).join(", ");
+        bail_invalid_messages!("invalid message task {task:?}; valid tasks are: {tasks}");
+    };
+    if task_token == ACTION_SP_TOKEN {
+        out.control(ASSISTANT_SP_TOKEN);
+        out.control(match thinking_mode {
+            ThinkingMode::Thinking => THINKING_START_TOKEN,
+            ThinkingMode::Chat => THINKING_END_TOKEN,
+        });
+    }
+    out.control(task_token);
+    Ok(())
+}
+
+/// V4.1: state the schema a system or developer turn sets for the reply,
+/// after the turn's tools. As the encoder's `if response_format:`, a JSON
+/// value Python treats as false states none.
+fn write_response_format(
+    out: &mut PromptWriter<'_>,
+    response_format: Option<&Value>,
+    dialect: DsDialect,
+) -> Result<()> {
+    let Some(schema) = response_format.filter(|schema| match schema {
+        _ if dialect == DsDialect::V4 => false,
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(number) => number.as_f64() != Some(0.0),
+        Value::String(text) => !text.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::Object(fields) => !fields.is_empty(),
+    }) else {
+        return Ok(());
+    };
+    out.control(
+        "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n",
+    );
+    out.ordinary(&json_dumps(schema)?);
+    Ok(())
 }
 
 /// Render one assistant turn, including optional reasoning, DSML tool calls,
@@ -836,15 +1006,18 @@ fn encode_arguments_to_dsml(
     dialect: DsDialect,
 ) -> Result<()> {
     let parameter_tag = dialect.parameter_tag();
-    // Match deepseek-recipe's render_tool_arguments for both V4 and V4.1:
-    // https://github.com/deepseek-ai/deepseek-recipe/blob/8cadfede7063c896b944e7bae05daa3549ae97ea/deepseek-recipe-encoding/src/v4/mod.rs#L48-L58
-    let arguments = serde_json::from_str::<Map<String, Value>>(&tool_call.arguments)
-        .unwrap_or_else(|_| {
-            Map::from_iter([(
-                "arguments".to_owned(),
-                Value::String(tool_call.arguments.clone()),
-            )])
-        });
+    let arguments = match dialect {
+        // deepseek-recipe's render_tool_arguments:
+        // https://github.com/deepseek-ai/deepseek-recipe/blob/8cadfede7063c896b944e7bae05daa3549ae97ea/deepseek-recipe-encoding/src/v4/mod.rs#L48-L58
+        DsDialect::V4 => serde_json::from_str::<Map<String, Value>>(&tool_call.arguments).ok(),
+        DsDialect::V41 => decode_arguments_twice(&tool_call.arguments),
+    }
+    .unwrap_or_else(|| {
+        Map::from_iter([(
+            "arguments".to_owned(),
+            Value::String(tool_call.arguments.clone()),
+        )])
+    });
 
     let mut wrote_parameter = false;
     for (key, value) in &arguments {
@@ -871,6 +1044,24 @@ fn encode_arguments_to_dsml(
     }
 
     Ok(())
+}
+
+/// Decode tool-call arguments as the V4.1 encoder does: JSON text is parsed
+/// up to twice, so double-encoded arguments still render as parameters, and
+/// anything that is not an object then is `None`.
+fn decode_arguments_twice(arguments: &str) -> Option<Map<String, Value>> {
+    let mut value = Value::String(arguments.to_owned());
+    for _ in 0..2 {
+        let Value::String(text) = &value else { break };
+        let Ok(decoded) = serde_json::from_str(text) else {
+            break;
+        };
+        value = decoded;
+    }
+    match value {
+        Value::Object(arguments) => Some(arguments),
+        _ => None,
+    }
 }
 
 /// Write chat content directly into the destination buffer without flattening

@@ -23,7 +23,8 @@ use crate::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error, text_request_error};
 use crate::middleware::request_body_layer;
 use crate::render::{RenderContext, RenderState};
-use crate::routes::anthropic::{MessagesRequest, prepare_messages_request};
+use crate::routes::anthropic::convert::messages_chat_request;
+use crate::routes::anthropic::types::MessagesRequest;
 use crate::routes::health::HealthGenerateParams;
 use crate::routes::inference::generate::{
     GenerateRequest, GenerateSamplingParams, MmPayload, MultiModalFeatures,
@@ -281,63 +282,30 @@ fn resolve_mm_payload(mm_payload: Option<MmPayload>, return_mm_kwargs: Option<bo
     })
 }
 
-/// A Messages request plus the render options Python's Messages request also
-/// carries.
-#[derive(Deserialize)]
-pub(crate) struct MessagesRenderRequest {
-    #[serde(flatten, deserialize_with = "crate::utils::json::flattened")]
-    request: MessagesRequest,
-    mm_payload: Option<MmPayload>,
-    return_mm_kwargs: Option<bool>,
-}
-
 /// `/v1/messages/render` on both the render-only server and, with
-/// `--enable-scale-out`, the engine-backed server. The body is lowered by the
-/// `/v1/messages` route's own conversion, so the tokens are the ones that route
-/// prefills. Like Python, which renders the chat request that conversion
-/// produces, the request id has the chat prefix and a streamed request asks for
-/// usage.
+/// `--enable-scale-out`, the engine-backed server.
+///
+/// Like Python, the request is lowered as `/v1/messages` lowers it and then
+/// rendered as `/v1/chat/completions/render` renders, so the tokens match
+/// the server's exactly. Errors use the shared envelope, as in Python.
 pub(crate) async fn render_messages<S: RenderContext>(
     State(state): State<Arc<S>>,
     headers: HeaderMap,
-    Json(MessagesRenderRequest {
-        request,
-        mm_payload,
-        return_mm_kwargs,
-    }): Json<MessagesRenderRequest>,
+    Json(request): Json<MessagesRequest>,
 ) -> Result<Json<GenerateRequest>, ApiError> {
-    let model = request.model().to_string();
-    let lora_resolution = state.resolve_model(Some(&model)).await;
-    let request_context = resolve_request_context(&headers, "chatcmpl-", None)?;
-    let chat_request = prepare_messages_request(request, &lora_resolution, request_context)?;
+    request.validate()?;
+    // Under its Messages name, before lowering names it `max_completion_tokens`.
     validate_max_output_tokens(
         "max_tokens",
-        chat_request.sampling_params.max_tokens,
+        Some(u32::try_from(request.max_tokens).unwrap_or(u32::MAX)),
         state.text_processor().max_model_len(),
     )?;
-    let stream = chat_request.intermediate;
-    let render_start = Instant::now();
-    let text_request = state
-        .chat_processor()
-        .prepare_for_render(chat_request, NonZeroU32::MIN, state.text_processor())
-        .await
-        .map_err(|error| chat_request_error("failed to prepare render Messages request", error))?
-        .text_request;
-    let prepared = prepare_render_request(state.as_ref(), text_request)?;
-    // Python renders the chat request the Messages conversion produces.
-    state.observe_render_duration(RenderRequestType::Chat, render_start);
-    Ok(Json(lower_render_request(
-        prepared,
-        model,
-        None,
-        stream,
-        stream.then_some(StreamOptions {
-            include_usage: Some(true),
-            continuous_usage_stats: Some(true),
-        }),
-        None,
-        resolve_mm_payload(mm_payload, return_mm_kwargs),
-    )?))
+    let policy = state
+        .anthropic()
+        .resolve(state.as_ref(), request.prompt.thinking.as_ref())
+        .await;
+    let chat_body = messages_chat_request(request, policy)?;
+    render_chat(State(state), headers, Json(chat_body)).await
 }
 
 /// A Responses request plus the render options Python's Responses request also
@@ -376,8 +344,10 @@ pub(crate) async fn render_responses<S: RenderContext>(
     let model = requested_model.unwrap_or(lora_resolution.model_names.primary()).to_string();
     let request_context =
         resolve_request_context(&headers, "resp_", request.request_id.as_deref())?;
+    // Render is stateless: no store, and no previous response (rejected above).
     let chat_request =
-        prepare_responses_request(request, &lora_resolution, request_context)?.chat_request;
+        prepare_responses_request(request, &lora_resolution, request_context, false, None)?
+            .chat_request;
     validate_max_output_tokens(
         "max_output_tokens",
         chat_request.sampling_params.max_tokens,

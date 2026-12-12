@@ -3,7 +3,7 @@
 """Custom Sparse Attention Indexer layers."""
 
 import math
-from functools import partial
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING
 
 import torch
@@ -66,6 +66,16 @@ from vllm.utils.deep_gemm import (
     mqa_logits_mx_inputs,
     mqa_logits_use_mx_scales,
 )
+from vllm.utils.flashinfer import (
+    flashinfer_dsa_indexer_det_topk,
+    flashinfer_sm120_fp8_paged_mqa_logits,
+    flashinfer_sm120_paged_logits_stride,
+    flashinfer_sm120_paged_mqa_route_available,
+    sm120_fused_indexer_topk_enabled,
+    sm120_fused_indexer_topk_prefill_enabled,
+    sm120_fused_indexer_topk_roles,
+    sm120_indexer_logits_enabled,
+)
 from vllm.utils.import_utils import has_cutedsl
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.platform_utils import num_compute_units
@@ -79,6 +89,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.mla.indexer import (
     DeepSeekV32IndexerDecodeMetadata,
     DeepseekV32IndexerMetadata,
+    DeepseekV32IndexerPrefillChunkMetadata,
     dense_logits_rows,
 )
 from vllm.v1.attention.backends.mla.sparse_utils import SparseMLAPrefillRoute
@@ -519,6 +530,42 @@ def _varlen_decode_rows(
     )
 
 
+class _PaddedDecodeRows:
+    """Map between the flat decode rows and their `[B, width]` padded layout.
+
+    Padded slot `b * width + j` holds flat row `starts[b] + j` when
+    `j < decode_lens[b]`. Built on the device, without host syncs.
+    """
+
+    def __init__(
+        self, decode_lens: torch.Tensor, num_decode_tokens: int, width: int
+    ) -> None:
+        lens = decode_lens.long()
+        self.starts = torch.cumsum(lens, 0) - lens
+        offsets = torch.arange(width, device=lens.device)
+        self.source = (self.starts[:, None] + offsets).view(-1)
+        self.valid = (offsets < lens[:, None]).view(-1)
+        self.lens = lens
+        self.width = width
+        self.num_decode_tokens = num_decode_tokens
+
+    def pack(self, rows: torch.Tensor, fill: int = -1) -> torch.Tensor:
+        """`rows[:num_decode_tokens]` in the padded layout, `fill` in padding."""
+        source = self.source.clamp(max=max(self.num_decode_tokens - 1, 0))
+        return torch.where(self.valid[:, None], rows[source], fill)
+
+    def unpack_into(self, padded: torch.Tensor, rows: torch.Tensor) -> None:
+        """Write the padded layout's live slots to `rows[:num_decode_tokens]`."""
+        n = self.num_decode_tokens
+        requests = torch.repeat_interleave(
+            torch.arange(self.lens.numel(), device=self.lens.device),
+            self.lens,
+            output_size=n,
+        )
+        offsets = torch.arange(n, device=self.lens.device) - self.starts[requests]
+        rows[:n] = padded[requests * self.width + offsets]
+
+
 def _gather_workspace_shapes(
     total_seq_lens: int,
     head_dim: int,
@@ -573,6 +620,390 @@ def kv_cache_as_quant_view(
             stride=(page_bytes, fp4_bytes, fp4_bytes, 1),
         )
     return kv_cache.unsqueeze(-2)
+
+
+def _sm120_paged_logits_width(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    max_model_len: int,
+    indices: torch.Tensor | None,
+    logits_dtype: torch.dtype,
+    dcp_world_size: int,
+    use_fp4_cache: bool,
+) -> int | None:
+    """Logits row width for FlashInfer's SM120 paged MQA logits, else None.
+
+    Restates the plan's argument checks so an unsupported batch falls back to
+    DeepGEMM instead of raising mid-decode. None when the opt-in is off, which
+    keeps the default path untouched. The row width is capped at the KV the
+    block table can address -- smaller than `max_model_len` where the cache
+    stores compressed states -- and is what the compressed lengths index.
+    """
+    if not sm120_indexer_logits_enabled():
+        return None
+    if (
+        use_fp4_cache
+        or dcp_world_size != 1
+        or indices is not None
+        or logits_dtype != torch.float32
+        or q_scale is not None
+        or q.dtype != torch.float8_e4m3fn
+        or not q.is_contiguous()
+        or q.dim() != 4
+        or q.shape[3] != 128
+        or kv_cache.dtype != torch.uint8
+    ):
+        return None
+    batch, next_n, num_heads = (int(v) for v in q.shape[:3])
+    if (
+        kv_cache.dim() != 4
+        or kv_cache.shape[2] != 1
+        or kv_cache.shape[3] != 132
+        or kv_cache.stride(3) != 1
+    ):
+        return None
+    page_kv = int(kv_cache.shape[1])
+    if (
+        page_kv not in (64, 128)
+        or (page_kv > 1 and kv_cache.stride(1) != 132)
+        or kv_cache.stride(0) < page_kv * 132
+        or kv_cache.stride(0) % 16
+    ):
+        return None
+    rows = batch * next_n
+    if (
+        weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or tuple(weights.shape) != (rows, num_heads)
+    ):
+        return None
+    if (
+        seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or tuple(seq_lens.shape) != (batch, next_n)
+    ):
+        return None
+    if (
+        block_table.dtype != torch.int32
+        or block_table.dim() != 2
+        or int(block_table.shape[0]) != batch
+        or block_table.stride(1) != 1
+    ):
+        return None
+    max_context_len = min(max_model_len, int(block_table.shape[1]) * page_kv)
+    try:
+        stride = flashinfer_sm120_paged_logits_stride(max_context_len)
+        if rows * stride >= 2**31:
+            return None
+        if not _sm120_paged_logits_route(num_heads, page_kv, next_n, batch):
+            return None
+    except (RuntimeError, TypeError, ValueError):
+        return None
+    return max_context_len
+
+
+def _sm120_fused_indexer_topk_kwargs(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    kv_cache: torch.Tensor,
+    weights: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_table: torch.Tensor,
+    indices: torch.Tensor | None,
+    dcp_world_size: int,
+    use_fp4_cache: bool,
+    topk_tokens: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+    needs_padded_path: bool,
+) -> dict[str, torch.Tensor | int] | None:
+    """Keyword arguments for FlashInfer's SM120 fused DSA indexer top-k, else None.
+
+    Restates the kernel's contract so an unsupported batch falls back to the
+    logits + candidate + top-k chain instead of raising mid-decode. Takes the
+    same FP8 (132-byte) and MXFP4 (68-byte) indexer caches the chain does; the
+    MXFP4 form needs the packed Q and its int32 ue8m0 block scales.
+    """
+    if not sm120_fused_indexer_topk_enabled():
+        return None
+    if candidate_write:
+        role = "source"
+    elif candidate_blocks is not None:
+        role = "consumer"
+    else:
+        role = "plain"
+    if role not in sm120_fused_indexer_topk_roles():
+        return None
+    if (
+        dcp_world_size != 1
+        or indices is not None
+        or needs_padded_path
+        or q.dim() != 4
+        or not q.is_contiguous()
+        or kv_cache.dtype != torch.uint8
+        or not 1 <= topk_tokens <= 4096
+    ):
+        return None
+    batch, next_n, num_heads = (int(v) for v in q.shape[:3])
+    if num_heads not in (32, 64) or not 1 <= next_n <= 16:
+        return None
+    if use_fp4_cache:
+        if (
+            q.dtype not in (torch.uint8, torch.int8)
+            or q.shape[3] != 64
+            or q_scale is None
+            or q_scale.dtype != torch.int32
+            or q_scale.device != q.device
+            or not q_scale.is_contiguous()
+            or tuple(q_scale.shape) != (batch, next_n, num_heads)
+        ):
+            return None
+        head_width = 68
+    else:
+        if q.dtype != torch.float8_e4m3fn or q.shape[3] != 128 or q_scale is not None:
+            return None
+        head_width = 132
+    if (
+        kv_cache.dim() != 4
+        or kv_cache.shape[2] != 1
+        or kv_cache.shape[3] != head_width
+        or kv_cache.stride(3) != 1
+    ):
+        return None
+    page_kv = int(kv_cache.shape[1])
+    if (
+        page_kv not in (64, 128)
+        or (page_kv > 1 and kv_cache.stride(1) != head_width)
+        or kv_cache.stride(0) < page_kv * head_width
+        or kv_cache.stride(0) % 16
+        or kv_cache.data_ptr() % 16
+    ):
+        return None
+    rows = batch * next_n
+    if (
+        role != "source"
+        and rows > envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS
+    ):
+        return None
+    if (
+        weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or tuple(weights.shape) != (rows, num_heads)
+    ):
+        return None
+    if (
+        seq_lens.dtype != torch.int32
+        or not seq_lens.is_contiguous()
+        or tuple(seq_lens.shape) != (batch, next_n)
+    ):
+        return None
+    if (
+        block_table.dtype != torch.int32
+        or block_table.dim() != 2
+        or int(block_table.shape[0]) != batch
+        or block_table.stride(1) != 1
+    ):
+        return None
+    if candidate_blocks is not None:
+        if (
+            candidate_blocks.dtype != torch.int32
+            or candidate_blocks.dim() != 2
+            or candidate_blocks.device != q.device
+        ):
+            return None
+        if int(candidate_blocks.shape[0]) < rows:
+            return None
+        if candidate_write:
+            # The source layer writes the blocks back through `candidate_out`.
+            if candidate_block_size not in (8, 16):
+                return None
+            if candidate_blocks.shape[1] > 4096 or not candidate_blocks.is_contiguous():
+                return None
+        elif (
+            candidate_block_size < 8
+            or candidate_block_size & (candidate_block_size - 1)
+            or candidate_block_size > min(page_kv, 128)
+            or candidate_blocks.shape[1] * candidate_block_size > 16384
+        ):
+            return None
+    return {
+        "top_k": topk_tokens,
+        "candidate_block_size": candidate_block_size,
+    }
+
+
+# At this many keys the ragged fused kernel beats the dense path at every row
+# count; below it, short chunks (few rows) lose and stay dense.
+_SM120_FUSED_PREFILL_LONG_KEYS = 1 << 16
+
+
+def _sm120_prefill_candidate_kwargs(
+    q: torch.Tensor,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+    topk_tokens: int,
+) -> dict[str, torch.Tensor | int] | None:
+    """Candidate source/consumer kwargs for the ragged fused prefill, else None.
+
+    The ragged form scores unlisted blocks at -inf and returns unlisted keys
+    when a row lists fewer than `top_k` of them; the sparse MLA reads indices
+    only, so require the listed blocks to cover `top_k` keys.
+    """
+    if not envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES:
+        return None
+    if candidate_blocks is None or candidate_blocks.dtype != torch.int32:
+        return None
+    if (
+        candidate_blocks.dim() != 2
+        or not candidate_blocks.is_contiguous()
+        or candidate_blocks.device != q.device
+        or int(candidate_blocks.shape[0]) != int(q.shape[0])
+    ):
+        return None
+    blocks = int(candidate_blocks.shape[1])
+    if candidate_write:
+        if candidate_block_size not in (8, 16) or blocks > 4096:
+            return None
+        return {
+            "candidate_out": candidate_blocks,
+            "candidate_block_size": candidate_block_size,
+        }
+    if (
+        candidate_block_size < 8
+        or candidate_block_size & (candidate_block_size - 1)
+        or candidate_block_size > 128
+        or blocks * candidate_block_size > 16384
+        or blocks * candidate_block_size < topk_tokens
+    ):
+        return None
+    return {
+        "candidate_blocks": candidate_blocks,
+        "candidate_block_size": candidate_block_size,
+    }
+
+
+def _sm120_fused_indexer_topk_prefill_kwargs(
+    q: torch.Tensor,
+    q_scale: torch.Tensor | None,
+    k_quant: torch.Tensor,
+    k_scale: torch.Tensor,
+    weights: torch.Tensor,
+    chunk: DeepseekV32IndexerPrefillChunkMetadata,
+    topk_indices: torch.Tensor,
+    use_fp4_cache: bool,
+    topk_tokens: int,
+    candidate_blocks: torch.Tensor | None,
+    candidate_block_size: int,
+    candidate_write: bool,
+) -> dict[str, torch.Tensor | int] | None:
+    """Keyword arguments for the ragged SM120 fused indexer top-k, else None.
+
+    The plain prefill layers score flat queries against the gathered flat keys
+    with `cu_seqlens` and `q_causal_offsets`. The candidate source/consumer
+    stay dense unless
+    `VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES` is set.
+    """
+    if not sm120_fused_indexer_topk_prefill_enabled():
+        return None
+    has_candidates = candidate_blocks is not None or candidate_write
+    candidate_kwargs = (
+        _sm120_prefill_candidate_kwargs(
+            q, candidate_blocks, candidate_block_size, candidate_write, topk_tokens
+        )
+        if has_candidates
+        else None
+    )
+    if has_candidates and candidate_kwargs is None:
+        return None
+    if chunk.cu_seqlens_q is None or chunk.q_causal_offsets is None:
+        return None
+    # The candidate source's dense selection costs more than the fused kernel
+    # at every key count, so it skips the plain/consumer key and row floors.
+    if not candidate_write:
+        if (
+            chunk.max_seqlen_k
+            < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS
+        ):
+            return None
+        if (
+            chunk.max_seqlen_k < _SM120_FUSED_PREFILL_LONG_KEYS
+            and int(q.shape[0])
+            < envs.VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS
+        ):
+            return None
+    if (
+        not 1 <= topk_tokens <= 4096
+        or q.dim() != 3
+        or not q.is_contiguous()
+        or k_quant.dim() != 2
+        or not k_quant.is_contiguous()
+        or k_quant.device != q.device
+        or int(k_quant.shape[0]) != chunk.max_local_total_seq_lens
+        or weights.dtype != torch.float32
+        or not weights.is_contiguous()
+        or tuple(weights.shape) != (int(q.shape[0]), int(q.shape[1]))
+        or chunk.cu_seqlens_q.dtype != torch.int32
+        or chunk.q_causal_offsets.dtype != torch.int64
+        or not topk_indices.is_contiguous()
+    ):
+        return None
+    rows, num_heads, head_dim = (int(v) for v in q.shape)
+    if num_heads not in (32, 64):
+        return None
+    if use_fp4_cache:
+        if (
+            q.dtype not in (torch.uint8, torch.int8)
+            or head_dim != 64
+            or q_scale is None
+            or q_scale.dtype != torch.int32
+            or q_scale.device != q.device
+            or not q_scale.is_contiguous()
+            or tuple(q_scale.shape) != (rows, num_heads)
+            or k_quant.dtype not in (torch.uint8, torch.int8)
+            or int(k_quant.shape[1]) != 64
+            or k_scale.dtype != torch.uint8
+            or tuple(k_scale.shape) != (int(k_quant.shape[0]), 4)
+        ):
+            return None
+        key_scales = k_scale.view(torch.int32).squeeze(-1)
+    else:
+        if (
+            q.dtype != torch.float8_e4m3fn
+            or head_dim != 128
+            or q_scale is not None
+            or k_quant.dtype != torch.float8_e4m3fn
+            or int(k_quant.shape[1]) != 128
+            or k_scale.dtype != torch.float32
+            or tuple(k_scale.shape) != (int(k_quant.shape[0]), 1)
+        ):
+            return None
+        key_scales = k_scale.squeeze(-1)
+    kwargs: dict[str, torch.Tensor | int] = {
+        "top_k": topk_tokens,
+        "ratio": chunk.compress_ratio,
+        "q_causal_offsets": chunk.q_causal_offsets,
+        "k_scale": key_scales,
+        "q_scale": q_scale,
+    }
+    if candidate_kwargs is not None:
+        kwargs.update(candidate_kwargs)
+    return kwargs
+
+
+@lru_cache(maxsize=128)
+def _sm120_paged_logits_route(
+    num_heads: int, page_kv: int, next_n: int, batch: int
+) -> bool:
+    """Shipped SM120 routes are per geometry; the query is host-only."""
+    return bool(
+        flashinfer_sm120_paged_mqa_route_available(num_heads, page_kv, next_n, batch)
+    )
 
 
 def dcp_shardq_context(
@@ -959,6 +1390,38 @@ def sparse_attn_indexer(
             if chunk.local_total_seq_lens == 0 or q_slice.shape[0] == 0:
                 logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
                 topk_indices.fill_(-1)
+            elif (
+                prefill_fused_kwargs := _sm120_fused_indexer_topk_prefill_kwargs(
+                    q_slice,
+                    q_scale_slice,
+                    k_quant,
+                    k_scale,
+                    prefill_weights[row_start:row_end],
+                    chunk,
+                    topk_indices,
+                    use_fp4_cache,
+                    topk_tokens,
+                    (
+                        candidate_blocks[row_start:row_end]
+                        if candidate_blocks is not None
+                        else None
+                    ),
+                    candidate_block_size,
+                    candidate_write,
+                )
+            ) is not None:
+                flashinfer_dsa_indexer_det_topk(
+                    q_slice,
+                    k_quant,
+                    prefill_weights[row_start:row_end],
+                    chunk.cu_seqlens_q,
+                    chunk.cu_seq_lens,
+                    indices=topk_indices,
+                    return_scores=False,
+                    backend="sm120",
+                    **prefill_fused_kwargs,
+                )
+                logits = q_slice.new_empty((q_slice.shape[0], 0), dtype=torch.float32)
             elif fused_mqa_topk and fused_mqa_topk_chunk(
                 chunk.max_seqlen_k,
                 k_quant.shape[0],
@@ -1205,6 +1668,46 @@ def sparse_attn_indexer(
                         end,
                     )
                 return topk_indices_buffer
+        fused_kwargs = _sm120_fused_indexer_topk_kwargs(
+            padded_q_quant_cast,
+            padded_q_scale,
+            kv_cache,
+            weights[:num_padded_tokens],
+            seq_lens,
+            decode_metadata.block_table,
+            decode_metadata.indices,
+            dcp_world_size,
+            use_fp4_cache,
+            topk_tokens,
+            candidate_blocks,
+            candidate_block_size,
+            candidate_write,
+            needs_padded_path,
+        )
+        if fused_kwargs is not None:
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+            if candidate_blocks is not None:
+                decode_candidates = candidate_blocks[:num_padded_tokens]
+                if candidate_write:
+                    fused_kwargs["candidate_out"] = decode_candidates
+                else:
+                    fused_kwargs["candidate_blocks"] = decode_candidates
+            flashinfer_dsa_indexer_det_topk(
+                padded_q_quant_cast,
+                kv_cache,
+                weights[:num_padded_tokens],
+                None,
+                None,
+                # `top_k` and `candidate_block_size` come from `fused_kwargs`.
+                q_scale=padded_q_scale,
+                indices=topk_indices,
+                return_scores=False,
+                backend="sm120",
+                block_table=decode_metadata.block_table,
+                context_lens=seq_lens,
+                **fused_kwargs,
+            )
+            return topk_indices_buffer
         # With localized (DCP) seq_lens a row scores only this rank's KV
         # shard: size its logits by that, not by the whole model length.
         decode_width = max_model_len
@@ -1234,17 +1737,44 @@ def sparse_attn_indexer(
                 weights[:num_padded_tokens],
                 logits_dtype,
             )
-            logits = fp8_fp4_paged_mqa_logits(
-                (padded_q_quant_cast, padded_q_scale),
-                kv_cache,
-                decode_weights,
-                seq_lens,
-                decode_metadata.block_table,
-                decode_metadata.schedule_metadata,
-                max_model_len=decode_width,
-                logits_dtype=logits_dtype,
-                indices=decode_metadata.indices,
-            )
+            sm120_width = None
+            if decode_metadata.flashinfer_schedule_metadata is not None:
+                sm120_width = _sm120_paged_logits_width(
+                    padded_q_quant_cast,
+                    padded_q_scale,
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    max_model_len,
+                    decode_metadata.indices,
+                    logits_dtype,
+                    dcp_world_size,
+                    use_fp4_cache,
+                )
+            if sm120_width is not None:
+                logits = flashinfer_sm120_fp8_paged_mqa_logits(
+                    padded_q_quant_cast,
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.flashinfer_schedule_metadata,
+                    sm120_width,
+                    page_kv=kv_cache.shape[1],
+                )
+            else:
+                logits = fp8_fp4_paged_mqa_logits(
+                    (padded_q_quant_cast, padded_q_scale),
+                    kv_cache,
+                    decode_weights,
+                    seq_lens,
+                    decode_metadata.block_table,
+                    decode_metadata.schedule_metadata,
+                    max_model_len=decode_width,
+                    logits_dtype=logits_dtype,
+                    indices=decode_metadata.indices,
+                )
             # Keeping bf16 halves top-k/candidate reads. SM100 decode is varlen:
             # one context length per row.
             if dcp_world_size != 1 or not get_indexer_topk(
@@ -1252,6 +1782,14 @@ def sparse_attn_indexer(
             ).takes_bf16_logits(logits, topk_tokens, logits.shape[0]):
                 logits = as_fp32_logits(logits, seq_lens.view(-1))
         num_rows = logits.shape[0]
+        # A padded batch has more rows than decode tokens, and the shared
+        # buffers' rows past num_decode_tokens hold this step's prefills,
+        # which ran first: the padded rows live in scratch instead.
+        padded_rows = (
+            _PaddedDecodeRows(decode_lens, num_decode_tokens, next_n)
+            if needs_padded_path
+            else None
+        )
         if candidate_blocks is not None:
             # Two-level selection (v4.1) on the decode logits; columns are
             # request-local compressed positions. seq_lens is (B, next_n)
@@ -1261,6 +1799,14 @@ def sparse_attn_indexer(
             row_repeat = next_n if vis.numel() != num_rows else 1
             vis = vis[:num_rows]
             decode_candidates = candidate_blocks[:num_rows]
+            if padded_rows is not None:
+                # The buffer keeps flat rows, as the prefill and candidate
+                # indexer paths read them.
+                decode_candidates = (
+                    candidate_blocks.new_empty((num_rows, candidate_blocks.shape[1]))
+                    if candidate_write
+                    else padded_rows.pack(candidate_blocks)
+                )
             if candidate_write:
                 _select_candidate_blocks(
                     logits,
@@ -1285,7 +1831,15 @@ def sparse_attn_indexer(
                     candidate_block_size,
                     row_repeat,
                 )
-        topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+            if padded_rows is not None and candidate_write:
+                padded_rows.unpack_into(decode_candidates, candidate_blocks)
+        if padded_rows is None:
+            topk_indices = topk_indices_buffer[:num_padded_tokens, :topk_tokens]
+        else:
+            # Same row stride as the buffer: some top-k kernels require it.
+            topk_indices = topk_indices_buffer.new_empty(
+                (num_padded_tokens, topk_indices_buffer.shape[1])
+            )[:, :topk_tokens]
 
         # The backend comes from the layer (config is only readable at model
         # construction); dispatchers are cached per backend.

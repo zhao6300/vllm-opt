@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from vllm.multimodal.utils import strip_covered_mm_data
 from vllm.utils.gc_utils import untrack_long_lists
+from vllm.v1.core.sched.compute_fairness import ComputeServiceClass
 from vllm.v1.metrics.iteration_workload import ScheduledWorkload
 
 if TYPE_CHECKING:
@@ -183,6 +184,13 @@ class CachedRequestData:
     def num_reqs(self) -> int:
         return len(self.req_ids)
 
+    @property
+    def resumed_req_ids(self) -> set[str]:
+        """Always empty: a resumed request is re-sent in full in
+        `scheduled_new_reqs`. Kept for external KV connectors (e.g. LMCache's
+        `LMCacheMPConnector`) that still read it."""
+        return set()
+
     @cached_property
     def _req_id_to_num_output_tokens(self) -> dict[str, int]:
         """Cache mapping of req_id to num_output_tokens for O(1) lookup.
@@ -300,6 +308,15 @@ class SchedulerOutput:
     # Optional scheduling-time snapshot, before worker-side token adjustments.
     iteration_details: IterationDetails | None = None
 
+    # Prefill tokens in this step: the part of the scheduled tokens that is not
+    # decode. Read when the step's output arrives.
+    num_prefill_tokens: int = 0
+    # Attention work of this step's prefill chunks, `sum(q * (context + q / 2))`,
+    # and the step's id on its DP group (equal on every rank), for the online
+    # fit of the prefill cost model. -1 outside a DP group.
+    prefill_attn_work: float = 0.0
+    dp_step: int = -1
+
     # Request IDs that are preempted in this step.
     # Only used for v2 model runner.
     preempted_req_ids: set[str] | None = None
@@ -363,6 +380,14 @@ class SchedulerOutput:
     # (non-final prefill chunks, or requests sure to reach max_tokens), so the
     # drafter can skip proposing them.
     skip_drafts: bool = False
+
+    # Explicit model-execution class used by adaptive compute fairness.
+    # None identifies a transfer-only or otherwise empty model step.
+    compute_service_class: ComputeServiceClass | None = None
+    # Whether the engine core should time this step's execution.
+    compute_timing_enabled: bool = False
+    compute_contention: bool = False
+    compute_service_tokens: int = 0
 
     # Publish these events once this step's worker output is processed, even
     # when the step schedules no tokens but frees encoder cache entries.

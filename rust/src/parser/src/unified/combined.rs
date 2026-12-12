@@ -7,7 +7,7 @@ use vllm_tokenizer::DecodedText;
 
 use super::{Result, UnifiedParser, UnifiedParserOutput};
 use crate::output_grammar::{self, BuiltOutputGrammar, OutputGrammarContext, ToolStrictLevel};
-use crate::reasoning::ReasoningParser;
+use crate::reasoning::{ReasoningDelta, ReasoningParser};
 use crate::tool::{ToolParser, ToolParserOutput};
 
 /// Unified parser that composes existing reasoning and tool parsers.
@@ -57,6 +57,27 @@ impl CombinedParser {
         let mut unified = UnifiedParserOutput::default();
         unified.append_tool_output(output);
         Ok(unified)
+    }
+
+    /// Flush the reasoning parser with `finish`, then the tool parser.
+    fn finish_with(
+        &mut self,
+        finish: impl FnOnce(&mut dyn ReasoningParser) -> crate::reasoning::Result<ReasoningDelta>,
+    ) -> Result<UnifiedParserOutput> {
+        let mut output = UnifiedParserOutput::default();
+        if let Some(reasoning) = self.reasoning.as_mut() {
+            let reasoning_delta = finish(reasoning.as_mut())?;
+            if let Some(reasoning) = reasoning_delta.reasoning {
+                output.push_reasoning(reasoning);
+            }
+            if let Some(content) = reasoning_delta.content
+                && !content.text.is_empty()
+            {
+                self.parse_tool(content, &mut output)?;
+            }
+        }
+        output.append(self.flush_tool()?);
+        Ok(output)
     }
 }
 
@@ -142,20 +163,11 @@ impl UnifiedParser for CombinedParser {
     }
 
     fn finish(&mut self) -> Result<UnifiedParserOutput> {
-        let mut output = UnifiedParserOutput::default();
-        if let Some(reasoning) = self.reasoning.as_mut() {
-            let reasoning_delta = reasoning.finish()?;
-            if let Some(reasoning) = reasoning_delta.reasoning {
-                output.push_reasoning(reasoning);
-            }
-            if let Some(content) = reasoning_delta.content
-                && !content.text.is_empty()
-            {
-                self.parse_tool(content, &mut output)?;
-            }
-        }
-        output.append(self.flush_tool()?);
-        Ok(output)
+        self.finish_with(|reasoning| reasoning.finish())
+    }
+
+    fn finish_truncated(&mut self) -> Result<UnifiedParserOutput> {
+        self.finish_with(|reasoning| reasoning.finish_truncated())
     }
 
     fn reset(&mut self) -> String {
@@ -212,6 +224,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }]
     }
 
@@ -1023,5 +1036,74 @@ mod tests {
         let composed = parser.build_output_grammar(&ctx).unwrap().unwrap();
         assert_eq!(composed.coverage, GrammarCoverage::FinalOutputOnly);
         assert!(matches!(composed.format, Format::Or(_)));
+    }
+
+    /// DeepSeek V4.1 may write its tool call before closing `</think>`. The
+    /// block streams as reasoning; when the model ends the output with
+    /// reasoning open, it is also parsed as the call, text after it included,
+    /// and a stream the engine cut off has no call.
+    #[test]
+    fn deepseek_v41_recovers_a_call_written_before_think_end() {
+        use crate::reasoning::DeepSeekV41ReasoningParser;
+        use crate::tool::DeepSeekV41ToolParser;
+
+        let chunks = [
+            "plan\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+            "<｜DSML｜ parameter name=\"location\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>\nafter",
+        ];
+        for truncated in [false, true] {
+            let tokenizer: DynTokenizer = Arc::new(tokenizer());
+            let mut parser = CombinedParser::new(
+                Some(
+                    DeepSeekV41ReasoningParser::create(ReasoningParserContext {
+                        tokenizer: tokenizer.clone(),
+                    })
+                    .unwrap(),
+                ),
+                Some(
+                    DeepSeekV41ToolParser::create(ToolParserContext {
+                        tools: &test_tools(),
+                        tokenizer: tokenizer.clone(),
+                    })
+                    .unwrap(),
+                ),
+            );
+            parser.initialize(&[256]).unwrap();
+            let mut output = UnifiedParserOutput::default();
+            for chunk in decode_chunks(tokenizer.as_ref(), &chunks) {
+                parser.parse_into(chunk, &mut output).unwrap();
+            }
+            output.append(if truncated {
+                parser.finish_truncated().unwrap()
+            } else {
+                parser.finish().unwrap()
+            });
+
+            let reasoning: String = output
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    UnifiedParserEvent::Reasoning(text) => Some(text.text.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasoning, chunks.concat(), "truncated: {truncated}");
+            let calls: Vec<_> = output
+                .events
+                .iter()
+                .filter_map(|event| match event {
+                    UnifiedParserEvent::ToolCall(call) => Some(call),
+                    _ => None,
+                })
+                .collect();
+            if truncated {
+                assert!(calls.is_empty());
+            } else {
+                assert_eq!(calls[0].name.as_deref(), Some("get_weather"));
+                let arguments: String = calls.iter().map(|call| call.arguments.as_str()).collect();
+                assert_eq!(arguments, r#"{"location": "Paris"}"#);
+            }
+        }
     }
 }

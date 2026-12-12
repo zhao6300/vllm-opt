@@ -32,7 +32,7 @@ impl InklingChatRenderer {
         let mut messages = request.messages.as_slice();
         let mut assistant_prefix = None;
         if request.chat_options.continue_final_message()
-            && let Some((ChatMessage::Assistant { content }, rest)) = messages.split_last()
+            && let Some((ChatMessage::Assistant { content, .. }, rest)) = messages.split_last()
             && let [AssistantContentBlock::Text { text }] = content.as_slice()
         {
             assistant_prefix = Some(text.as_str());
@@ -50,7 +50,9 @@ impl InklingChatRenderer {
                 tool_choice_instruction(request.tool_choice(), request.parallel_tool_calls())
         {
             match messages.first() {
-                Some(ChatMessage::System { content } | ChatMessage::Developer { content, .. }) => {
+                Some(
+                    ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. },
+                ) => {
                     first_system_content = Some(with_appended_text(content, &instruction));
                 }
                 _ => {
@@ -70,7 +72,7 @@ impl InklingChatRenderer {
             }
 
             match message {
-                ChatMessage::System { content } | ChatMessage::Developer { content, .. } => {
+                ChatMessage::System { content, .. } | ChatMessage::Developer { content, .. } => {
                     let content = match &first_system_content {
                         Some(first) if index == 0 => first,
                         _ => content,
@@ -82,7 +84,7 @@ impl InklingChatRenderer {
                         content,
                     )?;
                 }
-                ChatMessage::User { content } => {
+                ChatMessage::User { content, .. } => {
                     self.write_inkling2_content(
                         &mut out,
                         self.special.message_user,
@@ -90,7 +92,7 @@ impl InklingChatRenderer {
                         content,
                     )?;
                 }
-                ChatMessage::Assistant { content } => {
+                ChatMessage::Assistant { content, .. } => {
                     self.write_inkling2_assistant(&mut out, content, &mut tool_call_id_to_name)?;
                 }
                 ChatMessage::ToolResponse {

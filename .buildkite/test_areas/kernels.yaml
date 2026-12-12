@@ -153,9 +153,12 @@ steps:
   - vllm/v1/attention/backends/mla/indexer.py
   - tests/model_executor/layers/test_mla_short_prefill_indexer.py
   - tests/models/deepseek_v41/nvidia/test_candidate_indexer.py
+  - vllm/models/deepseek_v41/nvidia/ops/chunked_all_reduce.py
+  - tests/models/deepseek_v41/nvidia/test_chunked_all_reduce.py
   working_dir: "/vllm-workspace/"
   commands:
     - pytest -v -s tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
+    - pytest -v -s tests/models/deepseek_v41/nvidia/test_chunked_all_reduce.py
     - pytest -v -s tests/kernels/test_top_k_per_row.py
     - >-
       pytest -v -s

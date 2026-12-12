@@ -24,6 +24,7 @@ from vllm.triton_utils import tl, triton
 from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.import_utils import has_cutedsl
 
+from .b12x_mhc import b12x_mhc_shifted_post_pre
 from .mega_mhc import (
     can_use_mega_mhc,
     mhc_shifted_post_pre_deep_gemm,
@@ -848,6 +849,28 @@ def mhc_shifted_post_pre(
         if outputs is None:
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
         return *outputs, x.new_empty(0, x.shape[1])
+
+    # SM12x opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_MHC); None falls back.
+    b12x_outputs = b12x_mhc_shifted_post_pre(
+        x,
+        residual,
+        post_layer_mix,
+        comb_res_mix,
+        fn,
+        hc_scale,
+        hc_base,
+        rms_eps,
+        hc_pre_eps,
+        hc_sinkhorn_eps,
+        hc_post_mult_value,
+        sinkhorn_repeat,
+        pre_mix,
+        norm_weight,
+        norm_eps,
+        capture_aux,
+    )
+    if b12x_outputs is not None:
+        return b12x_outputs
 
     return mhc_fused_post_pre_delayed_tilelang(
         x,

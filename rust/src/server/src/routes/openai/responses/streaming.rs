@@ -13,16 +13,20 @@
 use std::sync::Arc;
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 use vllm_chat::{
     AssistantBlockKind, AssistantContentBlock, AssistantToolCall, ChatEvent, FinishReason,
 };
+use vllm_text::DecodedLogprobs;
 
+use crate::routes::openai::utils::logprobs::position_to_chat_logprobs_content;
+
+use super::custom::{InputPrefixDecoder, decode_input};
 use super::tools::{ResponsesToolNames, ToolIdentity};
 use super::types::{
-    AssistantRole, ResponseItemStatus, ResponseOutputContentPart, ResponseOutputItem,
-    ResponsesResponse, TextPart,
+    AssistantRole, RawMessageAndToken, RawMessageType, ResponseItemStatus,
+    ResponseOutputContentPart, ResponseOutputItem, ResponsesResponse, TextPart,
 };
 
 /// One Responses API SSE event payload.
@@ -73,7 +77,7 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         delta: String,
-        /// TODO: populated when output logprobs are implemented.
+        /// Logprobs of this delta's tokens, without `bytes`.
         logprobs: Vec<Value>,
     },
     OutputTextDone {
@@ -81,7 +85,7 @@ pub(crate) enum ResponseStreamEvent {
         output_index: u32,
         content_index: u32,
         text: String,
-        /// TODO: populated when output logprobs are implemented.
+        /// Always empty, like Python.
         logprobs: Vec<Value>,
     },
     ReasoningTextDelta {
@@ -107,6 +111,16 @@ pub(crate) enum ResponseStreamEvent {
         name: String,
         arguments: String,
     },
+    CustomToolCallInputDelta {
+        item_id: String,
+        output_index: u32,
+        delta: String,
+    },
+    CustomToolCallInputDone {
+        item_id: String,
+        output_index: u32,
+        input: String,
+    },
 }
 
 impl ResponseStreamEvent {
@@ -128,6 +142,8 @@ impl ResponseStreamEvent {
             Self::ReasoningTextDone { .. } => "response.reasoning_text.done",
             Self::FunctionCallArgumentsDelta { .. } => "response.function_call_arguments.delta",
             Self::FunctionCallArgumentsDone { .. } => "response.function_call_arguments.done",
+            Self::CustomToolCallInputDelta { .. } => "response.custom_tool_call_input.delta",
+            Self::CustomToolCallInputDone { .. } => "response.custom_tool_call_input.done",
         }
     }
 }
@@ -163,6 +179,57 @@ pub(crate) enum ResponseStreamPart {
     Reasoning(TextPart),
 }
 
+/// A logprob as carried by `response.output_text.delta`: unlike the output
+/// item's, it has no `bytes` (OpenAI's `ResponseTextDeltaEvent.Logprob`).
+fn stream_logprob(logprob: &Value) -> Value {
+    let top = logprob["top_logprobs"].as_array().map(|top| {
+        top.iter()
+            .map(|entry| json!({"token": entry["token"], "logprob": entry["logprob"]}))
+            .collect::<Vec<_>>()
+    });
+    json!({
+        "token": logprob["token"],
+        "logprob": logprob["logprob"],
+        "top_logprobs": top.unwrap_or_default(),
+    })
+}
+
+fn extend_part_logprobs(part: &mut ResponseOutputContentPart, extra: &[Value]) {
+    if let ResponseOutputContentPart::OutputText { logprobs, .. } = part {
+        logprobs.get_or_insert_with(Vec::new).extend_from_slice(extra);
+    }
+}
+
+fn extend_message_logprobs(item: &mut ResponseOutputItem, item_id: &str, extra: &[Value]) {
+    if let ResponseOutputItem::Message { id, content, .. } = item
+        && id == item_id
+        && let Some(part) = content.first_mut()
+    {
+        extend_part_logprobs(part, extra);
+    }
+}
+
+/// Delta event moving the streamed custom tool input to `payload`, if it
+/// changed. An input that does not extend what was streamed cannot be
+/// retracted, so it is resent in full, as Python does.
+fn custom_input_delta(
+    item_id: &str,
+    output_index: u32,
+    streamed: &mut String,
+    payload: &str,
+) -> Vec<ResponseStreamEvent> {
+    if payload == streamed {
+        return vec![];
+    }
+    let delta = payload.strip_prefix(streamed.as_str()).unwrap_or(payload).to_string();
+    *streamed = payload.to_string();
+    vec![ResponseStreamEvent::CustomToolCallInputDelta {
+        item_id: item_id.to_string(),
+        output_index,
+        delta,
+    }]
+}
+
 /// State machine that maps one `vllm-chat` event stream onto Responses API
 /// SSE events.
 ///
@@ -184,6 +251,22 @@ pub(crate) struct OutputItemStreamer {
     /// event: its status is unknown until another item starts or generation
     /// ends.
     last_item_done_pending: bool,
+    /// Top-logprobs count when output logprobs are requested.
+    top_logprobs: Option<i32>,
+    /// Events of the current decoded update, held until its
+    /// `LogprobsDelta` arrives (chat emits it after the update's blocks) so
+    /// the logprobs go on the update's text delta. Only used with logprobs.
+    held: Vec<ResponseStreamEvent>,
+    /// Captures the raw prompt and output tokens for `enable_response_messages`.
+    raw: Option<RawCapture>,
+}
+
+/// Prompt and output tokens of one request, for `enable_response_messages`.
+struct RawCapture {
+    tokenizer: vllm_text::tokenizer::DynTokenizer,
+    skip_special_tokens: bool,
+    prompt_tokens: Vec<u32>,
+    output_tokens: Vec<u32>,
 }
 
 /// The currently streamed assistant output item.
@@ -195,6 +278,8 @@ enum OpenItem {
     Message {
         item_id: String,
         text: String,
+        /// Logprobs of the text so far, with `bytes`.
+        logprobs: Vec<Value>,
     },
     FunctionCall {
         item_id: String,
@@ -203,11 +288,28 @@ enum OpenItem {
         called_name: String,
         arguments: String,
     },
+    /// A `custom` tool call. `arguments` are the shim function arguments;
+    /// `payload` is the part of the free-form input already streamed.
+    CustomToolCall {
+        item_id: String,
+        call_id: String,
+        name: String,
+        arguments: String,
+        payload: String,
+        decoder: InputPrefixDecoder,
+    },
 }
 
 impl OutputItemStreamer {
-    pub(crate) fn new(include_reasoning: bool, tool_names: ResponsesToolNames) -> Self {
+    pub(crate) fn new(
+        include_reasoning: bool,
+        tool_names: ResponsesToolNames,
+        top_logprobs: Option<i32>,
+    ) -> Self {
         Self {
+            top_logprobs,
+            held: Vec::new(),
+            raw: None,
             current: None,
             include_reasoning,
             tool_names,
@@ -216,8 +318,134 @@ impl OutputItemStreamer {
         }
     }
 
+    /// Capture the raw prompt and output tokens, as Python's
+    /// `enable_response_messages` does.
+    pub(crate) fn with_raw_messages(
+        mut self,
+        tokenizer: vllm_text::tokenizer::DynTokenizer,
+        skip_special_tokens: bool,
+    ) -> Self {
+        self.raw = Some(RawCapture {
+            tokenizer,
+            skip_special_tokens,
+            prompt_tokens: Vec::new(),
+            output_tokens: Vec::new(),
+        });
+        self
+    }
+
+    /// The `input_messages` and `output_messages` of the response, when
+    /// requested. Like Python's `SimpleContext`, the prompt is one message
+    /// and the output is one message (none when nothing was generated).
+    /// `message` is the tokens decoded here: the prompt keeps special
+    /// tokens and the output follows `skip_special_tokens`.
+    pub(crate) fn take_raw_messages(
+        &mut self,
+    ) -> Option<(Vec<RawMessageAndToken>, Vec<RawMessageAndToken>)> {
+        let raw = self.raw.take()?;
+        let message = |tokens: Vec<u32>, skip: bool| RawMessageAndToken {
+            message: raw.tokenizer.decode(&tokens, skip).unwrap_or_default(),
+            tokens,
+            kind: RawMessageType::RawMessageTokens,
+        };
+        let output = if raw.output_tokens.is_empty() {
+            vec![]
+        } else {
+            vec![message(raw.output_tokens.clone(), raw.skip_special_tokens)]
+        };
+        Some((vec![message(raw.prompt_tokens.clone(), false)], output))
+    }
+
     /// Process one chat event, returning the SSE events to emit.
     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
+        let events = self.on_event_inner(event);
+        if self.top_logprobs.is_none() {
+            return events;
+        }
+        self.held.extend(events);
+        match event {
+            ChatEvent::LogprobsDelta {
+                logprobs: Some(logprobs),
+                ..
+            } => {
+                self.attach_logprobs(logprobs);
+                std::mem::take(&mut self.held)
+            }
+            ChatEvent::LogprobsDelta { .. } => std::mem::take(&mut self.held),
+            _ => vec![],
+        }
+    }
+
+    /// Put the logprobs of one decoded update on the text delta it produced,
+    /// and on the message item that text belongs to.
+    fn attach_logprobs(&mut self, logprobs: &DecodedLogprobs) {
+        let top_logprobs = self.top_logprobs.unwrap_or(0);
+        let full: Vec<Value> = logprobs
+            .positions
+            .iter()
+            .filter_map(|position| {
+                position_to_chat_logprobs_content(position, top_logprobs, false).ok()
+            })
+            .filter_map(|content| serde_json::to_value(content).ok())
+            .collect();
+        if full.is_empty() {
+            return;
+        }
+        let Some(item_id) = self.held.iter_mut().find_map(|event| match event {
+            ResponseStreamEvent::OutputTextDelta {
+                item_id,
+                logprobs: delta_logprobs,
+                ..
+            } => {
+                *delta_logprobs = full.iter().map(stream_logprob).collect();
+                Some(item_id.clone())
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+
+        // The message may have been closed within the same update.
+        if let Some(OpenItem::Message {
+            item_id: open_id,
+            logprobs,
+            ..
+        }) = self.current.as_mut()
+            && *open_id == item_id
+        {
+            logprobs.extend(full);
+            return;
+        }
+        for item in self.completed_items.iter_mut() {
+            extend_message_logprobs(item, &item_id, &full);
+        }
+        for event in &mut self.held {
+            match event {
+                ResponseStreamEvent::OutputItemDone { item, .. } => {
+                    extend_message_logprobs(item, &item_id, &full);
+                }
+                ResponseStreamEvent::ContentPartDone {
+                    item_id: part_item,
+                    part: ResponseStreamPart::Output(part),
+                    ..
+                } if *part_item == item_id => extend_part_logprobs(part, &full),
+                _ => {}
+            }
+        }
+    }
+
+    fn on_event_inner(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
+        if let Some(raw) = self.raw.as_mut() {
+            match event {
+                ChatEvent::Start {
+                    prompt_token_ids, ..
+                } => raw.prompt_tokens = prompt_token_ids.to_vec(),
+                ChatEvent::LogprobsDelta { token_ids, .. } => {
+                    raw.output_tokens.extend_from_slice(token_ids);
+                }
+                _ => {}
+            }
+        }
         let mut events = match event {
             ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. } => {
                 vec![]
@@ -254,12 +482,19 @@ impl OutputItemStreamer {
             },
             ChatEvent::ToolCallStart { id, name, .. } => {
                 let mut events = self.close_current(None);
-                events.push(self.open_function_call(id, name));
+                events.push(if self.tool_names.is_custom(name) {
+                    self.open_custom_tool_call(id, name)
+                } else {
+                    self.open_function_call(id, name)
+                });
                 events
             }
             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
                 if delta.is_empty() {
                     return vec![];
+                }
+                if matches!(self.current, Some(OpenItem::CustomToolCall { .. })) {
+                    return self.custom_tool_call_delta(delta);
                 }
                 vec![self.function_call_delta(delta.clone())]
             }
@@ -287,7 +522,8 @@ impl OutputItemStreamer {
         finish_reason: Option<&FinishReason>,
     ) -> Vec<ResponseStreamEvent> {
         let interrupted = self.current.is_some();
-        let mut events = self.close_current(None);
+        let mut events = std::mem::take(&mut self.held);
+        events.extend(self.close_current(None));
         let cut = match finish_reason {
             Some(FinishReason::Length) => true,
             Some(_) => false,
@@ -364,6 +600,7 @@ impl OutputItemStreamer {
         self.current = Some(OpenItem::Message {
             item_id: item_id.clone(),
             text: String::new(),
+            logprobs: Vec::new(),
         });
         vec![
             ResponseStreamEvent::OutputItemAdded { output_index, item },
@@ -402,6 +639,45 @@ impl OutputItemStreamer {
         ResponseStreamEvent::OutputItemAdded { output_index, item }
     }
 
+    fn open_custom_tool_call(&mut self, id: &str, name: &str) -> ResponseStreamEvent {
+        let item_id = format!("ctc_{}", Uuid::new_v4().simple());
+        let output_index = self.output_index();
+        self.current = Some(OpenItem::CustomToolCall {
+            item_id: item_id.clone(),
+            call_id: id.to_string(),
+            name: name.to_string(),
+            arguments: String::new(),
+            payload: String::new(),
+            decoder: InputPrefixDecoder::default(),
+        });
+        let item = ResponseOutputItem::CustomToolCall {
+            id: item_id,
+            call_id: id.to_string(),
+            name: name.to_string(),
+            input: String::new(),
+        };
+        ResponseStreamEvent::OutputItemAdded { output_index, item }
+    }
+
+    fn custom_tool_call_delta(&mut self, delta: &str) -> Vec<ResponseStreamEvent> {
+        let output_index = self.output_index();
+        let Some(OpenItem::CustomToolCall {
+            item_id,
+            arguments,
+            payload,
+            decoder,
+            ..
+        }) = self.current.as_mut()
+        else {
+            unreachable!("custom tool call delta requires an open custom tool call item");
+        };
+        arguments.push_str(delta);
+        match decoder.advance(arguments) {
+            Some(decoded) => custom_input_delta(item_id, output_index, payload, decoded),
+            None => vec![],
+        }
+    }
+
     fn reasoning_delta(&mut self, delta: String) -> ResponseStreamEvent {
         let Some(OpenItem::Reasoning { item_id, text }) = self.current.as_mut() else {
             unreachable!("reasoning delta requires an open reasoning item");
@@ -416,7 +692,7 @@ impl OutputItemStreamer {
     }
 
     fn text_delta(&mut self, delta: String) -> ResponseStreamEvent {
-        let Some(OpenItem::Message { item_id, text }) = self.current.as_mut() else {
+        let Some(OpenItem::Message { item_id, text, .. }) = self.current.as_mut() else {
             unreachable!("text delta requires an open message item");
         };
         text.push_str(&delta);
@@ -457,6 +733,33 @@ impl OutputItemStreamer {
         };
         let output_index = self.output_index();
         let (events, item) = match open {
+            OpenItem::CustomToolCall {
+                item_id,
+                call_id,
+                name,
+                arguments,
+                mut payload,
+                ..
+            } => {
+                let (call_id, name, arguments) = match final_call {
+                    Some(call) => (call.id.clone(), call.name.clone(), call.arguments.clone()),
+                    None => (call_id, name, arguments),
+                };
+                let input = decode_input(&arguments);
+                let mut events = custom_input_delta(&item_id, output_index, &mut payload, &input);
+                events.push(ResponseStreamEvent::CustomToolCallInputDone {
+                    item_id: item_id.clone(),
+                    output_index,
+                    input: input.clone(),
+                });
+                let item = ResponseOutputItem::CustomToolCall {
+                    id: item_id,
+                    call_id,
+                    name,
+                    input,
+                };
+                (events, item)
+            }
             OpenItem::Reasoning { item_id, text } => {
                 let part = TextPart::reasoning_text(text.clone());
                 let item = ResponseOutputItem::Reasoning {
@@ -483,11 +786,15 @@ impl OutputItemStreamer {
                     item,
                 )
             }
-            OpenItem::Message { item_id, text } => {
+            OpenItem::Message {
+                item_id,
+                text,
+                logprobs,
+            } => {
                 let part = ResponseOutputContentPart::OutputText {
                     text: text.clone(),
                     annotations: vec![],
-                    logprobs: None,
+                    logprobs: (!logprobs.is_empty()).then_some(logprobs),
                 };
                 let item = ResponseOutputItem::Message {
                     id: item_id.clone(),
@@ -596,7 +903,7 @@ mod tests {
 
     #[test]
     fn empty_function_call_emits_arguments_done() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default(), None);
         streamer.on_event(&ChatEvent::ToolCallStart {
             index: 0,
             id: "call_1".to_string(),
@@ -671,7 +978,7 @@ mod tests {
 
         let mut lines = Vec::new();
         for (name, events, finish_reason) in cases {
-            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+            let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default(), None);
             let mut stream_events = Vec::new();
             for event in events {
                 stream_events.extend(streamer.on_event(event));
@@ -699,7 +1006,7 @@ mod tests {
 
     #[test]
     fn empty_reasoning_block_is_not_an_output_item() {
-        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default());
+        let mut streamer = OutputItemStreamer::new(true, ResponsesToolNames::default(), None);
         for event in [
             ChatEvent::BlockStart {
                 index: 0,

@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import math
 from collections.abc import Callable
 from dataclasses import InitVar
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, Self, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, Self, cast
 
 from pydantic import Field, field_validator
 
+import vllm.envs as envs
 from vllm.config.utils import CompileFactors, config, get_compile_factors
 from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
@@ -19,6 +21,71 @@ logger = init_logger(__name__)
 
 RunnerType = Literal["generate", "pooling", "draft"]
 SchedulerPolicy = Literal["fcfs", "priority"]
+PrefillComputeShare = Annotated[float, Field(gt=0.0, lt=1.0)] | Literal["auto"]
+PrefillComputeHalfLife = (
+    Annotated[float, Field(gt=0.0, allow_inf_nan=False)]
+    | Literal["smooth", "responsive"]
+)
+
+
+def _env_prefill_compute_share() -> PrefillComputeShare | None:
+    raw = envs.VLLM_PREFILL_COMPUTE_SHARE.strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return None
+    if raw == "auto":
+        return "auto"
+    try:
+        share = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "VLLM_PREFILL_COMPUTE_SHARE must be 'auto', 'off', or a number "
+            f"strictly between 0 and 1; got {raw!r}"
+        ) from exc
+    if not 0.0 < share < 1.0:
+        raise ValueError(
+            f"VLLM_PREFILL_COMPUTE_SHARE must be strictly between 0 and 1; got {share}"
+        )
+    return share
+
+
+def _env_prefill_compute_decode_ms() -> float:
+    raw = envs.VLLM_PREFILL_COMPUTE_DECODE_MS.strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return 0.0
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "VLLM_PREFILL_COMPUTE_DECODE_MS must be a non-negative number of "
+            f"milliseconds; got {raw!r}"
+        ) from exc
+    if value < 0.0 or not math.isfinite(value):
+        raise ValueError(
+            "VLLM_PREFILL_COMPUTE_DECODE_MS must be a finite non-negative "
+            f"number of milliseconds; got {value}"
+        )
+    return value
+
+
+def _env_prefill_compute_half_life() -> PrefillComputeHalfLife | None:
+    raw = envs.VLLM_PREFILL_COMPUTE_HALF_LIFE.strip().lower()
+    if raw in ("", "0", "off", "false", "no", "none"):
+        return None
+    if raw in ("smooth", "responsive"):
+        return raw
+    try:
+        half_life = float(raw)
+    except ValueError as exc:
+        raise ValueError(
+            "VLLM_PREFILL_COMPUTE_HALF_LIFE must be 'smooth', 'responsive', "
+            f"or a positive number of seconds; got {raw!r}"
+        ) from exc
+    if half_life <= 0.0 or not math.isfinite(half_life):
+        raise ValueError(
+            "VLLM_PREFILL_COMPUTE_HALF_LIFE must be a finite positive number "
+            f"of seconds; got {half_life}"
+        )
+    return half_life
 
 
 @config
@@ -251,15 +318,17 @@ class SchedulerConfig:
     steps to finish prefilling."""
 
     enable_prefill_hold: bool = False
-    """Hold prefills across data-parallel MoE ranks and release them together.
+    """Hold prefills while running them now would waste decode time, and
+    release them in fewer, fuller steps.
 
     With DP attention + EP all ranks step in lockstep, so a prefill on any rank
-    slows every rank's decodes. When enabled, all ranks coordinate to hold
-    prefills briefly and run them in the same steps.
-
-    Requires data parallelism on a MoE model, cannot be combined with
-    `prefill_schedule_interval`, and performs a per-step DP CPU all-reduce
-    (overriding `dp_sync_interval`)."""
+    slows every rank's decodes: the ranks then share their state on a per-step
+    DP all-reduce (overriding `dp_sync_interval`) and hold or release together.
+    A single engine, or a dense model's independent DP ranks, holds on its own
+    state. Each hold ends when its cost, priced with the online step cost fit,
+    exceeds the waiting requests' rent, or after `prefill_hold_max_wait`.
+    Works with pipeline parallelism. Cannot be combined with
+    `prefill_schedule_interval > 1` or `prefill_compute_share`."""
 
     prefill_hold_ttft_weight: float = Field(default=1.0, gt=0)
     """Weight of waiting requests' TTFT against running decodes' stall time
@@ -273,6 +342,34 @@ class SchedulerConfig:
     backstop: holds usually end sooner on `prefill_hold_ttft_weight`. A prompt
     that takes several steps to prefill can be held this long before each of
     them."""
+
+    prefill_compute_share: PrefillComputeShare | None = None
+    """Target fraction of contended model-execution time assigned to prefill.
+
+    `auto` balances observed decode delay against local-prefill slowdown.
+    Numeric values must be strictly between zero and one. When unset, scheduling
+    behavior is unchanged. `VLLM_PREFILL_COMPUTE_SHARE` supplies the default
+    when the flag is omitted; `off` or an empty value disables it."""
+
+    prefill_compute_half_life: PrefillComputeHalfLife | None = None
+    """Response half-life in seconds for automatic prefill compute sharing.
+
+    `smooth` selects 2 seconds and `responsive` selects 0.5 seconds. When
+    omitted in auto mode, `smooth` is used. This setting is invalid outside
+    auto mode."""
+
+    prefill_compute_decode_ms: float | None = Field(default=None, ge=0.0)
+    """Only enforce the prefill share while the decode step interval exceeds
+    this many milliseconds. Unset or 0 always enforces it. The interval is
+    measured between decode completions while decode stays runnable; with
+    speculative decoding it covers the accepted tokens of a step, not one
+    token. Requires `prefill_compute_share`."""
+
+    max_num_prefill_tokens_per_step: int = Field(default=0, ge=0)
+    """Maximum local prefill tokens in a contended compute-share step.
+
+    Zero keeps the normal batched-token budget. Decode-only and uncontended
+    prefill steps are unchanged. Requires `prefill_compute_share`."""
 
     cache_aware_admission_window: int = Field(default=0, ge=0)
     """Look-ahead window for cache-aware admission. Within the first N waiting
@@ -392,6 +489,10 @@ class SchedulerConfig:
             "enable_prefill_hold",
             "prefill_hold_ttft_weight",
             "prefill_hold_max_wait",
+            "prefill_compute_share",
+            "prefill_compute_half_life",
+            "prefill_compute_decode_ms",
+            "max_num_prefill_tokens_per_step",
             "async_scheduling",
             "stream_interval",
         }
@@ -404,6 +505,59 @@ class SchedulerConfig:
         return None if value is None else handler(value)
 
     def __post_init__(self, max_model_len: int, is_encoder_decoder: bool) -> None:
+        if self.prefill_compute_share is None:
+            self.prefill_compute_share = _env_prefill_compute_share()
+        if self.prefill_compute_half_life is None:
+            self.prefill_compute_half_life = _env_prefill_compute_half_life()
+        if self.prefill_compute_decode_ms is None:
+            self.prefill_compute_decode_ms = _env_prefill_compute_decode_ms()
+        if self.prefill_compute_share is None:
+            # Off is a master switch: ignore the knobs that only shape the
+            # share instead of failing startup on a leftover value.
+            if (
+                self.prefill_compute_half_life is not None
+                or self.prefill_compute_decode_ms > 0.0
+                or self.max_num_prefill_tokens_per_step > 0
+            ):
+                logger.warning_once(
+                    "prefill_compute_share is off; ignoring "
+                    "prefill_compute_half_life, prefill_compute_decode_ms, and "
+                    "max_num_prefill_tokens_per_step."
+                )
+                self.prefill_compute_half_life = None
+                self.prefill_compute_decode_ms = 0.0
+                self.max_num_prefill_tokens_per_step = 0
+        else:
+            if (
+                self.prefill_compute_half_life is not None
+                and self.prefill_compute_share != "auto"
+            ):
+                raise ValueError(
+                    "prefill_compute_half_life requires prefill_compute_share='auto'"
+                )
+            if self.prefill_schedule_interval > 1:
+                raise ValueError(
+                    "prefill_compute_share cannot be combined with "
+                    "prefill_schedule_interval greater than one"
+                )
+            if self.max_num_prefill_tokens_per_step > self.max_num_batched_tokens:
+                raise ValueError(
+                    "max_num_prefill_tokens_per_step cannot exceed "
+                    "max_num_batched_tokens"
+                )
+            if self.enable_prefill_hold:
+                raise ValueError(
+                    "enable_prefill_hold cannot be combined with "
+                    "prefill_compute_share: both decide when prefills are "
+                    "deferred"
+                )
+
+        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
+            raise ValueError(
+                "enable_prefill_hold cannot be combined with "
+                "prefill_schedule_interval > 1."
+            )
+
         if is_encoder_decoder:
             # Chunked prefill should be disabled for encoder-decoder models.
             self.disable_chunked_mm_input = True
@@ -422,12 +576,6 @@ class SchedulerConfig:
             logger.info_once(
                 "Chunked prefill is enabled with max_num_batched_tokens=%d.",
                 self.max_num_batched_tokens,
-            )
-
-        if self.enable_prefill_hold and self.prefill_schedule_interval > 1:
-            raise ValueError(
-                "enable_prefill_hold cannot be combined with "
-                "prefill_schedule_interval > 1."
             )
 
         self.verify_max_model_len(max_model_len)

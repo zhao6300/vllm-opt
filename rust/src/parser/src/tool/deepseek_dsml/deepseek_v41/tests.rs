@@ -32,6 +32,7 @@ fn tools() -> Vec<Tool> {
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     }]
 }
 
@@ -118,15 +119,103 @@ fn spaced_dsml_keeps_parameter_without_string_attr() {
 }
 
 #[test]
-fn v4_tags_remain_text_in_v41_dialect() {
+fn v4_wrapper_spelling_opens_a_tool_block_in_v41_dialect() {
     let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
         tools: &tools(),
         tokenizer: Arc::new(tokenizer()),
     })
     .unwrap();
-    let output = collect_stream(&mut parser, &["before<｜DSML｜tool_calls>after"]);
-    expect!["before<｜DSML｜tool_calls>after"].assert_eq(&output.normal_text());
-    assert!(output.calls().is_empty());
+    let wire = concat!(
+        "before<｜DSML｜tool_calls>\n",
+        "<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜tool_calls>after",
+    );
+    let output = collect_stream(parser.as_mut(), &[wire]);
+    expect!["before"].assert_eq(&output.normal_text());
+    assert_eq!(output.calls().len(), 1);
+    assert_eq!(output.calls()[0].name.as_deref(), Some("lookup"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output.calls()[0].arguments).unwrap(),
+        json!({ "query": "x" })
+    );
+}
+
+#[test]
+fn wrapper_spelling_variants_open_a_tool_block() {
+    for wrapper in [
+        "<｜DSML｜ calls>",
+        "<｜DSML｜ tool_calls>",
+        "<｜DSML｜tool_calls>",
+        "<｜DSML｜ toolcalls>",
+        "<｜DSML｜toolcalls>",
+        "<｜DSML｜ tool>",
+        "<｜DSML｜tool>",
+        "<｜DSML｜ function_calls>",
+        "<｜DSML｜function_calls>",
+        "<｜DSML｜calls>",
+    ] {
+        let wire = format!(
+            "before{wrapper}\n\
+             <｜DSML｜ invoke name=\"lookup\">\n\
+             <｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>"
+        );
+        let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+            tools: &tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let output = collect_stream(parser.as_mut(), &[&wire]);
+        assert_eq!(output.normal_text(), "before", "{wrapper}");
+        assert_eq!(output.calls().len(), 1, "{wrapper}");
+        assert_eq!(
+            output.calls()[0].name.as_deref(),
+            Some("lookup"),
+            "{wrapper}"
+        );
+    }
+}
+
+#[test]
+fn orphan_invoke_opens_a_tool_call() {
+    let wire = concat!(
+        "before\n",
+        "<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"query\" string=\"true\">x</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>",
+    );
+    let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
+    let output = collect_stream(parser.as_mut(), &[wire]);
+    expect!["before\n"].assert_eq(&output.normal_text());
+    assert_eq!(output.calls().len(), 1);
+    assert_eq!(output.calls()[0].name.as_deref(), Some("lookup"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&output.calls()[0].arguments).unwrap(),
+        json!({ "query": "x" })
+    );
+}
+
+#[test]
+fn partial_wrapper_at_end_of_stream_is_dropped() {
+    for suffix in ["<｜DSML｜", "<｜DSML｜ calls", "<｜DSML｜ inv"] {
+        let wire = format!("Checking.\n\n{suffix}");
+        let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+            tools: &tools(),
+            tokenizer: Arc::new(tokenizer()),
+        })
+        .unwrap();
+        let output = collect_stream(parser.as_mut(), &[&wire]);
+        assert_eq!(output.normal_text(), "Checking.\n\n", "{suffix}");
+        assert!(output.calls().is_empty(), "{suffix}");
+    }
 }
 
 #[test]
@@ -170,4 +259,38 @@ fn structural_tag_respects_parameter_schemas_and_strict() {
             }
         }
     }
+}
+
+/// A stream cut inside a JSON value keeps the call with the value as written so
+/// far; a cut invoke tag has no name yet, so only the text before it remains.
+#[test]
+fn truncated_call_keeps_the_arguments_written_so_far() {
+    let calls = concat!(
+        "summary\n\n<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"lookup\">\n",
+        "<｜DSML｜ parameter name=\"query\" string=\"true\">a</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"items\" string=\"false\">[1, 2",
+    );
+    let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
+    let output = collect_stream(parser.as_mut(), &[calls]);
+    assert_eq!(output.normal_text(), "summary");
+    assert_eq!(output.calls().len(), 1);
+    assert_eq!(
+        output.calls()[0].arguments,
+        r#"{"query": "a", "items": [1, 2"#
+    );
+
+    let cut_tag = "summary\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"loo";
+    let mut parser = DeepSeekV41ToolParser::create(ToolParserContext {
+        tools: &tools(),
+        tokenizer: Arc::new(tokenizer()),
+    })
+    .unwrap();
+    let output = collect_stream(parser.as_mut(), &[cut_tag]);
+    assert_eq!(output.normal_text(), "summary");
+    assert!(output.calls().is_empty());
 }

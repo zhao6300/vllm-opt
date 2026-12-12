@@ -8,6 +8,7 @@ from dataclasses import replace
 from math import lcm
 from typing import Any
 
+import vllm.envs as envs
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.config import KVEventsConfig, VllmConfig
 from vllm.distributed.aux_output_connector.connector import (
@@ -47,6 +48,11 @@ from vllm.v1.core.encoder_cache_manager import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.sched.compute_fairness import (
+    ComputeServiceClass,
+    PrefillComputeShareController,
+)
+from vllm.v1.core.sched.cost_fit import StepCostFitter, StepCostSolver, StepSample
 from vllm.v1.core.sched.dp_prefill_hold import PrefillHold
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
@@ -58,6 +64,8 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.core.sched.pp_utils import PPMicrobatchCap
+from vllm.v1.core.sched.prefill_budget import PrefillCostModel
+from vllm.v1.core.sched.prefill_target import PrefillTarget
 from vllm.v1.core.sched.prefill_utils import WaitingPrefillEstimator
 from vllm.v1.core.sched.request_queue import (
     RequestQueue,
@@ -101,8 +109,24 @@ from vllm.v1.utils import record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
+# With the prefill hold's own cost fit, a gap between outputs longer than this
+# is idle time rather than a step.
+_PREFILL_HOLD_MAX_PERIOD_MS = 60_000.0
+
 
 class Scheduler(SchedulerInterface):
+    # The shared prefill token target; None unless VLLM_PREFILL_FILL_TARGET.
+    prefill_target: PrefillTarget | None = None
+    # Floor of a FILL_TARGET prefill chunk (VLLM_PREFILL_FILL_MIN_TOKENS).
+    prefill_fill_min_tokens: int = 0
+    # The online fit of the prefill cost model; None unless VLLM_PREFILL_COST_FIT
+    # or the prefill hold, which prices its decisions with it.
+    cost_fit: StepCostFitter | None = None
+    _install_fitted_cost: bool = False
+    # The cost-based prefill hold; None unless enable_prefill_hold.
+    prefill_hold: PrefillHold | None = None
+    # When `get_pending_prefill_ms` last priced the backlog, and what it found.
+    _pending_ms_cache: tuple[float, float] | None = None
     _encoder_cache_epoch: int = 0
 
     def __init__(
@@ -293,6 +317,9 @@ class Scheduler(SchedulerInterface):
         # KV Connector: requests in process of async KV loading or recving
         self.finished_recving_kv_req_ids: set[str] = set()
         self.failed_recving_kv_req_ids: set[str] = set()
+        # Finished requests whose blocks are held by the connector until an
+        # async send completes. They must survive an earlier recv completion.
+        self.pending_kv_send_req_ids: set[str] = set()
 
         # Grammar compilation failures to finish as per-request errors in
         # update_from_output.
@@ -436,6 +463,130 @@ class Scheduler(SchedulerInterface):
         # prefill batch fully drained the waiting queue. Prefill throttling
         # is disabled in this case.
         self.prefill_capacity_bound = False
+        # Adaptive compute fairness between local prefill and decode. Off
+        # unless --prefill-compute-share (or VLLM_PREFILL_COMPUTE_SHARE) is set.
+        prefill_compute_share = self.scheduler_config.prefill_compute_share
+        self.compute_share_controller = (
+            PrefillComputeShareController(
+                prefill_compute_share,
+                self.scheduler_config.prefill_compute_half_life,
+                decode_threshold_seconds=(
+                    self.scheduler_config.prefill_compute_decode_ms or 0.0
+                )
+                / 1000.0,
+            )
+            if prefill_compute_share is not None
+            else None
+        )
+        self.prefill_fairness_max_tokens = (
+            self.scheduler_config.max_num_prefill_tokens_per_step or None
+        )
+        # Optional decode latency target (VLLM_PREFILL_FILL_TARGET with
+        # VLLM_PREFILL_TPOT_TARGET_MS): while requests decode, a step's prefill
+        # chunk keeps their step-to-step interval within it; otherwise a step
+        # takes the full token budget. Its step budget is set per decode
+        # microbatch count by `_set_tpot_step_budget`.
+        self.prefill_tpot_target_ms = (
+            envs.VLLM_PREFILL_TPOT_TARGET_MS if envs.VLLM_PREFILL_FILL_TARGET else 0.0
+        )
+        if self.prefill_tpot_target_ms < 0:
+            raise ValueError(
+                "VLLM_PREFILL_TPOT_TARGET_MS must be >= 0: "
+                f"{self.prefill_tpot_target_ms}"
+            )
+        # Fewest prefill tokens a FILL_TARGET chunk is cut to (0: the cost
+        # model's own floor), so the chunks stay between it and the ceiling.
+        fill_min = (
+            envs.VLLM_PREFILL_FILL_MIN_TOKENS if envs.VLLM_PREFILL_FILL_TARGET else 0
+        )
+        if fill_min < 0:
+            raise ValueError(f"VLLM_PREFILL_FILL_MIN_TOKENS must be >= 0: {fill_min}")
+        self.prefill_fill_min_tokens = min(
+            fill_min, self.scheduler_config.max_num_batched_tokens
+        )
+        # Optional time budget per step (VLLM_PREFILL_STEP_BUDGET_MS): caps the
+        # prefill tokens a step carries by a cost model instead of by tokens.
+        self.prefill_cost_model = PrefillCostModel.from_env(
+            self.prefill_tpot_target_ms or None
+        )
+        # Set by the DP engine core to the group's MIN cap, so every rank's
+        # step carries the same prefill work.
+        self.prefill_cap_override: int | None = None
+        if self.prefill_cost_model is not None and not self.prefill_tpot_target_ms:
+            logger.info(
+                "Prefill chunks are sized by a step time budget: %s",
+                self.prefill_cost_model,
+            )
+        # Optional shared token target (VLLM_PREFILL_FILL_TARGET): the prefill
+        # chunk fills the step to it, and a background thread adapts it to the
+        # measured step period.
+        self.prefill_target: PrefillTarget | None = None
+        if self.prefill_tpot_target_ms:
+            self._set_tpot_step_budget(1)
+        elif envs.VLLM_PREFILL_FILL_TARGET:
+            if self.prefill_cost_model is None:
+                raise ValueError(
+                    "VLLM_PREFILL_FILL_TARGET needs VLLM_PREFILL_STEP_BUDGET_MS "
+                    "as the step period to steer toward"
+                )
+            # The target only takes sizes a prefill graph was captured for, so
+            # each full step replays one instead of running above the cap.
+            compilation_config = self.vllm_config.compilation_config
+            self.prefill_target = PrefillTarget.from_env(
+                self.prefill_cost_model.budget_ms,
+                self.scheduler_config.max_num_batched_tokens,
+                compilation_config.prefill_cudagraph_capture_token_sizes,
+                self.prefill_cost_model.fixed_ms,
+                envs.VLLM_PREFILL_TARGET_DECODE_MS,
+            )
+            # Every rank moves its own target from its own steps, which the
+            # lockstep gives it; the merged steps of a cost fit round re-agree
+            # them on one value.
+            self.prefill_target.start(envs.VLLM_PREFILL_TARGET_UPDATE_MS / 1000)
+            logger.info(
+                "Prefill chunks fill each step to a shared token target "
+                "(now %d, between %d and %d; chunks of at least %d) that "
+                "follows a %s ms step period%s",
+                self.prefill_target.tokens,
+                self.prefill_target.floor,
+                self.prefill_target.ceiling,
+                max(
+                    self.prefill_cost_model.min_chunk_tokens,
+                    self.prefill_fill_min_tokens,
+                ),
+                self.prefill_cost_model.budget_ms,
+                (
+                    f", {envs.VLLM_PREFILL_TARGET_DECODE_MS:g} ms while steps "
+                    "carry decodes"
+                    if envs.VLLM_PREFILL_TARGET_DECODE_MS > 0
+                    else ""
+                ),
+            )
+        # Online fit of the cost model; the DP engine core drives its exchange.
+        self.cost_fit: StepCostFitter | None = None
+        self.dp_step = -1
+        self._logged_fit = None
+        # Whether the fitted coefficients replace the configured ones in
+        # `prefill_cost_model`; with only the prefill hold on, the fit prices
+        # the hold's decisions and the configured chunk sizing stays as it is.
+        self._install_fitted_cost = False
+        model = self.prefill_cost_model
+        if envs.VLLM_PREFILL_COST_FIT and model is not None:
+            self._install_fitted_cost = True
+            period_ms = model.budget_ms
+            if self.prefill_tpot_target_ms:
+                # Steps with no decodes take a full token budget, well past the
+                # decode-step budget; the fit must keep them, not drop them as
+                # idle gaps.
+                full = self.scheduler_config.max_num_batched_tokens
+                period_ms = max(
+                    self.prefill_tpot_target_ms, model.step_ms(0, full, full)
+                )
+            self.cost_fit = StepCostFitter.from_env(
+                (model.fixed_ms, model.ms_per_token, model.ms_per_token_context),
+                period_ms,
+                self._on_cost_fit,
+            )
         # Whether the last release stopped for lack of KV blocks, or preempted.
         self.prefill_kv_stopped = False
         # Shared by the scheduling policies that size decisions from the
@@ -443,10 +594,29 @@ class Scheduler(SchedulerInterface):
         self.prefill_estimator = WaitingPrefillEstimator(
             self.kv_cache_manager, self.prefix_replay_tokens
         )
-        # Cross-DP prefill hold; replaces `throttle_prefills` when set.
-        self.prefill_hold = (
-            PrefillHold(self) if self.scheduler_config.enable_prefill_hold else None
-        )
+        # Cost-based prefill hold; replaces `throttle_prefills` when set. It
+        # prices steps with the same online fit as the chunk sizing above, and
+        # creates that fit when the chunk sizing does not use one.
+        self.prefill_hold: PrefillHold | None = None
+        if self.scheduler_config.enable_prefill_hold:
+            if self.cost_fit is None:
+                prior = (
+                    (model.fixed_ms, model.ms_per_token, model.ms_per_token_context)
+                    if model is not None
+                    else (0.0, 0.0, 0.0)
+                )
+                self.cost_fit = StepCostFitter(
+                    StepCostSolver(prior),
+                    envs.VLLM_PREFILL_COST_FIT_INTERVAL,
+                    # Longer gaps between outputs are idle time, not steps.
+                    _PREFILL_HOLD_MAX_PERIOD_MS,
+                    self._on_cost_fit,
+                )
+            model_config = self.vllm_config.model_config
+            synced = self.parallel_config.data_parallel_size > 1 and (
+                model_config is not None and model_config.is_moe
+            )
+            self.prefill_hold = PrefillHold(self, self.cost_fit, synced=synced)
         self.scheduler_reserve_full_isl = (
             self.scheduler_config.scheduler_reserve_full_isl
         )
@@ -745,7 +915,245 @@ class Scheduler(SchedulerInterface):
             num_new_tokens -= self.num_prefill_lookahead - remaining
         return max(num_new_tokens, 0)
 
+    @staticmethod
+    def _request_has_local_prefill(request: Request) -> bool:
+        """Whether a request still needs model compute for its input."""
+        return request.is_prefill_chunk or (
+            request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
+            and request.num_computed_tokens < request.num_tokens - 1
+        )
+
+    def _request_is_runnable_decode(
+        self, request: Request, *, scheduling_step: int | None = None
+    ) -> bool:
+        """Whether a running request contributes to the decode reservoir."""
+        scheduling_step = (
+            self.current_step if scheduling_step is None else scheduling_step
+        )
+        return (
+            request.num_computed_tokens >= request.num_prompt_tokens
+            and request not in self._inflight_prefills
+            and scheduling_step >= request.next_decode_eligible_step
+        )
+
+    def _has_pending_local_prefill(self) -> bool:
+        return any(
+            self._request_has_local_prefill(request)
+            for request in (*self.running, *self.waiting, *self.deferred_waiting)
+        )
+
+    def _local_prefill_pressure(self, now: float) -> tuple[float, int]:
+        """Estimate user-visible local-prefill slowdown and queued work."""
+        controller = self.compute_share_controller
+        if controller is None:
+            return 1.0, 0
+
+        seconds_per_token = controller.prefill_seconds_per_token
+        quantum_seconds = controller.last_prefill_seconds or 0.0
+        pressure = 1.0
+        backlog_tokens = 0
+        for request in (*self.running, *self.waiting, *self.deferred_waiting):
+            if not self._request_has_local_prefill(request):
+                continue
+            remaining_tokens = max(
+                request.num_tokens - 1 - request.num_computed_tokens, 0
+            )
+            backlog_tokens += remaining_tokens
+            if seconds_per_token is None or remaining_tokens == 0:
+                continue
+            expected_seconds = max(
+                remaining_tokens * seconds_per_token, quantum_seconds
+            )
+            if expected_seconds > 0.0:
+                age_seconds = max(now - request.arrival_time, 0.0)
+                pressure = max(pressure, 1.0 + age_seconds / expected_seconds)
+        return pressure, backlog_tokens
+
+    def record_compute_time(
+        self,
+        service_class: ComputeServiceClass,
+        elapsed_seconds: float,
+        *,
+        contended: bool,
+        scheduled_tokens: int = 0,
+    ) -> None:
+        """Apply execution feedback for adaptive prefill compute sharing."""
+        if self.compute_share_controller is None or not contended:
+            return
+        self.compute_share_controller.record(
+            service_class,
+            elapsed_seconds,
+            contended=True,
+            scheduled_tokens=scheduled_tokens,
+        )
+
+    def _prefill_token_cap(self) -> int | None:
+        """Most prefill tokens this step may carry, or None for no extra cap."""
+        return self._time_budget_prefill_cap()
+
+    def time_budget_prefill_cap(self) -> int | None:
+        """Prefill tokens this rank's time budget allows, ignoring the DP
+        group's agreement."""
+        return self._time_budget_prefill_cap(local_only=True)
+
+    def set_prefill_cap_override(self, cap: int | None) -> None:
+        """Use `cap` (the DP group's MIN) for this step, or compute locally."""
+        self.prefill_cap_override = cap
+
+    def _time_budget_prefill_cap(self, local_only: bool = False) -> int | None:
+        """Prefill tokens that keep the step within its time budget.
+
+        The step carries one token run per decoding request that is eligible
+        now, plus the prefill chunks. Chunks of one step share the cap, and the
+        context they attend over is taken from the longest running prefill.
+        """
+        model = self.prefill_cost_model
+        if model is None:
+            return None
+        override = None if local_only else self.prefill_cap_override
+        if override is not None and not self.prefill_tpot_target_ms:
+            return override
+        decode_tokens = 0
+        context = 0
+        for request in self.running:
+            if request.is_finished():
+                continue
+            if request.is_prefill_chunk:
+                context = max(context, request.num_computed_tokens)
+            elif request.next_decode_eligible_step <= self.current_step:
+                decode_tokens += 1 + self.num_spec_tokens
+        chunk = self._prefill_chunk(model, decode_tokens, context)
+        # With a TPOT target the group's cap lags by up to a DP sync interval;
+        # a rank whose own decodes started since then keeps to its local cap.
+        return chunk if override is None else min(chunk, override)
+
+    def _set_tpot_step_budget(self, decode_microbatches: int) -> None:
+        """Budget each step a share of the TPOT target: a decoding request
+        waits for one step per decode microbatch between its own steps."""
+        model = self.prefill_cost_model
+        assert model is not None and self.prefill_tpot_target_ms > 0
+        steps = max(decode_microbatches, 1)
+        self.prefill_cost_model = replace(
+            model, budget_ms=self.prefill_tpot_target_ms / steps
+        )
+        logger.info(
+            "Prefill chunks keep decode steps within a %g ms TPOT target "
+            "(%.1f ms per step over %d decode microbatches); without decodes a "
+            "step takes up to %d tokens. Cost model: %s",
+            self.prefill_tpot_target_ms,
+            self.prefill_cost_model.budget_ms,
+            steps,
+            self.scheduler_config.max_num_batched_tokens,
+            self.prefill_cost_model,
+        )
+
+    def _has_decoding_requests(self) -> bool:
+        """Whether a running request decodes, whether or not it is eligible in
+        this step: under PP it still waits on this step to reach its next."""
+        return any(
+            not request.is_finished() and not request.is_prefill_chunk
+            for request in self.running
+        )
+
+    def _prefill_chunk(
+        self, model: PrefillCostModel, decode_tokens: int, context: int
+    ) -> int:
+        """The prefill chunk a step with `decode_tokens` of decodes takes when it
+        attends over `context`; the rule that sizes chunks and prices backlogs."""
+        floor = max(model.min_chunk_tokens, self.prefill_fill_min_tokens)
+        if self.prefill_tpot_target_ms:
+            if not self._has_decoding_requests():
+                return self.scheduler_config.max_num_batched_tokens
+            chunk = model.max_prefill_tokens(
+                decode_tokens, context, align=self.block_size
+            )
+            if chunk >= floor:
+                return chunk
+            # The floor may stretch a step past its share of the TPOT target,
+            # but not past the whole target: a floor step over a long context
+            # would hold every decode for seconds.
+            ceiling = model.max_prefill_tokens(
+                decode_tokens,
+                context,
+                align=self.block_size,
+                budget_ms=self.prefill_tpot_target_ms,
+            )
+            return max(chunk, min(floor, ceiling))
+        if self.prefill_target is None:
+            return model.max_prefill_tokens(
+                decode_tokens, context, align=self.block_size
+            )
+        target = self.prefill_target
+        chunk = target.max_prefill_tokens(decode_tokens, floor, align=self.block_size)
+        # The target shares the token-priced part of the step between the ranks;
+        # the attention over this rank's context is its own.
+        room_ms = model.budget_ms - model.fixed_ms - model.ms_per_token * target.tokens
+        attention_cap = model.max_attention_tokens(
+            room_ms, context, align=self.block_size
+        )
+        return max(min(chunk, attention_cap), floor)
+
+    def _eligible_decode_tokens(self) -> int:
+        """Tokens the decoding requests that may run now add to a step."""
+        return sum(
+            1 + self.num_spec_tokens
+            for request in self.running
+            if not request.is_finished()
+            and not request.is_prefill_chunk
+            and request.next_decode_eligible_step <= self.current_step
+        )
+
+    def _on_cost_fit(
+        self, theta: tuple[float, float, float], samples: list[StepSample]
+    ) -> None:
+        """Install fitted coefficients and move the target from the same steps."""
+        model = self.prefill_cost_model
+        if model is None or not self._install_fitted_cost:
+            return
+        fixed_ms, ms_per_token, ms_per_token_context = theta
+        self.prefill_cost_model = model.with_coefficients(
+            fixed_ms, ms_per_token, ms_per_token_context
+        )
+        if self._logged_fit is None or any(
+            abs(new - old) > 0.05 * max(abs(old), 1e-12)
+            for new, old in zip(theta, self._logged_fit, strict=True)
+        ):
+            self._logged_fit = theta
+            if envs.VLLM_PREFILL_COST_FIT_LOG:
+                assert self.cost_fit is not None
+                window = self.cost_fit.solver.diagnostics(theta)
+                logger.info(
+                    "Prefill cost model fitted: fixed %.2f ms, %.4g ms/token, "
+                    "%.3g ms/token/context (%d steps this round; window of %d steps, "
+                    "%d with prefill, token std %.0f, attention work std %.3g, "
+                    "residual %.1f ms, median period %.1f ms)",
+                    fixed_ms,
+                    ms_per_token,
+                    ms_per_token_context,
+                    len(samples),
+                    window.steps,
+                    window.prefill_steps,
+                    window.tokens_std,
+                    window.attn_work_std,
+                    window.residual_ms,
+                    window.median_period_ms,
+                )
+        if self.prefill_target is not None:
+            self.prefill_target.fixed_ms = fixed_ms
+            seqs = [
+                self.prefill_target.ingest(
+                    sample.period_ms / 1000, sample.tokens, sample.prefill_tokens
+                )
+                for sample in samples
+            ]
+            if seqs:
+                self.prefill_target.update(since=min(seqs))
+
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+        hold = self.prefill_hold
+        if hold is not None and not hold.synced:
+            # No lockstep DP group drives the hold: decide from this rank.
+            hold.step_local()
         self.current_step += 1
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
@@ -801,23 +1209,73 @@ class Scheduler(SchedulerInterface):
 
         self.kv_cache_manager.new_step_starts()
 
+        # Adaptive compute fairness: while both classes can run, pick the one
+        # whose weighted virtual runtime is behind and defer the other.
+        has_eligible_decode = any(
+            self._request_is_runnable_decode(request) for request in self.running
+        )
+        has_prefill_candidate = (
+            self._pause_state != PauseState.PAUSED_ALL
+            and self._has_pending_local_prefill()
+        )
+        selected_compute_class: ComputeServiceClass | None = None
+        compute_contention = False
+        compute_contention_started = False
+        compute_share_active = False
+        if self.compute_share_controller is not None:
+            # Keep measuring both classes even while the threshold gate is
+            # closed, so a later slow decode can open it. Only the selection,
+            # and therefore prefill deferral, is gated.
+            compute_contention = has_eligible_decode and has_prefill_candidate
+            compute_share_active = self.compute_share_controller.share_active()
+            if compute_share_active:
+                prior_contention = self.compute_share_controller.contention_active
+                selected_compute_class = self.compute_share_controller.select(
+                    decode_runnable=has_eligible_decode,
+                    prefill_runnable=has_prefill_candidate,
+                )
+                compute_contention_started = compute_contention and not prior_contention
+
         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
-        # all prefill compute unless saturated.
-        hold = self.prefill_hold
-        defer_prefills = (
-            hold.hold
-            if hold is not None
-            else throttle_prefills and not self.prefill_capacity_bound
-        ) and any(not r.is_prefill_chunk for r in self.running)
+        # all prefill compute unless saturated. The prefill hold replaces the
+        # cadence; a rank with no decode eligible in this step (its PP
+        # microbatch) never holds, and the hold's rows mirror that.
+        if hold is not None:
+            defer_prefills = hold.hold and has_eligible_decode
+        else:
+            defer_prefills = (
+                throttle_prefills and not self.prefill_capacity_bound
+            ) and any(not r.is_prefill_chunk for r in self.running)
+        if selected_compute_class == "decode" and compute_contention:
+            defer_prefills = True
 
         # `long_prefill_token_threshold` exists to stop a long prefill from
         # starving other requests of the token budget. When it is the only
         # request there is nobody to starve, so let it use the whole budget.
         num_running, num_waiting = self.get_request_counts()
+        num_eligible_reqs = num_running + num_waiting
         long_prefill_token_threshold = self._effective_long_prefill_threshold(
-            num_running + num_waiting
+            num_eligible_reqs
         )
 
+        # Prefill tokens this step may still take (None: no extra cap).
+        prefill_left = self._prefill_token_cap()
+        if (
+            selected_compute_class == "prefill"
+            and compute_contention
+            and self.prefill_fairness_max_tokens is not None
+        ):
+            token_budget = min(token_budget, self.prefill_fairness_max_tokens)
+            input_budget = min(
+                input_budget, self.prefill_fairness_max_tokens + draft_slots
+            )
+            prefill_left = (
+                self.prefill_fairness_max_tokens
+                if prefill_left is None
+                else min(prefill_left, self.prefill_fairness_max_tokens)
+            )
+        num_prefill_tokens_scheduled = 0
+        prefill_attn_work: dict[str, float] = {}
         # First, schedule the RUNNING requests.
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
@@ -844,6 +1302,14 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            if (
+                prefill_left is not None
+                and request.is_prefill_chunk
+                and not prefill_left
+            ):
+                req_index += 1
+                continue
+
             if self._ec_transfer_pending(
                 request, request.num_computed_tokens - request.num_output_placeholders
             ):
@@ -857,6 +1323,8 @@ class Scheduler(SchedulerInterface):
             )
             if 0 < long_prefill_token_threshold < num_new_tokens:
                 num_new_tokens = long_prefill_token_threshold
+            if prefill_left is not None and request.is_prefill_chunk:
+                num_new_tokens = min(num_new_tokens, prefill_left)
             num_new_tokens = min(
                 num_new_tokens, token_budget, input_budget - draft_slots
             )
@@ -991,6 +1459,14 @@ class Scheduler(SchedulerInterface):
                                 )
                             scheduled_running_reqs.remove(preempted_req)
                             restored = num_scheduled_tokens.pop(preempted_req_id)
+                            if preempted_req.is_prefill_chunk:
+                                num_prefill_tokens_scheduled -= restored
+                                prefill_attn_work.pop(preempted_req_id, None)
+                            if (
+                                prefill_left is not None
+                                and preempted_req.is_prefill_chunk
+                            ):
+                                prefill_left += restored
                             token_budget += restored
                             input_budget += restored + draft_slots
                             req_to_new_blocks.pop(preempted_req_id)
@@ -1043,6 +1519,13 @@ class Scheduler(SchedulerInterface):
             num_scheduled_tokens[request_id] = num_new_tokens
             token_budget -= num_new_tokens
             input_budget -= num_new_tokens + draft_slots
+            if request.is_prefill_chunk:
+                num_prefill_tokens_scheduled += num_new_tokens
+                prefill_attn_work[request_id] = num_new_tokens * (
+                    request.num_computed_tokens + num_new_tokens / 2
+                )
+            if prefill_left is not None and request.is_prefill_chunk:
+                prefill_left -= num_new_tokens
             req_index += 1
             drafts_needed = drafts_needed or not self._drafts_unused(
                 request, request.num_computed_tokens, num_new_tokens
@@ -1404,6 +1887,7 @@ class Scheduler(SchedulerInterface):
                     take_async_kv = False
                     continue
 
+                prefill_work = num_computed_tokens < request.num_tokens - 1
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
@@ -1414,6 +1898,9 @@ class Scheduler(SchedulerInterface):
                 ):
                     # DP prefill balancing: defer this step's local prefill
                     # compute to a cadence-aligned step.
+                    break
+                elif prefill_left is not None and prefill_work and not prefill_left:
+                    # This step's prefill token cap is used up.
                     break
                 else:
                     request_token_budget = min(token_budget, input_budget - draft_slots)
@@ -1455,6 +1942,12 @@ class Scheduler(SchedulerInterface):
 
                     if 0 < long_prefill_token_threshold < num_new_tokens:
                         num_new_tokens = long_prefill_token_threshold
+                    if (
+                        prefill_left is not None
+                        and prefill_work
+                        and not pad_spec_decode
+                    ):
+                        num_new_tokens = min(num_new_tokens, prefill_left)
 
                     # chunked prefill has to be enabled explicitly to allow
                     # pooling requests to be chunked
@@ -1719,6 +2212,13 @@ class Scheduler(SchedulerInterface):
                 num_scheduled_tokens[request_id] = num_new_tokens
                 token_budget -= num_new_tokens
                 input_budget -= num_new_tokens + draft_slots
+                if prefill_work:
+                    num_prefill_tokens_scheduled += num_new_tokens
+                    prefill_attn_work[request_id] = num_new_tokens * (
+                        num_computed_tokens + num_new_tokens / 2
+                    )
+                if prefill_left is not None and prefill_work:
+                    prefill_left -= num_new_tokens
                 request.status = RequestStatus.RUNNING
                 request.num_computed_tokens = num_computed_tokens
                 self._set_kv_fetch_stage(request, None)
@@ -1801,6 +2301,41 @@ class Scheduler(SchedulerInterface):
         assert len(scheduled_new_reqs) + len(scheduled_running_reqs) <= len(
             self.running
         )
+
+        compute_service_class: ComputeServiceClass | None = None
+        compute_service_tokens = 0
+        if (
+            self.compute_share_controller is not None
+            and compute_contention
+            and total_num_scheduled_tokens > 0
+        ):
+            if compute_share_active:
+                if num_prefill_tokens_scheduled > 0:
+                    compute_service_class = "prefill"
+                    if self.compute_share_controller.auto_enabled:
+                        compute_service_tokens = num_prefill_tokens_scheduled
+                else:
+                    compute_service_class = "decode"
+            elif total_num_scheduled_tokens > num_prefill_tokens_scheduled:
+                # The gate is closed; measure decode latency on mixed steps so
+                # a later slow decode can open it.
+                compute_service_class = "decode"
+
+        if self.compute_share_controller is not None:
+            now = time.monotonic()
+            prefill_pressure, backlog_tokens = self._local_prefill_pressure(now)
+            self.compute_share_controller.observe_demand(
+                prefill_pressure=prefill_pressure,
+                local_prefill_backlog_tokens=backlog_tokens,
+                decode_runnable=has_eligible_decode,
+                prefill_runnable=self._has_pending_local_prefill(),
+                contention_started=compute_contention_started,
+                now=now,
+            )
+            if compute_service_class is not None:
+                self.compute_share_controller.dispatch(
+                    compute_service_class, contended=compute_contention
+                )
 
         # Construct the scheduler output.
         new_reqs_data = [
@@ -1896,6 +2431,9 @@ class Scheduler(SchedulerInterface):
             scheduled_spec_decode_tokens=scheduled_spec_decode_tokens,
             scheduled_encoder_inputs=scheduled_encoder_inputs,
             iteration_details=iteration_details,
+            num_prefill_tokens=num_prefill_tokens_scheduled,
+            prefill_attn_work=sum(prefill_attn_work.values()),
+            dp_step=self.dp_step,
             preempted_req_ids=self.reset_preempted_req_ids,
             # finished_req_ids is an existing state in the scheduler,
             # instead of being newly scheduled in this step.
@@ -1916,6 +2454,10 @@ class Scheduler(SchedulerInterface):
             kv_connector_block_state=kv_connector_block_state,
             num_spec_tokens_to_schedule=num_spec_tokens_to_schedule,
             skip_drafts=not drafts_needed,
+            compute_service_class=compute_service_class,
+            compute_timing_enabled=compute_service_class is not None,
+            compute_contention=compute_contention,
+            compute_service_tokens=compute_service_tokens,
         )
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
@@ -2566,6 +3108,24 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        if self.cost_fit is not None:
+            self.cost_fit.record(
+                time.perf_counter(),
+                scheduler_output.dp_step,
+                scheduler_output.total_num_scheduled_tokens,
+                scheduler_output.prefill_attn_work,
+                scheduler_output.num_prefill_tokens,
+            )
+        if self.prefill_target is not None and not self._install_fitted_cost:
+            # Without a fit that installs coefficients the target moves from
+            # its own record of the steps.
+            self.prefill_target.record_output(
+                time.perf_counter(),
+                scheduler_output.total_num_scheduled_tokens,
+                scheduler_output.num_prefill_tokens,
+            )
+        if self.prefill_hold is not None:
+            self.prefill_hold.on_step_finished(scheduler_output)
         # A step with tokens can make schedule() produce work again.
         if (
             scheduler_output.total_num_scheduled_tokens
@@ -2590,9 +3150,6 @@ class Scheduler(SchedulerInterface):
             self.aux_output_connector.objects_dropped(
                 model_runner_output.aux_dropped_objects
             )
-
-        if self.prefill_hold is not None:
-            self.prefill_hold.on_step_finished(scheduler_output)
 
         # Every GPU write enqueued by this and earlier steps has completed, so it is
         # safe to return deferred-free blocks to the pool.
@@ -3392,6 +3949,87 @@ class Scheduler(SchedulerInterface):
             + len(self.async_kv_waiting)
         )
 
+    def _prefill_step_ms(
+        self, model: PrefillCostModel, decode_tokens: int, chunk: int, context: int
+    ) -> float:
+        """Time a step carrying a prefill chunk takes: with a token target, what
+        the steps that filled it measured; otherwise what the cost model says."""
+        target = self.prefill_target
+        if target is not None:
+            return target.step_ms or model.budget_ms
+        return model.step_ms(decode_tokens, chunk, context)
+
+    def get_pending_prefill_ms(self, max_age_s: float = 0.0) -> float:
+        """Time the prefill this engine has not finished takes to drain.
+
+        Counted in steps: every step carries one chunk, so a request needs its
+        remaining tokens over the chunk the scheduler gives it, taken at the
+        middle of the context it will cover (a request on a long context gets
+        shorter chunks), and each step takes what a step with that chunk takes.
+        With a token target both come from the chunk rule and the measured step
+        period, not from the marginal cost of one token, which the data may not
+        determine.
+
+        Args:
+            max_age_s: Reuse the last result when it is at most this old. The
+                engine core asks every step, and pricing a backlog of thousands of
+                requests takes milliseconds.
+
+        Returns:
+            The time in milliseconds.
+
+        """
+        model = self.prefill_cost_model
+        if model is None:
+            return 0.0
+        now = time.monotonic()
+        cached = self._pending_ms_cache
+        if max_age_s > 0 and cached is not None and now - cached[0] < max_age_s:
+            return cached[1]
+        decode_tokens = self._eligible_decode_tokens()
+        total = 0.0
+        for request in itertools.chain(
+            self.running, self.waiting, self.kv_holding_waiting
+        ):
+            if request.is_finished():
+                continue
+            context = request.num_computed_tokens
+            remaining = request.num_prompt_tokens - context
+            if remaining > 0:
+                middle = context + remaining // 2
+                chunk = self._prefill_chunk(model, decode_tokens, middle)
+                step_ms = self._prefill_step_ms(model, decode_tokens, chunk, middle)
+                total += remaining / chunk * step_ms
+        self._pending_ms_cache = (now, total)
+        return total
+
+    def get_prefill_ms_per_token(self) -> float:
+        """Time a prefill token takes at this engine's chunk size, from a fresh
+        context: what a router prices a request it has just sent with, until the
+        engine reports the request itself. 0 without a step time budget.
+        """
+        model = self.prefill_cost_model
+        if model is None:
+            return 0.0
+        decode_tokens = self._eligible_decode_tokens()
+        chunk = self._prefill_chunk(model, decode_tokens, 0)
+        return self._prefill_step_ms(model, decode_tokens, chunk, 0) / chunk
+
+    def get_pending_prefill_tokens(self) -> int:
+        """Prompt tokens this engine has not finished prefilling.
+
+        `num_computed_tokens` counts what a prefix cache or KV connector
+        already supplied, so a request served from cache carries only its
+        remainder; a decoding request carries none.
+        """
+        return sum(
+            max(0, request.num_prompt_tokens - request.num_computed_tokens)
+            for request in itertools.chain(
+                self.running, self.waiting, self.kv_holding_waiting
+            )
+            if not request.is_finished()
+        )
+
     def get_kv_cache_usage(self) -> float:
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return self.kv_cache_manager.usage
@@ -3437,27 +4075,6 @@ class Scheduler(SchedulerInterface):
 
             if self.ec_connector is not None:
                 self.ec_connector.on_new_request(request)
-
-    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
-        scheduler_config = self.scheduler_config
-        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
-            return 0
-        threshold = scheduler_config.long_prefill_token_threshold
-        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
-            return threshold
-        # Floor the cap at a fair share of the input budget so it never
-        # cuts a request below max_num_batched_tokens / num requests.
-        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
-        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
-
-    def collect_dp_state(self) -> Sequence[float] | None:
-        return None if self.prefill_hold is None else self.prefill_hold.local_row()
-
-    def update_dp_state(
-        self, scheduler_states: list[list[float]], all_idle: bool
-    ) -> None:
-        if self.prefill_hold is not None:
-            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
 
     def finish_requests(
         self, request_ids: str | Iterable[str] | None, finished_status: RequestStatus
@@ -3560,6 +4177,8 @@ class Scheduler(SchedulerInterface):
         if connector_delay_free_blocks:
             self._kv_transfer_req_ids.add(request_id)
         delay_free_blocks |= connector_delay_free_blocks
+        if connector_delay_free_blocks:
+            self.pending_kv_send_req_ids.add(request_id)
         if not delay_free_blocks:
             self._free_blocks(request)
 
@@ -3567,6 +4186,7 @@ class Scheduler(SchedulerInterface):
 
     def _free_blocks(self, request: Request):
         assert request.is_finished()
+        self.pending_kv_send_req_ids.discard(request.request_id)
         self._free_request_blocks(request)
         del self.requests[request.request_id]
         self._kv_transfer_req_ids.discard(request.request_id)
@@ -3825,6 +4445,8 @@ class Scheduler(SchedulerInterface):
             num_waiting_reqs=num_waiting - num_deferred,
             num_skipped_waiting_reqs=num_deferred,
             num_preempted_reqs=num_preempted_reqs,
+            pending_prefill_tokens=self.get_pending_prefill_tokens(),
+            pending_prefill_ms=self.get_pending_prefill_ms(),
             num_kv_fetch_reqs_by_stage=self._kv_fetch_counts.copy(),
             kv_cache_usage=self.kv_cache_manager.usage,
             prefix_cache_stats=prefix_cache_stats,
@@ -3858,6 +4480,8 @@ class Scheduler(SchedulerInterface):
 
     def shutdown(self) -> None:
         logger.debug_once("[shutdown] Scheduler: start")
+        if self.prefill_target is not None:
+            self.prefill_target.stop()
         if self.kv_event_publisher:
             self.kv_event_publisher.shutdown()
         if self.ec_event_publisher:
@@ -4078,6 +4702,29 @@ class Scheduler(SchedulerInterface):
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
 
+    def _effective_long_prefill_threshold(self, num_eligible_reqs: int) -> int:
+        """Per-request prefill token cap of a step (0 = uncapped)."""
+        scheduler_config = self.scheduler_config
+        if not scheduler_config.enable_chunked_prefill or num_eligible_reqs <= 1:
+            return 0
+        threshold = scheduler_config.long_prefill_token_threshold
+        if threshold <= 0 or not self.adaptive_long_prefill_threshold:
+            return threshold
+        # Floor the cap at a fair share of the input budget so it never
+        # cuts a request below max_num_batched_tokens / num requests.
+        max_num_batched_tokens = scheduler_config.max_num_batched_tokens
+        return max(threshold, max_num_batched_tokens // num_eligible_reqs)
+
+    def collect_dp_state(self) -> Sequence[float] | None:
+        hold = self.prefill_hold
+        return hold.local_row() if hold is not None and hold.synced else None
+
+    def update_dp_state(
+        self, scheduler_states: list[list[float]], all_idle: bool
+    ) -> None:
+        if self.prefill_hold is not None:
+            self.prefill_hold.on_dp_sync(scheduler_states, idle=all_idle)
+
     def _can_start_waiting(self, request: Request) -> bool:
         """Whether `_handle_blocked_waiting_request` and the stale-output guard
         would let `request` proceed, without promoting it."""
@@ -4145,20 +4792,31 @@ class Scheduler(SchedulerInterface):
         # KV Connector:: update recv and send status from last step.
         for req_id in kv_connector_output.finished_recving or ():
             logger.debug("Finished recving KV transfer for request %s", req_id)
-            assert req_id in self.requests
             self._kv_transfer_req_ids.discard(req_id)
-            req = self.requests[req_id]
+            req = self.requests.get(req_id)
+            if req is None:
+                # The request was already freed, e.g. by a duplicate report or
+                # because its send completed first.
+                logger.debug("Ignoring finished recv for unknown request %s", req_id)
+                continue
             if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
                 self.finished_recving_kv_req_ids.add(req_id)
                 self._set_kv_fetch_stage(req, KV_FETCH_COMPLETED_WAITING)
             else:
                 assert RequestStatus.is_finished(req.status)
                 self._aborted_kv_loads.discard(req_id)
-                self._free_blocks(self.requests[req_id])
+                # Keep the blocks until the connector reports the pending send;
+                # freeing here would race the sender and leave its completion
+                # pointing at a removed request.
+                if req_id not in self.pending_kv_send_req_ids:
+                    self._free_blocks(req)
         for req_id in kv_connector_output.finished_sending or ():
             logger.debug("Finished sending KV transfer for request %s", req_id)
-            assert req_id in self.requests
-            self._free_blocks(self.requests[req_id])
+            req = self.requests.get(req_id)
+            if req is None:
+                logger.debug("Ignoring finished send for unknown request %s", req_id)
+                continue
+            self._free_blocks(req)
 
     def _update_requests_with_invalid_blocks(
         self,

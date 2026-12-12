@@ -66,8 +66,74 @@ if TYPE_CHECKING:
     VLLM_USE_FUSED_MQA_TOPK: bool = True
     VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: int = 512
     VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB: int = 2048
+    VLLM_FLASHINFER_SM120_PREFILL_IMPL: str = "auto"
+    VLLM_FLASHINFER_DSV41_SM120_CAKE: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS: int = 256
+    VLLM_FLASHINFER_DSV41_SM120_MEGA_GATE: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES: str = "plain,source,consumer"
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS: int = 64
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS: int = 8192
+    VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS: int = 2048
+    VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS: int = 0
+    VLLM_FLASHINFER_DSV41_SM120_PRECISION: str = "fp8"
+    VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE: bool = False
+    VLLM_FLASHINFER_MOE_EP_SM120: bool = False
+    VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS: str = "128"
+    VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
+    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS: int = 1024
+    VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS: int = 8192
+    VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
+    VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
+    VLLM_ADAPTIVE_VERIFICATION_ONLINE_WINDOW: int = 256
+    VLLM_ADAPTIVE_VERIFICATION_ONLINE_SAMPLE_INTERVAL: int = 0
+    VLLM_ADAPTIVE_VERIFICATION_PP_RELAY_LAG: int = 1
+    VLLM_ADAPTIVE_VERIFICATION_FILL_PADDING: bool = False
+    VLLM_ADAPTIVE_VERIFICATION_FILL_COST_RATIO: float = 0.5
+    VLLM_DP_LB_TOKEN_AWARE: bool = False
+    VLLM_DP_LB_SHARED_LOAD: bool = False
+    VLLM_DP_LB_PREFILL_TOKENS_PER_REQUEST: int = 2048
+    VLLM_DP_LB_MAX_PENDING_REQUESTS: float = 4.0
+    VLLM_PREFILL_STEP_BUDGET_MS: float = 0.0
+    VLLM_PREFILL_COST_FIXED_MS: float = 0.0
+    VLLM_PREFILL_COST_MS_PER_TOKEN: float = 0.0
+    VLLM_PREFILL_COST_MS_PER_TOKEN_CONTEXT: float = 0.0
+    VLLM_PREFILL_MIN_CHUNK_TOKENS: int = 256
+    VLLM_PREFILL_FILL_TARGET: bool = False
+    VLLM_PREFILL_TARGET_INIT_TOKENS: int = 0
+    VLLM_PREFILL_COST_FIT: bool = False
+    VLLM_PREFILL_COST_FIT_INTERVAL: int = 64
+    VLLM_PREFILL_COST_FIT_LOG: bool = True
+    VLLM_PREFILL_TARGET_UPDATE_MS: float = 200.0
+    VLLM_PREFILL_TARGET_DECODE_MS: float = 0.0
+    VLLM_PREFILL_TPOT_TARGET_MS: float = 0.0
+    VLLM_PREFILL_FILL_MIN_TOKENS: int = 0
+    VLLM_PREFILL_COMPUTE_SHARE: str = ""
+    VLLM_PREFILL_COMPUTE_HALF_LIFE: str = ""
+    VLLM_PREFILL_COMPUTE_DECODE_MS: str = ""
+    VLLM_DP_EAGER_PAD_TOKENS: int = 0
     VLLM_XPU_PP_MICROBATCH: bool = True
+    VLLM_PP_NUM_MICROBATCHES: int = 0
+    VLLM_PP_MICROBATCH_BALANCE: Literal["off", "balance", "pack"] = "off"
+    VLLM_PP_PACK_MAX_SEQS: int = 0
+    VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS: int | None = None
+    VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS: int | None = None
+    VLLM_PP_SEND_BUFFERS: int = 0
+    VLLM_PP_STEP_PROFILE_INTERVAL: int = 0
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
     VLLM_WORKER_MULTIPROC_METHOD: Literal["fork", "spawn"] = "fork"
@@ -98,6 +164,7 @@ if TYPE_CHECKING:
     VLLM_MAIN_CUDA_VERSION: str = "13.2"
     VLLM_FLOAT32_MATMUL_PRECISION: Literal["highest", "high", "medium"] = "highest"
     VLLM_BATCH_INVARIANT: bool = False
+    VLLM_GATE_LINEAR_BATCH_INVARIANT: bool = False
     VLLM_TRITON_USE_TD: bool | None = None
     VLLM_GPU_SYNC_CHECK: Literal["warn", "error"] | None = None
     MAX_JOBS: str | None = None
@@ -146,6 +213,7 @@ if TYPE_CHECKING:
     VLLM_USE_OINK_OPS: bool = False
     VLLM_MXFP4_EMULATION_DEQUANT_AT_LOAD: bool = False
     VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD: bool = True
+    VLLM_MXFP8_GEMM_BACKEND: str = "cutlass"
     VLLM_RESIDUAL_SP_MIN_TOKENS: int = 1024
     VLLM_ROCM_USE_AITER: bool = False
     VLLM_ROCM_USE_AITER_CUSTOM_AR: bool = True
@@ -188,6 +256,7 @@ if TYPE_CHECKING:
     VLLM_USE_RUST_BENCH: bool = False
     VLLM_RUST_FRONTEND_PATH: str | None = "auto"
     VLLM_SERVER_DEV_MODE: bool = False
+    VLLM_EXPOSE_DEPLOYMENT_INFO: bool = False
     VLLM_V1_OUTPUT_PROC_CHUNK_SIZE: int = 128
     VLLM_MLA_DISABLE: bool = False
     VLLM_RAY_PER_WORKER_GPUS: float = 1.0
@@ -250,6 +319,8 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_ALLREDUCE_BACKEND: Literal["auto", "trtllm", "mnnvl"] = "auto"
     VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE: int = 394 * 1024 * 1024
     VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE: bool = False
+    VLLM_MOE_AG_RS_PACKED_DISPATCH: bool = False
+    VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE: bool = False
     VLLM_XGRAMMAR_CACHE_MB: int = 512
     VLLM_REGEX_COMPILATION_TIMEOUT_S: int = 5
     VLLM_MSGPACK_ZERO_COPY_THRESHOLD: int = 256
@@ -306,6 +377,14 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_USE_SYMM_MEM: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER: bool = True
     VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC: bool = False
+    VLLM_ALLREDUCE_USE_B12X_PCIE: bool = False
+    VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES: int = 4194304
+    VLLM_ALLREDUCE_USE_B12X_PCIE_DMA: bool = False
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES: int = 4194304
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES: int = 83886080
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES: int = 8388608
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES: int = 0
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8: str = ""
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_GPT_OSS_SYSTEM_TOOL_MCP_LABELS: set[str] = set()
@@ -338,7 +417,17 @@ if TYPE_CHECKING:
     VLLM_DISABLE_DSV4_MEGAMOE_SHARED_EXPERT_FUSION: bool = False
     VLLM_SKINNY_GEMM_MAX_WEIGHT_BYTES: int = 0
     VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD: int = 256
+    VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD: int = 256
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
+    VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
+    VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
+    VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
+    VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
+    VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
+    VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
+    VLLM_DSV41_CHUNKED_AR_MOE_SPLIT: str = ""
+    VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT: str = ""
+    VLLM_B12X_PCIE_LOG_REJECTS: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -436,6 +525,19 @@ def compile_on_one_rank() -> bool:
     if not (current_platform.is_cuda_alike() or current_platform.is_xpu()):
         return False
     return os.environ.get("VLLM_COMPILE_ON_ONE_RANK", "0") == "1"
+
+
+def _pp_microbatch_balance() -> str:
+    """VLLM_PP_MICROBATCH_BALANCE: off, balance or pack ("0" and "1" are the
+    older spellings of off and balance)."""
+    value = os.getenv("VLLM_PP_MICROBATCH_BALANCE", "off")
+    mode = {"0": "off", "1": "balance"}.get(value, value)
+    if mode not in ("off", "balance", "pack"):
+        raise ValueError(
+            f"Invalid value '{value}' for VLLM_PP_MICROBATCH_BALANCE. "
+            "Valid options: off, balance, pack (or 0, 1)."
+        )
+    return mode
 
 
 def env_with_choices(
@@ -663,6 +765,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enable batch-invariant mode: deterministic results regardless of
     # batch composition. Requires NVIDIA GPU with compute capability >= 9.0.
     "VLLM_BATCH_INVARIANT": lambda: bool(int(os.getenv("VLLM_BATCH_INVARIANT", "0"))),
+    # Route the gate's bf16->fp32 router GEMM through the batch-invariant
+    # Triton persistent kernel instead of cuBLAS, whose algorithm depends on
+    # M. Unlike VLLM_BATCH_INVARIANT this leaves the rest of the stack alone.
+    # Only the cuBLAS tier is rerouted (bf16 weight, fp32 logits, no bias), so
+    # it applies where no specialized router GEMM is used, e.g. SM120; on SM90
+    # and SM100 the specialized tiers still run and this has no effect.
+    "VLLM_GATE_LINEAR_BATCH_INVARIANT": lambda: bool(
+        int(os.getenv("VLLM_GATE_LINEAR_BATCH_INVARIANT", "0"))
+    ),
     "VLLM_REPLICATE_EMBED": lambda: (
         os.getenv("VLLM_REPLICATE_EMBED", "0").strip().lower() in ("1", "true")
     ),
@@ -977,6 +1088,54 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_XPU_PP_MICROBATCH": lambda: bool(
         int(os.getenv("VLLM_XPU_PP_MICROBATCH", "1"))
     ),
+    # V2 runner + PP + async scheduling: decode microbatches M. Each request
+    # decodes every M steps, the sampled-token ring is M deep and M + 1 batches
+    # are in flight. 0 (default) is pipeline_parallel_size; larger values fill
+    # a pipeline whose round trip through the stages exceeds one microbatch
+    # step, at the cost of M x step time per token and smaller microbatches.
+    # Read by the scheduler and every worker: set it for the whole server.
+    "VLLM_PP_NUM_MICROBATCHES": lambda: int(os.getenv("VLLM_PP_NUM_MICROBATCHES", "0")),
+    # V2 runner + PP + async scheduling: how decode requests are spread over the
+    # decode microbatches (the requests decoded in alternating steps). A burst
+    # of requests that start decoding in one step otherwise stays in one
+    # microbatch, and every other step reaches the stages nearly empty.
+    # "balance" (or "1") keeps the microbatches the same size. "pack" gathers
+    # the decodes in the fullest microbatch, so the other steps carry no decode
+    # and a small prefill chunk fits in the idle time of a stage. "off" (or
+    # "0", the default) leaves the assignment alone.
+    "VLLM_PP_MICROBATCH_BALANCE": lambda: _pp_microbatch_balance(),
+    # "pack" mode: most decode requests one microbatch holds before the rest
+    # go to the next fullest one. 0 never spills over, which is what the
+    # scheduler's max_num_seqs (total running requests) allows anyway.
+    "VLLM_PP_PACK_MAX_SEQS": lambda: int(os.getenv("VLLM_PP_PACK_MAX_SEQS", "0")),
+    # "pack" mode: most prefill tokens a step may carry, in steps that have
+    # decodes to run (DECODE_STEP) and in steps that have none (FREE_STEP). The
+    # decode step is on the critical path of every decoding request, so each
+    # prefill token there adds to TPOT; a free step only has to fit in the idle
+    # time of a stage. 0 defers the prefill of that kind of step. Unset: the
+    # decode step takes --long-prefill-token-threshold (or
+    # --max-num-batched-tokens without it), the free step
+    # --max-num-batched-tokens.
+    "VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS": lambda: maybe_convert_int(
+        os.environ.get("VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS", None)
+    ),
+    "VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS": lambda: maybe_convert_int(
+        os.environ.get("VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS", None)
+    ),
+    # Number of send buffers per non-last PP rank. 0 waits for the previous
+    # step's intermediate-tensor send before each forward (default). N >= 1
+    # copies each step's payload into one of N preallocated buffers and waits
+    # only for the send that last used that buffer, so a stage can run up to
+    # N steps ahead of its successor's receives.
+    "VLLM_PP_SEND_BUFFERS": lambda: int(os.getenv("VLLM_PP_SEND_BUFFERS", "0")),
+    # Log per-rank PP step timings (GPU time from CUDA events: step cadence,
+    # execute, receive and send waits, sampling, drafting) averaged over this
+    # many steps. With data parallelism it also reports the per-step DP
+    # all-reduce: the host's wait and the stream's idle time during it. 0
+    # disables it.
+    "VLLM_PP_STEP_PROFILE_INTERVAL": lambda: int(
+        os.getenv("VLLM_PP_STEP_PROFILE_INTERVAL", "0")
+    ),
     # When True, GroupCoordinator constructs its CPU/device subgroups via
     # ``torch.distributed.split_group(backend=...)``
     # and ``init_distributed_environment`` initializes the default PG with
@@ -1163,6 +1322,233 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB": lambda: int(
         os.getenv("VLLM_SPARSE_INDEXER_MAX_DECODE_LOGITS_MB", "2048")
     ),
+    # FlashInfer SM120 sparse-MLA prefill kernel selection: "auto", "swapab"
+    # or "mg". Only used by the DeepSeek-V4.1 FP4 extra-cache path.
+    "VLLM_FLASHINFER_SM120_PREFILL_IMPL": lambda: os.getenv(
+        "VLLM_FLASHINFER_SM120_PREFILL_IMPL", "auto"
+    ),
+    # Sparse-MLA decode backend for the DeepSeek-V4.1 FP4 extra-cache path on
+    # SM120: FlashInfer's `backend="cake"` kernels, which read the footer-scale
+    # KV layout, instead of the default inline-scale sparse kernels. Changes the
+    # KV cache layout, so the two settings cannot share a cache.
+    "VLLM_FLASHINFER_DSV41_SM120_CAKE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_CAKE", "0"))
+    ),
+    # Decode rows one cake launch takes (default 256). A wider step runs the
+    # cake kernels in several launches of this size, so cake still covers it.
+    # The split-K scratch of one launch is held per device and grows with this
+    # value (about 0.67 GB per 256 rows at 64 heads, main topk 512 + extra
+    # topk 2048).
+    "VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS", "256")
+    ),
+    # Opt-in SM120 routing: run the DeepSeek-V4.1 gate as FlashInfer's fused
+    # square-root-softplus gate (`experimental.sm12x_mega_gate`) instead of a
+    # separate gate GEMM plus top-k. Falls back to the stock router whenever
+    # the shape, dtype, or parallel layout is outside the fused kernel's
+    # contract. Off keeps the stock router.
+    "VLLM_FLASHINFER_DSV41_SM120_MEGA_GATE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_MEGA_GATE", "0"))
+    ),
+    # Opt-in SM120 indexer decode logits: compute the paged FP8 MQA logits with
+    # FlashInfer's SM120 kernels instead of DeepGEMM's. The two agree bit for
+    # bit except where logits cancel to near zero; off keeps DeepGEMM.
+    "VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_INDEXER_LOGITS", "0"))
+    ),
+    # Opt-in SM120 fused indexer top-k: score the decode indexer, apply the
+    # two-level candidate selection and select the exact top-k in one
+    # FlashInfer SM120 kernel (`flashinfer.dsa_indexer.dsa_indexer_det_topk`)
+    # instead of the paged logits + candidate mask + top-k chain. The fused
+    # kernel returns the same top-k set in an unspecified order, so its
+    # numerics can differ from the chain's; off keeps the chain.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK", "0"))
+    ),
+    # Which indexer roles the fused kernel may replace: a comma-separated
+    # subset of `plain` (layers before the candidate source), `source` (the
+    # candidate source) and `consumer` (layers after it). A static choice, so
+    # it also applies to FULL CUDA graphs, whose indexer is captured.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_ROLES",
+        "plain,source,consumer",
+    ),
+    # Row ceiling for the fused kernel on the `plain` and `consumer` roles: a
+    # captured decode graph above it falls back to the chain, where the fused
+    # kernel loses at large batches. `source` always fuses, since it wins at
+    # every shape. The captured graph's row count (`batch * next_n`) is fixed,
+    # so this is a per-graph static choice, not a per-replay one.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS": lambda: int(
+        os.getenv(
+            "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_MAX_ROWS",
+            "64",
+        )
+    ),
+    # Prefill form of the same kernel: the ragged `dsa_indexer_det_topk` entry
+    # point scores flat queries against flat keys with `cu_seqlens` and
+    # `q_causal_offsets`, replacing the dense paged-logits + top-k chain on the
+    # plain indexer layers. Off keeps the dense path.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL", "0"))
+    ),
+    # Also fuse the candidate source/consumer prefill layers, which otherwise
+    # need the full logits. Requires the ragged candidate form of the SM120
+    # kernel (FlashInfer 0.7.7+); off keeps them dense.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES": lambda: bool(
+        int(
+            os.getenv(
+                "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_CANDIDATES",
+                "0",
+            )
+        )
+    ),
+    # Shortest prefill key segment the ragged fused kernel takes on the plain
+    # and consumer layers; shorter chunks stay dense, where the fused kernel's
+    # per-row setup is not amortized. The candidate source skips this floor.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS": lambda: int(
+        os.getenv(
+            "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_KEYS",
+            "8192",
+        )
+    ),
+    # Fewest prefill query rows the ragged fused kernel takes below 64K keys on
+    # the plain and consumer layers; short chunks score too little per launch,
+    # where the dense path is cheaper. At 64K keys and above the fused kernel
+    # wins at every row count. The candidate source skips this floor.
+    "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS": lambda: int(
+        os.getenv(
+            "VLLM_FLASHINFER_DSV41_SM120_FUSED_INDEXER_TOPK_PREFILL_MIN_ROWS",
+            "2048",
+        )
+    ),
+    # Opt-in SM120 main-cache writer: publish the 528-byte V4.1 latent with
+    # FlashInfer's `dsv41_fp8_quantize_*` kernels instead of the Triton
+    # RoPE + MXFP8 insert. Off keeps the Triton writer.
+    "VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_FP8_CACHE_WRITER", "0"))
+    ),
+    # Pad every SM120 sparse-MLA wrapper call to at least this many query rows
+    # (0 = off). FlashInfer runs at most 64 rows on its split-K decode kernel
+    # and more on its prefill kernel; the two, and the decode kernel across row
+    # counts, round differently, so a verify step and the prefill of the same
+    # context disagree. With 65 every call takes the prefill kernel, whose
+    # per-row result does not depend on the row count. Padded rows read no KV.
+    "VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS", "0")
+    ),
+    # Compute route of the SM120 sparse-MLA wrapper (prefill, and decode
+    # without CAKE): "fp8" (default, unchanged) or "bf16", which dequantizes
+    # the UE8M0 records and computes in BF16 (more accurate, possibly slower
+    # in prefill). The CAKE decode kernel always computes in BF16.
+    "VLLM_FLASHINFER_DSV41_SM120_PRECISION": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_PRECISION", "fp8"
+    ),
+    # Opt-in SM12x MoE GEMM for DeepSeek-V4/V4.1 MXFP4 experts under
+    # moe_backend=auto: try FlashInfer's CUTLASS grouped GEMM (MXFP4 weights x
+    # MXFP8 activations, the backend SGLang uses on SM120) before the usual
+    # list (DeepGEMM MXFP4, Marlin, ...). --moe-backend flashinfer_cutlass
+    # selects it explicitly without this switch.
+    "VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE", "0"))
+    ),
+    # Opt-in: let --moe-backend flashinfer_moe_ep_cutedsl run on SM120 with
+    # FlashInfer's MXFP4 x MXFP8 CuTeDSL megakernel (dispatch, expert GEMMs
+    # and combine in one kernel over PCIe P2P). Off, SM120 stays unsupported
+    # by that backend.
+    "VLLM_FLASHINFER_MOE_EP_SM120": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_MOE_EP_SM120", "0"))
+    ),
+    # Extra per-rank token capacities (comma list) of the SM120 megakernel's
+    # workspaces, besides the full one; each one costs a kernel frontend setup
+    # per MoE layer at startup. Empty keeps the full workspace only.
+    "VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS": lambda: os.getenv(
+        "VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS", "128"
+    ),
+    # Opt-in SM12x mHC: run the DeepSeek-V4.1 lagged mHC pre and shifted
+    # post+pre on FlashInfer's b12x `norm.mhc` kernels instead of TileLang.
+    # Calls outside b12x's contract (first layer, hidden sizes other than
+    # 4096/5120/7168, non-production eps/Sinkhorn recipe, more than
+    # ..._B12X_MHC_MAX_TOKENS tokens) keep TileLang.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_MHC": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_MHC", "0"))
+    ),
+    # Largest token count the b12x mHC kernels take (power-of-two plan
+    # buckets from 16 up to it, all prepared on first use).
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS", "8192")
+    ),
+    # Opt-in SM12x WO projection: run the DeepSeek-V4.1 inverse RoPE, WO-A and
+    # WO-B on FlashInfer's b12x `gemm.wo_projection` kernels. Needs native
+    # MXFP8 (32x32) wo_a/wo_b weights and keeps one extra FP8 copy of them per
+    # layer; batches above ..._B12X_WO_PROJ_MAX_TOKENS and GEMM-RS layers keep
+    # the stock path.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ", "0"))
+    ),
+    # Largest token count the b12x WO projection takes (exact plans 1..8 and
+    # dynamic power-of-two buckets up to it, all prepared on first use).
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "512")
+    ),
+    # Opt-in SM12x MoE combine over PCIe: `fp8` or `bf16` replaces the
+    # allgather_reducescatter backend's reduce-scatter with FlashInfer's b12x
+    # two-shot reduce-scatter (FP8 per-token transport, lossy; or BF16
+    # transport with FP32 accumulation) when every rank holds the same token
+    # count. Empty (default) keeps NCCL.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS", ""
+    ),
+    # Largest per-rank token count the b12x PCIe reduce-scatter takes; sizes
+    # its IPC staging buffers.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x MoE dispatch over PCIe: the allgather_reducescatter
+    # backend's dispatch all-gather on b12x's BF16 two-shot all-gather (a
+    # verbatim 16-byte copy, so any packed dtype is exact; 4 ranks only) when
+    # every rank holds the same token count, at most ..._AG_MAX_TOKENS.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG", "0"))
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x sequence-parallel collectives over PCIe: `bf16` (TP4; exact
+    # all-gather, FP32-accumulated reduce-scatter) or `fp8` (TP2/4/8; per-token
+    # FP8 transport, lossy) for the TP group's custom all-gather and
+    # reduce-scatter (sp_all_gather / sp_reduce_scatter). Empty keeps the rest.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP", ""
+    ),
+    # Largest per-rank token count of those collectives; sizes their staging.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS", "1024")
+    ),
+    # Opt-in SM12x expert-parallel MoE: with EP (no EPLB) over DP with the
+    # allgather_reducescatter backend, or over a TP group without all2all
+    # kernels, select the b12x W4A16 MXFP4 experts and run them through b12x
+    # `moe.ep_moe` (replicated BF16 tokens, rank-local partial sums; the
+    # reduce-scatter or all-reduce sums them). It is tried
+    # first under moe_backend=auto and is the only b12x variant under
+    # moe_backend=b12x; unsupported configs fall through to the usual list.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE", "0"))
+    ),
+    # Largest gathered token count one b12x EP MoE launch takes (exact plans
+    # 1..8, power-of-two buckets up to it); larger batches run in chunks.
+    "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS", "8192")
+    ),
+    # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
+    # short-context top-k fast path in steps that carry decode rows (default
+    # 1). The default top-k kernels (prefill and persistent top-k, candidate
+    # selection) list a short row ascending, the same as the fast path, so this
+    # only skips work. Set 0 with the `flashinfer` indexer decode backend,
+    # whose CUB top-k is unordered: those steps then run the full scoring path
+    # so a decode row's candidate order matches its captured step.
+    "VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE": lambda: bool(
+        int(os.getenv("VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE", "1"))
+    ),
     # KV context length each adaptive-verification profiling request pretends to
     # carry, so the profiled step reads a realistic amount of cache.
     # Raise it for long-context deployments, where step cost is dominated by
@@ -1170,6 +1556,216 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Clamped to max_model_len - query_len. Default: 8192 tokens
     "VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN": lambda: int(
         os.getenv("VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN", "8192")
+    ),
+    # How often live decode steps refresh the adaptive-verification cost
+    # tables from measured timings. 0 keeps the startup profile only.
+    "VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL": lambda: int(
+        os.getenv("VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL", "0")
+    ),
+    # Runner steps between the timed steps that feed that refresh; 0 takes a
+    # 64th of the refresh interval. Each size needs a few timings before it
+    # replaces its startup cost, so a long interval wants a short sampling one.
+    "VLLM_ADAPTIVE_VERIFICATION_ONLINE_SAMPLE_INTERVAL": lambda: int(
+        os.getenv("VLLM_ADAPTIVE_VERIFICATION_ONLINE_SAMPLE_INTERVAL", "0")
+    ),
+    # Timed samples kept per (request count / token count) bucket when
+    # refreshing the tables. Larger windows track slower drift but react less
+    # to a sudden change in step cost.
+    "VLLM_ADAPTIVE_VERIFICATION_ONLINE_WINDOW": lambda: int(
+        os.getenv("VLLM_ADAPTIVE_VERIFICATION_ONLINE_WINDOW", "256")
+    ),
+    # With pipeline parallelism, how many steps before the newest relay of the
+    # drafter's confidences a non-last stage's trim may read. 0 waits for the
+    # newest one, which serializes the stages; the value is capped at the
+    # decode stagger minus one.
+    "VLLM_ADAPTIVE_VERIFICATION_PP_RELAY_LAG": lambda: int(
+        os.getenv("VLLM_ADAPTIVE_VERIFICATION_PP_RELAY_LAG", "1")
+    ),
+    # Data-parallel load balancing by pending prefill work. By default a new
+    # request goes to the engine with the fewest waiting + running requests.
+    # With this set, the prefill an engine reports it has not finished adds to
+    # its score, so a long prompt avoids an engine already busy prefilling. The
+    # engine reports the remainder after cache hits, so a cached prompt costs
+    # only what it still has to compute (a request that has not been scheduled
+    # yet counts in full). With VLLM_PREFILL_STEP_BUDGET_MS set, that remainder
+    # is priced in modelled milliseconds and measured in steps of the budget,
+    # so what is left of a long-context prompt weighs by its cost; without a
+    # budget it is priced in VLLM_DP_LB_PREFILL_TOKENS_PER_REQUEST tokens.
+    # Admit extra drafts into the rows a FULL cudagraph pads anyway (under DP,
+    # up to the largest rank's size). Off by default: padded rows are cheaper
+    # than real ones, so the extra drafts are not free.
+    "VLLM_ADAPTIVE_VERIFICATION_FILL_PADDING": lambda: bool(
+        int(os.getenv("VLLM_ADAPTIVE_VERIFICATION_FILL_PADDING", "0"))
+    ),
+    # With FILL_PADDING: the part of a real row's forward cost that a filled row
+    # adds, because the graph runs a padded row anyway and only attention, which
+    # a padded row has no context for, differs. A draft is admitted while its
+    # survival probability is at least the step's best accepted tokens per ms
+    # times (this ratio times the average forward price of the drafts left, plus
+    # the measured sampler price of a logit row). 0 makes the forward free.
+    "VLLM_ADAPTIVE_VERIFICATION_FILL_COST_RATIO": lambda: float(
+        os.getenv("VLLM_ADAPTIVE_VERIFICATION_FILL_COST_RATIO", "0.5")
+    ),
+    "VLLM_DP_LB_TOKEN_AWARE": lambda: bool(
+        int(os.getenv("VLLM_DP_LB_TOKEN_AWARE", "0"))
+    ),
+    # With several API servers on one host, let them share their per-engine
+    # in-flight and pending-prefill figures through shared memory, so each routes
+    # from every server's dispatches rather than its own scaled by the server
+    # count. Default: off.
+    "VLLM_DP_LB_SHARED_LOAD": lambda: bool(
+        int(os.getenv("VLLM_DP_LB_SHARED_LOAD", "0"))
+    ),
+    # With VLLM_DP_LB_TOKEN_AWARE: how many pending prefill tokens weigh as much
+    # as one waiting/running request in an engine's score.
+    "VLLM_DP_LB_PREFILL_TOKENS_PER_REQUEST": lambda: int(
+        os.getenv("VLLM_DP_LB_PREFILL_TOKENS_PER_REQUEST", "2048")
+    ),
+    # With VLLM_DP_LB_TOKEN_AWARE: the most requests one engine's pending
+    # prefill may weigh, so a single long prompt cannot make that engine
+    # unroutable for the length of its prefill. The default bounds it at four
+    # requests. Raise it when long prompts are rare and the other ranks have
+    # spare capacity: with 2048 tokens per request, four requests saturate at
+    # 8K tokens, so every longer prompt scores alike and the router cannot tell
+    # a 16K prompt from a 128K one. 0 removes the cap.
+    "VLLM_DP_LB_MAX_PENDING_REQUESTS": lambda: float(
+        os.getenv("VLLM_DP_LB_MAX_PENDING_REQUESTS", "4")
+    ),
+    # Time budget in milliseconds of one scheduler step. When positive, the
+    # scheduler caps the prefill tokens a step carries so the modelled step time
+    # stays within it: fixed + per_token * (decode + prefill tokens)
+    # + per_token_context * prefill * (context + prefill / 2). 0 keeps the
+    # fixed max_num_batched_tokens cap. The cost coefficients below have no
+    # defaults to guess from and must be fitted on the deployment.
+    "VLLM_PREFILL_STEP_BUDGET_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_STEP_BUDGET_MS", "0")
+    ),
+    # Step time independent of the token count, in milliseconds.
+    "VLLM_PREFILL_COST_FIXED_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_COST_FIXED_MS", "0")
+    ),
+    # Milliseconds one token adds to a step (required when the budget is set).
+    "VLLM_PREFILL_COST_MS_PER_TOKEN": lambda: float(
+        os.getenv("VLLM_PREFILL_COST_MS_PER_TOKEN", "0")
+    ),
+    # Milliseconds a prefill token adds per token of context it attends over.
+    # 0 models a cost independent of the context length.
+    "VLLM_PREFILL_COST_MS_PER_TOKEN_CONTEXT": lambda: float(
+        os.getenv("VLLM_PREFILL_COST_MS_PER_TOKEN_CONTEXT", "0")
+    ),
+    # Fewest prefill tokens a step with a time budget still carries, so a
+    # prefill advances when decodes alone fill the budget. Across data parallel
+    # ranks the chunk size is the group's smallest, agreed with the DP state
+    # sync, so a step does not wait on one rank's longer chunk.
+    "VLLM_PREFILL_MIN_CHUNK_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_MIN_CHUNK_TOKENS", "256")
+    ),
+    # With VLLM_PREFILL_STEP_BUDGET_MS: size every step's prefill chunk to fill
+    # the step to a shared token target instead of pricing it with the cost
+    # model. A rank takes `target - its decode tokens` of prefill, so ranks end
+    # their steps together and a rank with few decodes fills the room it would
+    # pad. The budget is then the step period the target steers toward. A chunk
+    # is still capped by what its attention over the context costs in the
+    # budget left after the target's token cost, so a rank with a long context
+    # does not hold the others to its chunk, and they do not hold it to theirs.
+    # With VLLM_PREFILL_TPOT_TARGET_MS set, chunks are sized by that decode
+    # latency target instead, and no step budget or token target is used.
+    "VLLM_PREFILL_FILL_TARGET": lambda: bool(
+        int(os.getenv("VLLM_PREFILL_FILL_TARGET", "0"))
+    ),
+    # Starting value of that target in tokens; 0 is a quarter of
+    # --max-num-batched-tokens.
+    "VLLM_PREFILL_TARGET_INIT_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_TARGET_INIT_TOKENS", "0")
+    ),
+    # How often a background thread moves the target toward the budget, in
+    # milliseconds. The scheduler only reads the current value; the cost fit
+    # round moves the target from the merged steps of the DP group as well.
+    "VLLM_PREFILL_TARGET_UPDATE_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_TARGET_UPDATE_MS", "200")
+    ),
+    # With VLLM_PREFILL_FILL_TARGET: the step period the target steers toward
+    # while the recent steps carry decode tokens, so a long prefill is split
+    # into steps that leave the decodes waiting for this period rather than the
+    # whole budget. With no decodes in the recent steps it steers toward the
+    # budget again, where a bigger chunk costs nothing else. 0 (default) uses
+    # the budget in both cases.
+    "VLLM_PREFILL_TARGET_DECODE_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_TARGET_DECODE_MS", "0")
+    ),
+    # With VLLM_PREFILL_FILL_TARGET: size prefill chunks by one decode latency
+    # target instead of the token target. While any request on the rank is
+    # decoding, a step's chunk is the largest whose modelled step time (the
+    # VLLM_PREFILL_COST_* model, kept current by VLLM_PREFILL_COST_FIT) keeps a
+    # decoding request's step-to-step interval within this many milliseconds;
+    # under PP that interval spans one step per decode microbatch, so a step
+    # gets this target over their count. With no request decoding, a step takes
+    # up to --max-num-batched-tokens, since nobody waits on it. The DP group
+    # agrees on its smallest cap, so a rank without decodes does not hold
+    # another rank's decodes. Replaces VLLM_PREFILL_STEP_BUDGET_MS and
+    # VLLM_PREFILL_TARGET_DECODE_MS for chunk sizing. With speculative decoding
+    # the per-token TPOT is this interval over the tokens a step accepts.
+    # 0 (default) keeps the token target.
+    # With VLLM_PREFILL_FILL_TARGET: the fewest prefill tokens a step's chunk
+    # may be cut to. The token target never drops below it (it then moves
+    # between this and its ceiling, the largest captured prefill graph or
+    # --max-num-batched-tokens), and neither the decodes of a step, the
+    # attention cost of a long context, nor the TPOT target cuts a chunk below
+    # it, except that under a TPOT target the floor never makes a step's
+    # modelled time longer than the whole target. 0 (default) keeps the floors
+    # of VLLM_PREFILL_MIN_CHUNK_TOKENS (chunks) and twice that, at least 512
+    # (the token target).
+    "VLLM_PREFILL_FILL_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_PREFILL_FILL_MIN_TOKENS", "0")
+    ),
+    "VLLM_PREFILL_TPOT_TARGET_MS": lambda: float(
+        os.getenv("VLLM_PREFILL_TPOT_TARGET_MS", "0")
+    ),
+    # Adaptive compute fairness between local prefill and decode. The value is
+    # the target fraction of contended model-execution time for prefill:
+    # "auto", a number strictly between 0 and 1, or off/empty for the default
+    # scheduler behavior. The matching CLI flag is --prefill-compute-share and
+    # wins over this value when both are set.
+    "VLLM_PREFILL_COMPUTE_SHARE": lambda: os.getenv("VLLM_PREFILL_COMPUTE_SHARE", ""),
+    # Response half-life of the automatic share: "smooth" (2 s), "responsive"
+    # (0.5 s), or a positive number of seconds. Only valid with share "auto".
+    "VLLM_PREFILL_COMPUTE_HALF_LIFE": lambda: os.getenv(
+        "VLLM_PREFILL_COMPUTE_HALF_LIFE", ""
+    ),
+    # Decode step interval, in milliseconds, above which the share is
+    # enforced. 0 (the default) always enforces it. The interval is measured
+    # between decode completions while decode stays runnable, so prefill-only
+    # idle time does not count as decode latency.
+    "VLLM_PREFILL_COMPUTE_DECODE_MS": lambda: os.getenv(
+        "VLLM_PREFILL_COMPUTE_DECODE_MS", ""
+    ),
+    # Data parallel, V2 model runner: run a step eager instead of on a
+    # PIECEWISE CUDA graph when the graph would pad at least this many rows
+    # over the whole DP group. A graph pads every rank to the largest rank's
+    # graph size G, and every padded row is carried by each MoE all-gather and
+    # combine; eager runs each rank at its own graph-grid size instead, for a
+    # roughly fixed launch cost. The group's padding is
+    # `dp_size * G - sum(grid size of each rank's tokens)`, computed from the
+    # DP all-reduce so every rank decides alike. FULL decode graphs are never
+    # skipped. Set it to the launch cost over the per-row transfer cost of a
+    # step (about 4096 on PCIe SM120 with DP4); 0 (default) disables it.
+    "VLLM_DP_EAGER_PAD_TOKENS": lambda: int(os.getenv("VLLM_DP_EAGER_PAD_TOKENS", "0")),
+    # With VLLM_PREFILL_STEP_BUDGET_MS: fit the cost model's three coefficients
+    # (the VLLM_PREFILL_COST_* values are then the starting point, and the fit
+    # only keeps them valid) to the measured step periods while
+    # serving. Across data parallel ranks the steps are exchanged over an
+    # asynchronous CPU collective, so every rank installs the same coefficients
+    # at the same step. Default: off.
+    "VLLM_PREFILL_COST_FIT": lambda: bool(int(os.getenv("VLLM_PREFILL_COST_FIT", "0"))),
+    # Steps between two fits (and, across ranks, between the exchanges). Must be
+    # equal on every DP rank.
+    "VLLM_PREFILL_COST_FIT_INTERVAL": lambda: int(
+        os.getenv("VLLM_PREFILL_COST_FIT_INTERVAL", "64")
+    ),
+    # With VLLM_PREFILL_COST_FIT: log each fit round whose coefficients moved
+    # by more than 5%. Default: on; set to 0 to keep the log quiet.
+    "VLLM_PREFILL_COST_FIT_LOG": lambda: bool(
+        int(os.getenv("VLLM_PREFILL_COST_FIT_LOG", "1"))
     ),
     # If set, the OpenAI API server will stay alive even after the underlying
     # AsyncLLMEngine errors and stops serving requests
@@ -1354,6 +1950,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_MXFP8_EMULATION_DEQUANT_AT_LOAD", "True").lower()
         in ("true", "1")
     ),
+    # GEMM runner the FlashInfer MXFP8 linear kernel passes to
+    # `flashinfer.mm_mxfp8`. "cutlass" pins one runner and skips FlashInfer's
+    # per-shape autotuner; "auto" lets it pick per shape (CUDA/ROCm `cudnn` on
+    # SM12x, where it is 2-7x faster than the pinned CUTLASS runner for the
+    # small-M decode GEMMs). See docs/configuration/env_vars.md.
+    "VLLM_MXFP8_GEMM_BACKEND": lambda: os.getenv("VLLM_MXFP8_GEMM_BACKEND", "cutlass"),
     # Minimum tokens per forward for residual sequence parallelism in supported
     # models Default: 1024;
     "VLLM_RESIDUAL_SP_MIN_TOKENS": lambda: int(
@@ -1638,6 +2240,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # some additional endpoints for developing and debugging,
     # e.g. `/reset_prefix_cache`, and default `--enable-scale-out` to on
     "VLLM_SERVER_DEV_MODE": lambda: bool(int(os.getenv("VLLM_SERVER_DEV_MODE", "0"))),
+    # If set, expose deployment details through the API: the exact version and
+    # commit, parallelism in `system_fingerprint`, `vllm:cache_config_info`,
+    # KV connector metrics, and `/server_info`. Disabled by default so that
+    # clients cannot fingerprint the deployment.
+    "VLLM_EXPOSE_DEPLOYMENT_INFO": lambda: bool(
+        int(os.getenv("VLLM_EXPOSE_DEPLOYMENT_INFO", "0"))
+    ),
     # Controls the maximum number of requests to handle in a
     # single asyncio task when processing per-token outputs in the
     # V1 AsyncLLM interface. It is applicable when handling a high
@@ -2050,6 +2659,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_A2A_LOW_PRECISION_COMBINE", "0"))
     ),
+    # Pack the `dispatch` tensors of the allgather-reducescatter MoE all2all
+    # backend (hidden states, top-k weights/ids, and any per-token extras) into
+    # one buffer so the AllGatherv moves them in a single collective. With
+    # ragged per-rank token counts the ragged AllGatherv is emulated with one
+    # broadcast per rank, so packing cuts N x world_size broadcasts down to
+    # world_size. Numerically identical either way. Default off.
+    "VLLM_MOE_AG_RS_PACKED_DISPATCH": lambda: bool(
+        int(os.getenv("VLLM_MOE_AG_RS_PACKED_DISPATCH", "0"))
+    ),
+    # Combine of the allgather-reducescatter MoE all2all backend: sum the
+    # ranks' partial expert outputs in a fixed rank order (fp32 accumulator)
+    # after an all-to-all, instead of NCCL's reduce-scatter. NCCL adds the
+    # partials in an order set by the destination rank, so with three or more
+    # ranks a token's output can move by one ulp when it lands on another
+    # rank (e.g. a sequence-parallel shard boundary shifting with the batch).
+    # Same bytes on the wire as the ring reduce-scatter. Default off.
+    "VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE": lambda: bool(
+        int(os.getenv("VLLM_MOE_AG_RS_FIXED_ORDER_COMBINE", "0"))
+    ),
     # Control the maximum number of tokens per expert supported by the
     # NVFP4 MoE CUTLASS Kernel. This value is used to create a buffer for
     # the blockscale tensor of activations NVFP4 Quantization.
@@ -2191,6 +2819,62 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # integration is being qualified.
     "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": lambda: bool(
         int(os.getenv("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "0"))
+    ),
+    # Opt-in SM12x TP all-reduce over PCIe: FlashInfer's b12x
+    # `comm.pcie.AllReduce` oneshot runtime (TP2/4/6/8, one node) for
+    # all-reduces whose row count is a CUDA graph capture size and whose size
+    # is at most VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES; others keep NCCL. Takes
+    # precedence over VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC when both are set.
+    "VLLM_ALLREDUCE_USE_B12X_PCIE": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE", "0"))
+    ),
+    # Largest all-reduce (bytes) the b12x PCIe all-reduce takes; also sizes its
+    # IPC staging buffers. 4 MiB covers a 384-row BF16 decode step at hidden
+    # 5120 (3.75 MiB).
+    "VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_MAX_BYTES", "4194304")
+    ),
+    # Opt-in SM12x TP all-reduce over PCIe for prefill sizes: FlashInfer's
+    # b12x `comm.pcie.DmaAllReduce` copy-engine ring (TP2/4/6/8, one node) for
+    # contiguous all-reduces of
+    # VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES..._MAX_BYTES. Checked after the
+    # b12x oneshot all-reduce and before the other backends. The wire is
+    # lossless BF16/FP16 unless a compressed mode is selected below.
+    "VLLM_ALLREDUCE_USE_B12X_PCIE_DMA": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_USE_B12X_PCIE_DMA", "0"))
+    ),
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MIN_BYTES", "4194304")
+    ),
+    # Also sizes the IPC ring scratch (2 * (TP - 1) / TP of it). 80 MiB covers
+    # an 8192-token BF16 prefill all-reduce at hidden 5120.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_MAX_BYTES", "83886080")
+    ),
+    # Largest eager all-reduce (bytes) the b12x DMA all-reduce serves from its
+    # pre-captured replay rings (capped at ..._DMA_MAX_BYTES; the replay
+    # buffers take twice it per dtype). Larger eager calls launch the ring
+    # directly; 0 disables replay.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES", "8388608")
+    ),
+    # Eager (non-captured) calls below this many bytes keep the next
+    # all-reduce backend; 0 keeps the DMA for every eager size. Captured
+    # graphs ignore it. The DMA's eager launch has a ~0.4-0.8 ms floor on
+    # SM120, so 1.3-10.5 MB lose to NCCL; the measured crossover is about
+    # 24 MiB for i8_ring and 15 MiB for the lossless wire.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES": lambda: int(
+        os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES", "0")
+    ),
+    # Compressed wire mode for the b12x DMA all-reduce: "off" (default,
+    # lossless BF16/FP16), "ag", "ring", "a2a", "i8", "i8_ring", "i8_a2a",
+    # "mx", "mx_ring", or "mx_a2a". The i8/mx modes are lossy and only apply
+    # to BF16 all-reduces whose per-rank shard is a multiple of 128 elements;
+    # other calls keep the lossless path. When unset, b12x's own
+    # B12X_PCIE_DMA_FP8 is honored, and an empty value keeps the lossless
+    # wire. The CLI has no flag for this: it is an environment-only switch.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8": lambda: os.getenv(
+        "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8", ""
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(
@@ -2367,6 +3051,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD": lambda: int(
         int(os.getenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256))
     ),
+    # Decode steps replay FULL graphs, where the MoE all-to-all is also on the
+    # critical path, so the useful cutoff can differ from the prefill one. The
+    # cutoff applies while the FULL graph is recorded, since replay runs no
+    # Python. Unset falls back to VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD.
+    "VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD": lambda: int(
+        int(
+            os.getenv(
+                "VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD",
+                os.getenv("VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD", 256),
+            )
+        )
+    ),
     # Token-count cutoff for multi-stream overlap of the attention input
     # GEMM with auxiliary GEMMs (e.g. fused_wqa_wkv overlapped with indexer
     # weights / kv-score projections in DeepSeek-V4). At or below this many
@@ -2377,6 +3073,66 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for the default value of 1024 tokens.
     "VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD": lambda: int(
         os.getenv("VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD", "1024")
+    ),
+    # DeepSeek-V4.1 decode overlap experiments, off by default.
+    # EARLY_PDL_TRIGGER: the TileLang mHC kernels and the fused Q/KV norm +
+    # MXFP8 quant trigger their PDL dependents right after their own
+    # grid-dependency wait instead of after their last store, so a dependent
+    # launched with PDL runs the part before its own wait (e.g. loading its
+    # weights) while they finish. Dependents still wait for their inputs.
+    "VLLM_DSV41_EARLY_PDL_TRIGGER": lambda: bool(
+        int(os.getenv("VLLM_DSV41_EARLY_PDL_TRIGGER", "0"))
+    ),
+    # INDEXER_Q_OVERLAP: project the sparse indexer's queries (wq_b, RoPE and
+    # quant) on an aux stream beside the attention Q chain and the compressor,
+    # instead of after the Q chain. FULL CUDA graph capture only; at most
+    # VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD tokens.
+    "VLLM_DSV41_INDEXER_Q_OVERLAP": lambda: bool(
+        int(os.getenv("VLLM_DSV41_INDEXER_Q_OVERLAP", "0"))
+    ),
+    # ENGRAM_KV_LOOKAHEAD: before the layer that precedes an Engram layer, run
+    # that Engram's wkv on a side stream, so it overlaps the preceding layer.
+    # 1: only the GEMM moves; the row and output all-gathers stay on the main
+    # stream. 2: the row gather, GEMM and output gather all move, the gathers
+    # on the side stream's own NCCL communicator. FULL CUDA graph capture only.
+    "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: int(
+        os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
+    ),
+    # CHUNKED_AR_TOKENS: batches of at least this many tokens produce the
+    # attention output projection (wo_b), the MoE output and the Engram wkv
+    # in CHUNKED_AR_CHUNKS row chunks, each chunk's TP collective (all-reduce,
+    # or Engram's all-gathers) running on a side stream beside another
+    # chunk's compute. 0 disables it.
+    "VLLM_DSV41_CHUNKED_AR_TOKENS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_TOKENS", "0")
+    ),
+    "VLLM_DSV41_CHUNKED_AR_CHUNKS": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_CHUNKS", "2")
+    ),
+    # CUDA priority of the CHUNKED_AR side stream (lower is higher; values past
+    # the device's range clamp to it, so -1 is enough for the highest on most
+    # GPUs). A higher priority lets its collective kernels take the SMs a wave
+    # of the main stream's GEMM frees, instead of waiting for the whole GEMM.
+    "VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY": lambda: int(
+        os.getenv("VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY", "0")
+    ),
+    # Chunk weights of the MoE output under CHUNKED_AR, e.g. "0.7,0.3": the MoE
+    # takes longer than its all-reduce, so a short last chunk leaves less of it
+    # exposed. Empty: CHUNKED_AR_CHUNKS even chunks, as at the other sites.
+    "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT": lambda: os.getenv(
+        "VLLM_DSV41_CHUNKED_AR_MOE_SPLIT", ""
+    ),
+    # Chunk weights of wo_b under CHUNKED_AR, e.g. "0.3,0.7": its all-reduce
+    # outlasts its GEMM, so the GEMM after the first chunk hides more of the
+    # all-reduces the larger it is. Empty: CHUNKED_AR_CHUNKS even chunks.
+    "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT": lambda: os.getenv(
+        "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", ""
+    ),
+    # Log, once per reason and shape, why the b12x PCIe oneshot all-reduce
+    # passed an all-reduce on to the next backend (NCCL), and the current
+    # config's capture sizes when it finds none. For diagnosis only.
+    "VLLM_B12X_PCIE_LOG_REJECTS": lambda: bool(
+        int(os.getenv("VLLM_B12X_PCIE_LOG_REJECTS", "0"))
     ),
     # Cohere2 MoE runs the MLP/MoE of its parallel blocks on a side CUDA stream,
     # overlapping it with attention, for batches of at most this many tokens.
@@ -2628,6 +3384,14 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CACHE_ROOT",
         # Runtime memory-plan persistence; does not affect compiled graphs.
         "VLLM_ENABLE_STARTUP_PLAN",
+        # PP scheduling, send buffering and step timing run outside the model.
+        "VLLM_PP_NUM_MICROBATCHES",
+        "VLLM_PP_MICROBATCH_BALANCE",
+        "VLLM_PP_PACK_MAX_SEQS",
+        "VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS",
+        "VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS",
+        "VLLM_PP_SEND_BUFFERS",
+        "VLLM_PP_STEP_PROFILE_INTERVAL",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating
         # HOME or the XDG roots silently invalidates every compile cache
@@ -2637,6 +3401,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_CONFIG_ROOT",
         "LD_LIBRARY_PATH",
         "VLLM_SERVER_DEV_MODE",
+        "VLLM_EXPOSE_DEPLOYMENT_INFO",
         "VLLM_DP_MASTER_IP",
         "VLLM_DP_MASTER_PORT",
         "VLLM_NIXL_SIDE_CHANNEL_HOST",

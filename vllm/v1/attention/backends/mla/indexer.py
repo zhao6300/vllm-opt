@@ -33,6 +33,10 @@ from vllm.utils.deep_gemm import (
     has_deep_gemm,
     native_next_n_supported,
 )
+from vllm.utils.flashinfer import (
+    sm120_fused_indexer_topk_prefill_enabled,
+    sm120_indexer_logits_enabled,
+)
 from vllm.utils.math_utils import round_down
 from vllm.utils.platform_utils import num_compute_units
 from vllm.utils.torch_utils import PIN_MEMORY, async_tensor_h2d
@@ -64,6 +68,20 @@ logger = init_logger(__name__)
 DSA_INDEXER_KV_DTYPES = ("fp8", "mxfp4")
 
 
+def _mxfp4_indexer_model(vllm_config: VllmConfig) -> bool:
+    """Whether this model writes its indexer K cache with an MXFP4 store.
+
+    Only DeepSeek-V4 and V4.1 fuse the K quantize into the store. Every other
+    DSA model inserts through the unfused FP8-only path, so an MXFP4 cache
+    would assert at the first step instead of failing here.
+    """
+    model_config = vllm_config.model_config
+    return model_config is not None and model_config.hf_config.model_type in (
+        "deepseek_v4",
+        "deepseek_v41",
+    )
+
+
 def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
     """Whether the DeepSeek sparse indexer should use the MXFP4 K cache."""
     kv_dtype = vllm_config.attention_config.resolve_indexer_kv_dtype("fp8")
@@ -82,11 +100,7 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
         # TODO: allow Kimi-K3.1 once AITER's row-group FP4 MQA logits kernel
         # accepts physical page strides; its decode scorer reads the merged
         # index cache in place.
-        model_config = vllm_config.model_config
-        if model_config is None or model_config.hf_config.model_type not in (
-            "deepseek_v4",
-            "deepseek_v41",
-        ):
+        if not _mxfp4_indexer_model(vllm_config):
             raise ValueError(
                 "indexer_kv_dtype='mxfp4' on ROCm is only supported for "
                 "DeepSeek-V4 and DeepSeek-V4.1."
@@ -101,11 +115,21 @@ def dsa_indexer_uses_fp4(vllm_config: VllmConfig) -> bool:
                 "aiter with VLLM_ROCM_USE_AITER=1."
             )
         return True
-    if use_fp4 and not current_platform.is_device_capability_family(100):
+    if use_fp4 and not (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability_family(120)
+        or current_platform.is_device_capability_family(121)
+    ):
         raise ValueError(
-            "indexer_kv_dtype='mxfp4' requires Blackwell datacenter GPUs "
-            "(sm_10x, e.g. B200/GB200); sm_120 (consumer Blackwell) and "
-            "earlier architectures are not supported."
+            "indexer_kv_dtype='mxfp4' requires a Blackwell GPU whose DeepGEMM "
+            "build ships the MXFP4 MQA-logits kernels (sm_10x datacenter, "
+            "sm_120, or sm_121); earlier architectures are not supported."
+        )
+    if use_fp4 and not _mxfp4_indexer_model(vllm_config):
+        raise ValueError(
+            "indexer_kv_dtype='mxfp4' is only supported for DeepSeek-V4 and "
+            "DeepSeek-V4.1: their fused K store is the only one that writes "
+            "FP4 indexer pages."
         )
     return use_fp4
 
@@ -290,9 +314,13 @@ class KpoolTailBackend(DeepseekV32IndexerBackend):
 class DeepseekV4IndexerBackend(DeepseekV32IndexerBackend):
     @classmethod
     def supports_device_cpu_query_lens_mismatch(cls) -> bool:
+        # ROCm, XPU, and SM12x run adaptive verification through the per-token
+        # flattened indexer path, which derives row ownership from device
+        # decode lengths.
         return (
             current_platform.is_rocm()
             or current_platform.is_xpu()
+            or _is_sm12x_with_deep_gemm()
             or super().supports_device_cpu_query_lens_mismatch()
         )
 
@@ -320,10 +348,15 @@ class DeepseekV41IndexerBackend(DeepseekV4IndexerBackend):
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         # SM12x kernels only instantiate 64-token sparse-MLA blocks (128
-        # trips the block_kv assert, #59203).
-        if current_platform.is_device_capability_family(120):
-            return [64]
-        return [64 if current_platform.is_device_capability_family(90) else 128]
+        # trips the block_kv assert, #59203); SM90 pages must contain 64
+        # compressed states. Wider manager blocks may hold several.
+        if (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(121)
+        ):
+            return [MultipleOf(64)]
+        return [128]
 
 
 @dataclass(frozen=True, slots=True)
@@ -435,6 +468,14 @@ class DeepseekV32IndexerPrefillChunkMetadata:
     max_local_total_seq_lens: int = 0
 
     pcp_deinterleave_idx: torch.Tensor | None = None
+
+    # Ragged SM120 fused-top-k inputs (opt-in). `cu_seqlens_q` are the chunk's
+    # per-request query boundaries; `q_causal_offsets` the uncompressed prefix
+    # each request's first chunk query sees. Both None when the mapping is not
+    # exact (ShardQ positions, DCP, PCP) or the opt-in is off.
+    compress_ratio: int = 1
+    cu_seqlens_q: torch.Tensor | None = None
+    q_causal_offsets: torch.Tensor | None = None
 
 
 class BuildPrefillChunkMetadataKernel(
@@ -716,6 +757,9 @@ class DeepSeekV32IndexerDecodeMetadata:
     decode_lens: torch.Tensor
     requires_padding: bool
     schedule_metadata: torch.Tensor
+    # FlashInfer's scheduler buffer for the opt-in SM120 paged logits; not
+    # interchangeable with `schedule_metadata`. None when the opt-in is off.
+    flashinfer_schedule_metadata: torch.Tensor | None = None
     global_seq_lens: torch.Tensor | None = None
     per_req_decode_lens: torch.Tensor | None = None
     decode_is_uniform: bool = True
@@ -954,6 +998,32 @@ def _supports_flattened_device_query_lens() -> bool:
     )
 
 
+def _is_sm12x_with_deep_gemm() -> bool:
+    return (
+        current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(121)
+        )
+        and has_deep_gemm()
+    )
+
+
+def _sm12x_supports_flattened_device_query_lens(vllm_config: VllmConfig) -> bool:
+    """SM12x has no varlen or multi-row (next_n > 2) paged MQA logits kernel, so
+    DeepSeek-V4/V4.1 decode already flattens each query into a single-token row;
+    the expansion reads the per-request lengths from device tensors."""
+    model_config = vllm_config.model_config
+    return (
+        _is_sm12x_with_deep_gemm()
+        and model_config is not None
+        and (
+            "DeepseekV4ForCausalLM" in model_config.architectures
+            or "DeepseekV41ForCausalLM" in model_config.architectures
+        )
+    )
+
+
 def _supports_deepseek_v4_flattened_device_query_lens(vllm_config: VllmConfig) -> bool:
     model_config = vllm_config.model_config
     return (
@@ -989,6 +1059,7 @@ def _use_flattening(vllm_config: VllmConfig) -> bool:
         and (
             _supports_flattened_device_query_lens()
             or _supports_deepseek_v4_flattened_device_query_lens(vllm_config)
+            or _sm12x_supports_flattened_device_query_lens(vllm_config)
         )
     )
 
@@ -1164,6 +1235,13 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
             (num_compute_units(self.device.index) + 1, 2),
             dtype=torch.int32,
             device=self.device,
+        )
+        # FlashInfer's scheduler writes this buffer itself on every logits
+        # call, so only its shape (the CTA budget) is established here.
+        self.flashinfer_scheduler_metadata_buffer = (
+            torch.empty((self.num_sms + 1, 2), dtype=torch.int32, device=self.device)
+            if sm120_indexer_logits_enabled()
+            else None
         )
 
         # Each compressed state must live on a single rank, so the DCP
@@ -1918,6 +1996,7 @@ class DeepseekV32IndexerMetadataBuilder(AttentionMetadataBuilder):
                 decode_lens=decode_lens,
                 requires_padding=requires_padding,
                 schedule_metadata=schedule_metadata,
+                flashinfer_schedule_metadata=self.flashinfer_scheduler_metadata_buffer,
                 indices=decode_indices,
                 global_seq_lens=global_seq_lens_for_decode,
                 per_req_decode_lens=self.per_req_decode_lens_buffer[:num_decodes],
@@ -2124,6 +2203,27 @@ def build_prefill_chunk_metadata(
 
     pcp_deinterleave_idx = pcp_plan.deinterleave_idx if pcp_plan is not None else None
 
+    cu_seqlens_q = None
+    q_causal_offsets = None
+    if (
+        sm120_fused_indexer_topk_prefill_enabled()
+        and positions is None
+        and pcp_plan is None
+        and dcp_world_size == 1
+    ):
+        q_lens = query_start_loc[1:] - query_start_loc[:-1]
+        prefixes = uncompressed_seq_lens[start_idx:end_idx] - q_lens
+        if num_reqs == 1:
+            # A single request, possibly a query sub-chunk: the segment is the
+            # chunk's rows and the offset is the prefix before the slice.
+            cu_seqlens_q = torch.tensor(
+                [0, output_query_len], dtype=torch.int32, device=device
+            )
+            q_causal_offsets = (prefixes[0] + qs_start).reshape(1).to(torch.int64)
+        elif qs_start == 0 and qs_stop == total_query_len:
+            cu_seqlens_q = query_start_loc.to(torch.int32)
+            q_causal_offsets = prefixes.to(torch.int64)
+
     token_start = query_start_loc_cpu[start_idx].item()
     if query_slice is not None:
         token_end = token_start + qs_stop
@@ -2149,6 +2249,9 @@ def build_prefill_chunk_metadata(
         local_cu_seq_lens=local_cu_seq_lens,
         local_total_seq_lens=local_total_seq_lens,
         max_local_total_seq_lens=max_local_total_seq_lens,
+        compress_ratio=compress_ratio,
+        cu_seqlens_q=cu_seqlens_q,
+        q_causal_offsets=q_causal_offsets,
     )
 
 

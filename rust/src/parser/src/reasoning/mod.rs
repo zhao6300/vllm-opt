@@ -31,6 +31,7 @@ mod minimax_m2;
 mod minimax_m3;
 mod mistral;
 mod qwen3;
+mod qwen4;
 mod seed_oss;
 mod step3p5;
 
@@ -44,7 +45,7 @@ use crate::output_grammar::{self, OutputGrammarContext};
 pub use self::cohere_cmd::CohereCmdReasoningParser;
 pub use self::deepseek_r1::DeepSeekR1ReasoningParser;
 pub use self::deepseek_v3::DeepSeekV3ReasoningParser;
-pub use self::deepseek_v4::DeepSeekV4ReasoningParser;
+pub use self::deepseek_v4::{DeepSeekV4ReasoningParser, DeepSeekV41ReasoningParser};
 pub(crate) use self::delimited::{
     DelimitedReasoningParser, DelimitedReasoningParserBuilder, last_reasoning_boundary,
 };
@@ -57,6 +58,7 @@ pub use self::minimax_m2::MiniMaxM2ReasoningParser;
 pub use self::minimax_m3::MiniMaxM3ReasoningParser;
 pub use self::mistral::MistralReasoningParser;
 pub use self::qwen3::Qwen3ReasoningParser;
+pub use self::qwen4::Qwen4ReasoningParser;
 pub use self::seed_oss::SeedOssReasoningParser;
 pub use self::step3p5::Step3p5ReasoningParser;
 
@@ -65,8 +67,6 @@ pub type NemotronV3ReasoningParser = Step3p5ReasoningParser;
 /// Step3 and DeepSeek R1 prefill a newline after the reasoning opener.
 pub type Step3ReasoningParser = DeepSeekR1ReasoningParser;
 
-/// DeepSeek V4.1 uses bare `<think>...</think>` delimiters.
-pub type DeepSeekV41ReasoningParser = DeepSeekV3ReasoningParser;
 /// MiMo V2 uses bare `<think>...</think>` delimiters.
 pub type MiMoReasoningParser = DeepSeekV3ReasoningParser;
 
@@ -165,6 +165,13 @@ pub trait ReasoningParser: Send {
     /// Flush any buffered partial delimiter state at end of stream.
     fn finish(&mut self) -> Result<ReasoningDelta> {
         Ok(ReasoningDelta::default())
+    }
+
+    /// Flush at the end of a stream the engine cut off (`max_tokens`, a
+    /// repetition stop, an abort) rather than one the model ended. Parsers
+    /// that read how the model ended its output override it.
+    fn finish_truncated(&mut self) -> Result<ReasoningDelta> {
+        self.finish()
     }
 }
 

@@ -13,6 +13,21 @@ class EventType(Enum):
     Attention = 1
 
 
+def capturing_full_cudagraph() -> bool:
+    """Whether a FULL CUDA graph is being captured on the current stream.
+
+    A fork onto a side stream and its join may then span code that a
+    piecewise or breakable capture would cut into separate graphs, which
+    would leave the side stream unjoined in the first of them.
+    """
+    if not torch.cuda.is_available() or not torch.cuda.is_current_stream_capturing():
+        return False
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.forward_context import in_piecewise_cudagraph
+
+    return not BreakableCUDAGraphCapture.is_active() and not in_piecewise_cudagraph()
+
+
 def maybe_execute_in_parallel(
     fn0: Callable[[], Any],
     fn1: Callable[[], Any],
@@ -109,7 +124,7 @@ def execute_in_parallel(
 
     """
     aux_results: list[Any]
-    if aux_streams is None or not enable:
+    if aux_streams is None or not enable or torch.cuda.is_current_stream_capturing():
         default_result = default_fn()
         aux_results = [fn() if fn is not None else None for fn in aux_fns]
         return default_result, aux_results

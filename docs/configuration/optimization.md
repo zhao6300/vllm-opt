@@ -129,6 +129,27 @@ llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", max_num_batched_tokens=16384
 
 See related papers for more details (<https://arxiv.org/pdf/2401.08671> or <https://arxiv.org/pdf/2308.16369>).
 
+### Prefill/Decode Compute Fairness
+
+A long prefill can occupy the model for many steps while decodes wait. Setting
+`--prefill-compute-share` to a number strictly between 0 and 1 targets that
+fraction of contended model-execution time for prefill, measured from the
+steps' actual execution time. `auto` moves the target toward whichever class
+is falling behind; `--prefill-compute-half-life` selects the response speed
+(`smooth` is 2 seconds, `responsive` is 0.5 seconds).
+`--max-num-prefill-tokens-per-step` additionally caps the prefill tokens of a
+contended prefill step. `--prefill-compute-decode-ms` makes the share apply
+only while the measured interval between decode completions exceeds that many
+milliseconds; below it, prefill runs without being deferred. The feature is
+off by default; `VLLM_PREFILL_COMPUTE_SHARE`,
+`VLLM_PREFILL_COMPUTE_HALF_LIFE`, and `VLLM_PREFILL_COMPUTE_DECODE_MS` supply
+the same values from the environment. It requires
+`--prefill-schedule-interval 1` and is not supported with data parallelism
+greater than one. With data parallelism, use `--enable-prefill-hold` instead
+(see [Cost-Based Prefill Hold](../serving/data_parallel_deployment.md#cost-based-prefill-hold)),
+which decides on every DP rank together and also works with pipeline
+parallelism.
+
 ## Parallelism Strategies
 
 vLLM supports multiple parallelism strategies that can be combined to optimize performance across different hardware configurations.

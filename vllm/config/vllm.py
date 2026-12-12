@@ -149,6 +149,36 @@ DEFAULT_BREAKABLE_CUDAGRAPH_ARCHITECTURES = frozenset(
 )
 
 
+def resolve_pp_num_microbatches(
+    pp_size: int, requested: int, *, overlapped: bool
+) -> int:
+    """Number of decode microbatches M for pipeline parallelism.
+
+    A request decodes once every M steps, the sampled-token ring is M deep and
+    the engine keeps M + 1 batches in flight. M must be at least `pp_size`
+    to fill the pipeline; a larger M only helps when the round trip through
+    the stages is longer than M - 1 steps. Only the V2 runner with async
+    scheduling staggers decodes, so M is `pp_size` anywhere else.
+
+    Args:
+        pp_size: pipeline_parallel_size.
+        requested: VLLM_PP_NUM_MICROBATCHES; 0 selects `pp_size`.
+        overlapped: whether decodes are staggered (V2 runner + async).
+
+    Raises:
+        ValueError: If `requested` is below `pp_size`.
+
+    """
+    if pp_size <= 1 or requested <= 0:
+        return pp_size
+    if requested < pp_size:
+        raise ValueError(
+            f"VLLM_PP_NUM_MICROBATCHES={requested} is below "
+            f"pipeline_parallel_size={pp_size}; the pipeline would not fill."
+        )
+    return requested if overlapped else pp_size
+
+
 @lru_cache
 def default_breakable_cudagraph_architectures() -> frozenset[str]:
     """Architectures defaulting to breakable CUDA graphs on this platform."""
@@ -675,12 +705,25 @@ class VllmConfig:
         return frontend_logs and worker_returns_records and worker_times
 
     @property
+    def pp_num_microbatches(self) -> int:
+        """Decode microbatches the V2 async pipeline rotates through."""
+        return resolve_pp_num_microbatches(
+            self.parallel_config.pipeline_parallel_size,
+            envs.VLLM_PP_NUM_MICROBATCHES,
+            overlapped=bool(self.scheduler_config.async_scheduling),
+        )
+
+    @property
     def max_concurrent_batches(self) -> int:
         # PP requires PP-size concurrent batches to fill the pipeline.
         # Async scheduling requires 2 concurrent batches to overlap.
         pp_size = self.parallel_config.pipeline_parallel_size
         if self.scheduler_config.async_scheduling:
-            return pp_size + self.scheduler_config.async_scheduling_depth - 1
+            return (
+                self.pp_num_microbatches
+                + self.scheduler_config.async_scheduling_depth
+                - 1
+            )
         return pp_size
 
     @property
@@ -1495,21 +1538,8 @@ class VllmConfig:
             return
 
     def _verify_prefill_hold(self) -> None:
-        # Only the DP engine core feeds the hold; anywhere else it never holds.
         if not self.scheduler_config.enable_prefill_hold:
             return
-        if self.parallel_config.data_parallel_size == 1 or (
-            self.model_config is not None and not self.model_config.is_moe
-        ):
-            raise ValueError(
-                "enable_prefill_hold requires data parallelism "
-                "(data_parallel_size > 1) on a MoE model."
-            )
-        if self.parallel_config.pipeline_parallel_size > 1:
-            raise ValueError(
-                "enable_prefill_hold cannot be combined with "
-                "pipeline_parallel_size > 1."
-            )
         kv_transfer_config = self.kv_transfer_config
         if kv_transfer_config is not None and (
             kv_transfer_config.is_kv_producer != kv_transfer_config.is_kv_consumer
@@ -1646,6 +1676,11 @@ class VllmConfig:
             )
             and getattr(model_config.hf_text_config, "engram_layer_ids", None)
             and self.parallel_config.use_ubatching
+            # DeepSeek-V4.1 stages each microbatch's Engram rows on its own.
+            and not (
+                model_config.architecture == "DeepseekV41ForCausalLM"
+                and self.parallel_config.dbo_schedule == "all-reduce-overlap"
+            )
         ):
             raise ValueError(
                 f"{model_config.architecture} Engram does not support DBO or "
@@ -2436,7 +2471,7 @@ class VllmConfig:
                 f"{', '.join('--all2all-backend=' + b for b in supported_backends)}"
                 " and install the matching kernels."
             )
-
+        if self.parallel_config.use_ubatching:
             self._raise_dbo_thresholds_for_spec_decode()
 
         if not self.instance_id:
@@ -3641,16 +3676,6 @@ class VllmConfig:
                 "kv_producer instance, which never verifies drafts)."
             )
 
-        if self.parallel_config.pipeline_parallel_size > 1:
-            # Cost curves and confidences currently only exist on the last PP rank;
-            # earlier ranks would diverge on the trimmed batch shape.
-            # TODO: we should be able to support adaptive verification with PP by
-            # broadcasting the cost curves and confidences to all ranks.
-            raise ValueError(
-                "Adaptive verification is not currently compatible "
-                "with pipeline parallelism"
-            )
-
     def _validate_kv_checksum(self) -> None:
         """Validate `kv_transfer_config.enable_kv_checksum` against the platform
         and parallel setup."""
@@ -3752,7 +3777,12 @@ class VllmConfig:
         schedule = parallel_config.dbo_schedule
         if self.lora_config is not None:
             unsupported.append("dual batch overlap with LoRA")
-        if parallel_config.pipeline_parallel_size > 1:
+        # Under all-reduce-overlap each stage splits on its own: the PP
+        # payload is sliced and merged around the split.
+        if (
+            parallel_config.pipeline_parallel_size > 1
+            and schedule != "all-reduce-overlap"
+        ):
             unsupported.append("dual batch overlap with pipeline parallelism")
         if parallel_config.prefill_context_parallel_size > 1:
             unsupported.append("dual batch overlap with prefill context parallelism")

@@ -411,6 +411,13 @@ class ParallelConfig:
     `VLLM_MORI_EP_V2` and the deployment by `resolve_mori_all2all`; not meant
     to be set by users."""
 
+    enable_sequence_parallel_moe: bool = False
+    """Allow model-selected sequence-parallel MoE with a single DP rank.
+
+    Model config hooks enable this before communication groups are created.
+    The model must shard its inputs and set FusedMoE's is_sequence_parallel.
+    """
+
     max_parallel_loading_workers: int | None = Field(default=None, ge=1)
     """Maximum number of parallel loading workers when loading model
     sequentially in multiple batches. To avoid RAM OOM when using tensor
@@ -1055,7 +1062,7 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
+            and (self.data_parallel_size > 1 or self.enable_sequence_parallel_moe)
         )
 
     @property
@@ -1478,10 +1485,12 @@ class ParallelConfig:
                 f"be at least the number of microbatches ({self.num_ubatches})."
             )
 
+        # On one DP rank without sequence-parallel MoE, expert parallelism has
+        # no all-to-all: the MoE output is a TP all-reduce too.
         pure_tp = (
             self.tensor_parallel_size > 1
             and self.data_parallel_size == 1
-            and not self.enable_expert_parallel
+            and not self.use_sequence_parallel_moe
         )
         if self.dbo_schedule is None:
             self.dbo_schedule = (
@@ -1490,7 +1499,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not pure_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank without expert parallelism."
+                "DP rank without sequence-parallel MoE."
             )
 
         return self

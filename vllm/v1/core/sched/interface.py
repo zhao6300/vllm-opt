@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from vllm.config.kv_events import KVEventsConfig
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
+    from vllm.v1.core.sched.compute_fairness import ComputeServiceClass
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -258,6 +259,23 @@ class SchedulerInterface(ABC):
         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
         return 0.0
 
+    def get_pending_prefill_ms(self, max_age_s: float = 0.0) -> float:
+        """Time the prefill this engine has not finished takes to drain, reusing a
+        result at most `max_age_s` old."""
+        return 0.0
+
+    def get_prefill_ms_per_token(self) -> float:
+        """Time one prefill token takes at the current chunk size."""
+        return 0.0
+
+    def get_pending_prefill_tokens(self) -> int:
+        """Prompt tokens this engine has not finished prefilling.
+
+        Published with the request counts so internal DP load balancing can
+        score an engine by the work its prefills still carry.
+        """
+        return 0
+
     @abstractmethod
     def make_stats(self) -> "SchedulerStats | None":
         """Make a SchedulerStats object for logging.
@@ -284,6 +302,17 @@ class SchedulerInterface(ABC):
     ) -> None:
         """Apply every rank's `collect_dp_state` result, in rank order, from a
         DP state sync. `all_idle` is True when no rank has unfinished work."""
+
+    def record_compute_time(
+        self,
+        service_class: "ComputeServiceClass",
+        elapsed_seconds: float,
+        *,
+        contended: bool,
+        scheduled_tokens: int = 0,
+    ) -> None:
+        """Apply execution feedback for adaptive prefill compute sharing."""
+        return None
 
     def get_kv_connector(self) -> "KVConnectorBase_V1 | None":
         return None

@@ -9,10 +9,11 @@ use winnow::token::{rest, take_until};
 
 use super::parameters::ToolSchemas;
 use super::utils::{
-    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken,
-    parse_buffered_event_attributed, safe_text_len, safe_text_len_mul, take_until_marker,
+    Attributed, AttributedExt, Marker, MarkerScanState, MarkerToken, parse_any_marker,
+    parse_buffered_event_attributed, partial_prefix_len, safe_text_len, safe_text_len_mul,
+    take_until_marker,
 };
-use super::{JsonStyle, OpenToolCall, Result, ToolParserError, ToolParserOutput};
+use super::{JsonStyle, OpenToolCall, Result, ToolParserOutput};
 use crate::tool::Tool;
 
 mod deepseek_v32;
@@ -31,9 +32,9 @@ const DSML: &str = "｜DSML｜";
 /// Spellings of the DSML markers of one DeepSeek format.
 #[derive(Debug, Clone, Copy)]
 struct DsmlTokens {
-    tool_calls_start: &'static str,
-    framed_tool_calls_start: &'static str,
-    tool_calls_end: &'static str,
+    /// Wrapper names; the opener is `<｜DSML｜{name}>` and the closer
+    /// `</｜DSML｜{name}>`.
+    tool_calls_names: &'static [&'static str],
     invoke_start: &'static str,
     invoke_end: &'static str,
     parameter_start: &'static str,
@@ -42,24 +43,29 @@ struct DsmlTokens {
 
 impl DsmlTokens {
     const V32: Self = Self {
-        tool_calls_start: "<｜DSML｜function_calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜function_calls>",
-        tool_calls_end: "</｜DSML｜function_calls>",
+        tool_calls_names: &["function_calls"],
         invoke_start: "<｜DSML｜invoke",
         invoke_end: "</｜DSML｜invoke>",
         parameter_start: "<｜DSML｜parameter",
         parameter_end: "</｜DSML｜parameter>",
     };
     const V4: Self = Self {
-        tool_calls_start: "<｜DSML｜tool_calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜tool_calls>",
-        tool_calls_end: "</｜DSML｜tool_calls>",
+        tool_calls_names: &["tool_calls", "toolcalls", "tool"],
         ..Self::V32
     };
     const V41: Self = Self {
-        tool_calls_start: "<｜DSML｜ calls>",
-        framed_tool_calls_start: "\n\n<｜DSML｜ calls>",
-        tool_calls_end: "</｜DSML｜ calls>",
+        tool_calls_names: &[
+            " calls",
+            " tool_calls",
+            "tool_calls",
+            " toolcalls",
+            "toolcalls",
+            " tool",
+            "tool",
+            " function_calls",
+            "function_calls",
+            "calls",
+        ],
         invoke_start: "<｜DSML｜ invoke",
         invoke_end: "</｜DSML｜ invoke>",
         parameter_start: "<｜DSML｜ parameter",
@@ -76,9 +82,9 @@ impl DsmlTokens {
 /// tokens) leaves the markers matched by spelling.
 #[derive(Debug)]
 struct DsmlMarkers {
-    tool_calls_start: Marker,
-    framed_tool_calls_start: Marker,
-    tool_calls_end: Marker,
+    tool_calls_start: Vec<Marker>,
+    framed_tool_calls_start: Vec<Marker>,
+    tool_calls_end: Vec<Marker>,
     invoke_start: Marker,
     invoke_end: Marker,
     parameter_start: Marker,
@@ -90,15 +96,32 @@ impl DsmlMarkers {
     fn new(tokens: DsmlTokens, tokenizer: &dyn Tokenizer) -> Self {
         let dsml = dsml_token(tokenizer);
         let marker = |spelling: &str| dsml_marker(dsml.as_ref(), spelling);
+        let wrappers = |prefix: &str, suffix: &str| {
+            tokens
+                .tool_calls_names
+                .iter()
+                .map(|name| marker(&format!("{prefix}{DSML}{name}{suffix}")))
+                .collect::<Vec<_>>()
+        };
         Self {
-            tool_calls_start: marker(tokens.tool_calls_start),
-            framed_tool_calls_start: marker(tokens.framed_tool_calls_start),
-            tool_calls_end: marker(tokens.tool_calls_end),
+            tool_calls_start: wrappers("<", ">"),
+            framed_tool_calls_start: wrappers("\n\n<", ">"),
+            tool_calls_end: wrappers("</", ">"),
             invoke_start: marker(tokens.invoke_start),
             invoke_end: marker(tokens.invoke_end),
             parameter_start: marker(tokens.parameter_start),
             parameter_end: marker(tokens.parameter_end),
         }
+    }
+
+    /// Every marker that can appear as plain text, for trailing-prefix drops.
+    fn text_markers(&self) -> impl Iterator<Item = &Marker> {
+        self.tool_calls_start.iter().chain(&self.tool_calls_end).chain([
+            &self.invoke_start,
+            &self.invoke_end,
+            &self.parameter_start,
+            &self.parameter_end,
+        ])
     }
 }
 
@@ -341,20 +364,48 @@ impl DeepSeekDsmlToolParser {
         Ok(())
     }
 
+    /// Flush at the end of the stream.
+    ///
+    /// A stream cut inside an invoke (`max_tokens`) keeps the call with the
+    /// arguments written so far, as the OpenAI API returns a call cut by
+    /// `max_tokens` and as Python's parser engine does: the streamed deltas
+    /// already reached the client, and a value still buffered is appended as
+    /// written. A cut invoke tag has no name yet, so nothing of it is kept.
     fn finish(&mut self) -> Result<ToolParserOutput> {
         let mut output = ToolParserOutput::default();
-        match self.mode {
-            DsmlMode::Text => output.push_text(&self.buffer.text),
-            DsmlMode::Done => {}
-            DsmlMode::ToolBlock | DsmlMode::Invoke { .. } => {
-                return Err(ToolParserError::IncompleteToolCall {
-                    parser: "DeepSeek DSML",
-                });
+        let rest = drop_trailing_partial(&self.buffer.text, &self.markers);
+        match &mut self.mode {
+            DsmlMode::Text => output.push_text(rest),
+            DsmlMode::Invoke { call, body } => {
+                match body {
+                    InvokeBody::Parameters => {}
+                    InvokeBody::Parameter => call.arguments.push(rest),
+                    InvokeBody::BufferedParameter { name, .. } => {
+                        call.arguments.open_raw_json(name);
+                        call.arguments.push(rest);
+                    }
+                }
+                if let Some(delta) = call.take_delta() {
+                    output.push_call(delta);
+                }
             }
+            DsmlMode::ToolBlock | DsmlMode::Done => {}
         }
         let _ = self.reset();
         Ok(output)
     }
+}
+
+/// Drop a trailing proper prefix of a DSML marker.
+///
+/// A stream cut inside a marker (`max_tokens`, a stop string) would otherwise
+/// surface the fragment as text.
+fn drop_trailing_partial<'a>(text: &'a str, markers: &DsmlMarkers) -> &'a str {
+    let mut drop = 0;
+    for marker in markers.text_markers() {
+        drop = drop.max(partial_prefix_len(text, marker.as_str()));
+    }
+    &text[..text.len() - drop]
 }
 
 /// Parse a DSML event for the current parser mode.
@@ -375,13 +426,26 @@ fn parse_next_dsml_event(input: &mut DsmlInput<'_>, mode: &mut DsmlMode) -> Moda
 
 /// Parse a text-mode DSML event.
 fn parse_text_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
-    alt((tool_calls_start_event, safe_text_event)).parse_next(input)
+    alt((tool_calls_start_event, invoke_start_event, safe_text_event)).parse_next(input)
 }
 
 /// Parse a tool-block DSML event.
 fn parse_tool_block_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     ws0.void().parse_next(input)?;
-    alt((invoke_start_event, tool_calls_end_event)).parse_next(input)
+    alt((
+        invoke_start_event,
+        tool_calls_end_event,
+        ignored_tool_text_event,
+    ))
+    .parse_next(input)
+}
+
+/// Skip text between invokes in a tool block.
+fn ignored_tool_text_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
+    let markers = input.markers();
+    let mut all: Vec<&Marker> = vec![&markers.invoke_start];
+    all.extend(&markers.tool_calls_end);
+    safe_text_len_mul(input, &all).map(|_| DsmlEvent::IgnoredRest)
 }
 
 /// Parse an invoke-body DSML event.
@@ -398,16 +462,18 @@ fn parse_parameter_value_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEve
 /// Parse a DSML function-calls start marker.
 fn tool_calls_start_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     let markers = input.markers();
-    alt((&markers.framed_tool_calls_start, &markers.tool_calls_start))
-        .value(DsmlEvent::ToolCallsStart)
-        .parse_next(input)
+    let mut all: Vec<&Marker> = Vec::new();
+    all.extend(&markers.framed_tool_calls_start);
+    all.extend(&markers.tool_calls_start);
+    parse_any_marker(input, &all)?;
+    Ok(DsmlEvent::ToolCallsStart)
 }
 
 /// Parse a DSML function-calls end marker.
 fn tool_calls_end_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
-    (&input.markers().tool_calls_end)
-        .value(DsmlEvent::ToolCallsEnd)
-        .parse_next(input)
+    let markers = input.markers();
+    parse_any_marker(input, &markers.tool_calls_end)?;
+    Ok(DsmlEvent::ToolCallsEnd)
 }
 
 /// Parse a trailing rest after DSML function calls.
@@ -418,11 +484,11 @@ fn ignored_rest_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
 /// Parse a safe text run before the next DSML marker.
 fn safe_text_event(input: &mut DsmlInput<'_>) -> ModalResult<DsmlEvent> {
     let markers = input.markers();
-    safe_text_len_mul(
-        input,
-        &[&markers.framed_tool_calls_start, &markers.tool_calls_start],
-    )
-    .map(|len| DsmlEvent::Text { len })
+    let mut all: Vec<&Marker> = Vec::new();
+    all.extend(&markers.framed_tool_calls_start);
+    all.extend(&markers.tool_calls_start);
+    all.push(&markers.invoke_start);
+    safe_text_len_mul(input, &all).map(|len| DsmlEvent::Text { len })
 }
 
 /// Parse a DSML invoke start tag.

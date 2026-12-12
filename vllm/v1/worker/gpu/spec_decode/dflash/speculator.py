@@ -25,7 +25,10 @@ from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.gpu.model_states.interface import ModelState
 from vllm.v1.worker.gpu.spec_decode.dflash.config import DFlashSpeculatorConfig
 from vllm.v1.worker.gpu.spec_decode.dflash.cudagraph import DFlashCudaGraphManager
-from vllm.v1.worker.gpu.spec_decode.dflash.utils import load_dflash_model
+from vllm.v1.worker.gpu.spec_decode.dflash.utils import (
+    load_dflash_model,
+    resolve_dflash_kv_cache_dtype,
+)
 from vllm.v1.worker.gpu.spec_decode.eagle.eagle3_utils import (
     get_eagle3_aux_layers_from_config,
 )
@@ -153,12 +156,19 @@ class DFlashSpeculator(DraftModelSpeculator):
 
     @property
     def attn_vllm_config(self) -> VllmConfig:
-        # The draft's attention differs from the target's in causality.
+        # The draft's attention differs from the target's in causality and
+        # (when the target uses NVFP4) KV cache dtype.
         config = super().attn_vllm_config
         config.attention_config = replace(
             config.attention_config,
             use_non_causal=self.requires_non_causal,
         )
+        draft_cache_dtype = resolve_dflash_kv_cache_dtype(self.vllm_config)
+        if draft_cache_dtype is not None and draft_cache_dtype != getattr(
+            config.cache_config, "cache_dtype", None
+        ):
+            config.cache_config = copy.copy(config.cache_config)
+            config.cache_config.cache_dtype = draft_cache_dtype
         return config
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
@@ -430,6 +440,17 @@ class DFlashSpeculator(DraftModelSpeculator):
         # Context rows a captured draft step stores: one full verify per request.
         return min(num_reqs * (self.num_speculative_steps + 1), self.max_num_tokens)
 
+    def _time_context_kv(self, start: bool, num_tokens: int = 0) -> None:
+        """Time the eager context K/V pass: its cost grows with the target
+        tokens, so a verified draft pays for it too."""
+        timing = self.step_timing
+        if timing is None:
+            return
+        if start:
+            timing.context_start(num_tokens)
+        else:
+            timing.context_end()
+
     def _precompute_context_kv(
         self, start: int, end: int, dummy_run: bool = False
     ) -> None:
@@ -618,10 +639,12 @@ class DFlashSpeculator(DraftModelSpeculator):
         if num_speculative_tokens == 0:
             # No drafts are needed: store the context K/V to keep the drafter in
             # sync, and skip the query pass.
+            self._time_context_kv(True, num_target_tokens)
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            self._time_context_kv(False)
             return self.draft_tokens[:num_reqs]
 
         batch_sync, num_batch_tokens = (
@@ -661,6 +684,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 dummy_run,
             )
         else:
+            self._time_context_kv(True, num_target_tokens)
             self._store_hidden_states(
                 num_target_tokens, last_hidden_states, aux_hidden_states
             )
@@ -668,6 +692,7 @@ class DFlashSpeculator(DraftModelSpeculator):
                 num_reqs, input_batch.query_start_loc, num_rejected
             )
             self._precompute_context_kv(0, num_target_tokens, dummy_run)
+            self._time_context_kv(False)
 
         is_full_cudagraph = batch_desc.cg_mode == CUDAGraphMode.FULL
         # During FULL cudagraph with a model that supports decode metadata updates,

@@ -366,6 +366,7 @@ fn sample_tool_request(request_id: &str) -> ChatRequest {
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     }];
     request.tool_context = vllm_chat::ResolvedToolContext::new(
         &request.messages,
@@ -1614,6 +1615,7 @@ async fn processor_excludes_request_tools_for_tool_choice_none_when_configured()
         parameters: serde_json::json!({"type": "object"}),
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let render = async |tool_choice, exclude| {
         let mut request = sample_request("exclude-tools");

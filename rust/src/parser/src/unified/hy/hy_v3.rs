@@ -115,6 +115,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }]
     }
 

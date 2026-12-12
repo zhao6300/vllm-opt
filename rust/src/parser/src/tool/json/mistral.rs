@@ -730,6 +730,7 @@ mod tests {
                 }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "add".to_string(),
@@ -737,6 +738,7 @@ mod tests {
                 parameters: json!({ "type": "object", "properties": {} }),
                 strict: Some(true),
                 defer_loading: None,
+                definition: None,
             },
         ];
         let parser = MistralJsonArrayToolParser::with_tokenizer(special_tokenizer().as_ref());

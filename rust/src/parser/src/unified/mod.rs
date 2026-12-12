@@ -301,6 +301,12 @@ pub trait UnifiedParser: Send {
         Ok(UnifiedParserOutput::default())
     }
 
+    /// Flush at the end of a stream the engine cut off (`max_tokens`, a
+    /// repetition stop, an abort) rather than one the model ended.
+    fn finish_truncated(&mut self) -> Result<UnifiedParserOutput> {
+        self.finish()
+    }
+
     /// Clear parser state and return currently uncommitted buffered text.
     fn reset(&mut self) -> String {
         String::new()

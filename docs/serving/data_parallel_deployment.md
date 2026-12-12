@@ -89,6 +89,36 @@ When deploying large DP sizes using this method, the API server process can beco
 ![DP Internal LB Diagram](../assets/deployment/dp_internal_lb.png)
 </figure>
 
+### Routing by pending prefill tokens
+
+By default the API server sends a new request to the DP rank with the lowest load, counted in waiting and running requests. A long prompt weighs the same as a short one, although it keeps its rank busy for several steps, and every step of an MoE deployment waits for the slowest rank.
+
+Set `VLLM_DP_LB_TOKEN_AWARE=1` to add the prompt tokens a rank has not finished prefilling to its score. Each engine reports its own remainder with the load snapshot it publishes every 100 ms, and until the second snapshot after a dispatch the API server floors it with the prefill it has just dispatched itself (its own requests' sizes are known before a snapshot has seen them; afterwards the engine's remainder decides), and that remainder already excludes the tokens a prefix cache or KV connector supplied, so a cached prompt weighs only what it still has to compute (a request that has not been scheduled yet counts in full). When a step time budget is configured (`VLLM_PREFILL_STEP_BUDGET_MS`), each engine reports the time its backlog takes to drain: the steps its chunks need (a request on a long context gets shorter chunks, so it needs more), each taking what a step with that chunk takes (with a token target, the period the steps that filled it measured; otherwise the cost model's estimate). The router measures it in steps of the budget, and prices a request it has just sent with the same time per token its engine reports, so the floor and the report compare. What is left of a long-context prompt weighs by its cost rather than its token count, and a fitted per-token coefficient that the data does not determine cannot reprice it. Otherwise `VLLM_DP_LB_PREFILL_TOKENS_PER_REQUEST` (default 2048) sets how many pending tokens weigh as much as one request. `VLLM_DP_LB_MAX_PENDING_REQUESTS` (default 4, 0 removes the cap) bounds how many requests one rank's pending prefill may weigh, so a single long prompt cannot leave that rank unroutable while its prefill runs. With the default weight the cap saturates at 8K pending tokens, so every longer prompt scores alike; raise it when long prompts are rare and the other ranks have spare capacity, so the router can still tell a 16K prompt from a 128K one. It is off by default, and the default weight has not been tuned.
+
+The Rust frontend (`VLLM_USE_RUST_FRONTEND=1`) supports `VLLM_DP_LB_TOKEN_AWARE` too, with two differences. It reads each engine's snapshots directly rather than the coordinator's publications, so it counts at most one snapshot per engine every 100 ms towards dropping the floor. It does not add the Python frontend's waiting-request penalty for KV cache pressure, which its request-count routing never had.
+
+### Sharing load between API servers
+
+With internal load balancing `--api-server-count` defaults to the data parallel size, and each API server routes alone: it knows its own dispatches exactly, guesses the other servers' by scaling its own by the server count, and otherwise relies on the engines' snapshot, which is up to 200 ms old. A burst that reaches the servers unevenly is then routed from a skewed view.
+
+Set `VLLM_DP_LB_SHARED_LOAD=1` to let the API servers on one host publish their per-engine in-flight requests and pending prefill into shared memory. Each server sums the other servers' figures into its own, so it sees every dispatch as soon as it is made, and nothing is scaled by the server count. A server that stops heartbeating for 2 s (a crashed one) is ignored. It is off by default, does nothing with one API server (so nothing in the Rust frontend, which always runs one), and cannot share across hosts, where the engines' snapshot remains the only common view.
+
+### Sizing prefill chunks by a step time budget
+
+The scheduler caps the prefill tokens of a step with `--max-num-batched-tokens`, whatever else the step carries. In a DP MoE deployment the chunks of a long prompt then make steps of very different length, and the decodes of every rank wait for them.
+
+Set `VLLM_PREFILL_STEP_BUDGET_MS` to a positive number of milliseconds to cap the prefill tokens of each step so that a cost model keeps the step within it:
+
+```text
+fixed + per_token * (decode + prefill) + per_token_context * prefill * (context + prefill / 2)
+```
+
+with the coefficients `VLLM_PREFILL_COST_FIXED_MS`, `VLLM_PREFILL_COST_MS_PER_TOKEN` (required) and `VLLM_PREFILL_COST_MS_PER_TOKEN_CONTEXT` (default 0, a cost independent of the context). They have no defaults: fit them on the deployment from step times at several token counts. A step still carries at least `VLLM_PREFILL_MIN_CHUNK_TOKENS` (default 256) prefill tokens so a prefill advances under a heavy decode load, and chunks are rounded down to a block multiple. Ranks agree on the group's smallest chunk (re-agreed with the DP state sync, every `VLLM_DP_SYNC_INTERVAL` steps), so a step does not wait on one rank's longer prefill while the others idle; each rank still prices its own decodes and context. The budget combines with `--max-num-batched-tokens` and the other prefill caps by taking the tightest. It is off by default.
+
+Set `VLLM_PREFILL_FILL_TARGET=1` (with the budget above) to size the chunk differently. The token-priced part of a data parallel MoE step is shared: a step ends when its largest rank does and the smaller ranks pad up to it. So each rank fills its step to a shared token target: it takes `target - its decode tokens` of prefill, a rank with few decodes takes a long chunk, a rank with many a short one, and the steps end together. The attention over the context is each rank's own, so a chunk is also capped at what its attention costs in the budget the target's tokens leave (`budget - fixed - per_token * target`, solved with `per_token_context` for this rank's context). The per-token term can make that budget negative when the fitted coefficients price the target above it; a tenth of the budget is then still kept for attention, so a fitted `per_token_context` that is merely a tiny positive number (a fit from idle steps returns ~1e-7) cannot cut the chunk towards `VLLM_PREFILL_MIN_CHUNK_TOKENS`, and a step that does overshoot carries enough tokens to fill the target, which is what moves it back. A rank with a long context takes a shorter chunk without holding the others to it, and the ranks do not agree on a minimum (the agreement above is skipped). `VLLM_PREFILL_STEP_BUDGET_MS` is also the step period the target steers toward: a background thread, every `VLLM_PREFILL_TARGET_UPDATE_MS` (default 200), takes the median period of the step outputs that carried prefill and filled the target and solves for the target that brings it to the budget (or to `VLLM_PREFILL_TARGET_DECODE_MS`, default 0 for the budget, while the recent steps carry decode tokens, which wait for the whole step) after the fixed cost of a step, so a step cost that is linear in the tokens lands in one move (the fixed cost it uses is bounded by half the measured period and half the budget, so a fit that reports a fixed cost as large as the period it was fitted from cannot invert the solve); one update changes the target at most four times either way, a median within 5% of the budget leaves it unchanged, and it is never above `--max-num-batched-tokens`. The target lands on the token counts of the captured prefill CUDA graphs (`prefill_cudagraph_capture_token_sizes`), so a step that fills it replays a captured graph instead of running eager above the largest one or padding far past its token count; a capture cap below `--max-num-batched-tokens` therefore also caps the target, and when no prefill graphs are captured the target moves on a grid of `--max-num-batched-tokens / 64` tokens (128 by default) instead. Every move is logged. The scheduler only reads the current value, so the update is off the scheduling path. The target starts at `VLLM_PREFILL_TARGET_INIT_TOKENS` (default a quarter of `--max-num-batched-tokens`); the cost coefficients also price a rank's pending prefill for routing. A rank without enough pending prefill cannot fill its room, which token-aware routing (above) addresses. It is off by default.
+
+Set `VLLM_PREFILL_COST_FIT=1` to fit the coefficients to the served steps instead of trusting the configured ones. A step's period is its slowest rank's, so no rank can explain it from its own figures: every `VLLM_PREFILL_COST_FIT_INTERVAL` steps (default 64) the ranks exchange each step's token count, attention work (`sum(q * (context + q / 2))` over the prefill chunks) and period over an asynchronous CPU collective, issued at one interval and completed at the next, off the step loop. Every rank merges the same steps (the largest tokens and attention work of any rank, the median period), fits `fixed`, `per_token` and `per_token_context` by ridge regression toward the configured values, and installs the result at the same step. Recent steps weigh more, a term the served steps do not vary stays at its configured value, and a fitted value is only kept valid (`fixed` and `per_token_context` not below 0, `per_token` above 0), with no other limit, so it can end far from the configured one; a term configured as 0 can be fitted too. Only steps that carried prefill fit the coefficients: a window of decode-only steps would fit the prefill terms to the decode step's own overhead, so it keeps the configured ones. With this on, each fit round also moves the target from the merged steps of the group, so the ranks re-agree on one value; between rounds each rank moves its own target from its own steps, which the lockstep makes the group's. The fit counts the tokens the scheduler schedules, before adaptive verification trims drafts, as the chunk sizing does, so the two stay consistent. It is off by default. A fit round whose coefficients moved by more than 5% is logged at INFO; set `VLLM_PREFILL_COST_FIT_LOG=0` to silence it.
+
 ## Hybrid Load Balancing
 
 Hybrid load balancing sits between the internal and external approaches. Each node runs its own API server(s) that only queue requests to the data-parallel engines colocated on that node. An upstream load balancer (for example, an ingress controller or traffic router) spreads user requests across those per-node endpoints.
@@ -149,9 +179,9 @@ The coordinator process also runs in this scenario, co-located with the DP rank 
 
 In the above diagram, each of the dotted boxes corresponds to a separate launch of `vllm serve` - these could be separate Kubernetes pods, for example.
 
-## Cross-DP Prefill Hold
+## Cost-Based Prefill Hold
 
-In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. Cross-DP prefill hold coordinates all ranks to briefly hold prefills and release them together in aligned mixed steps, improving decode interactivity (ITL) while bounding how long each hold lasts.
+In MoE DP attention + EP deployments, all DP ranks execute forward passes in lockstep, so a prefill scheduled on a single rank stalls running decodes across every rank. The prefill hold defers prefills while running them now would waste that stall, and releases them on every rank in the same, fuller step. It combines the ideas of TensorRT-LLM's ADP balance and SGLang's PrefillDelayer (ranks wait to prefill together) with vLLM's cost-based hold (the wait ends on price, from an online fit of the step cost, rather than after a fixed number of steps).
 
 Disabled by default. Enable it with `--enable-prefill-hold`:
 
@@ -160,20 +190,20 @@ vllm serve $MODEL --data-parallel-size 8 --enable-expert-parallel \
                   --enable-prefill-hold
 ```
 
-`--prefill-hold-ttft-weight` (default `1.0`) is the main control: it sets when a hold ends with a `cost` release. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+- `--prefill-hold-ttft-weight` (default `1.0`) is the main control. Higher values hold less (favouring TTFT), lower values hold longer (favouring ITL).
+- `--prefill-hold-max-wait` (`T`, default `1.0` seconds) bounds each hold. It does not bound a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them.
+- DP rank 0 logs a summary every 30 s (`Prefill hold: cost=... deadline=... wait=... | decode ... mixed ...`), with the release reasons and the fitted step costs. `T` is binding when `deadline` is a sizeable share of `cost + deadline`.
 
-`--prefill-hold-max-wait` (`T`, default `1.0`) is a backstop: a hold ends with a `deadline` release once it has lasted `T` seconds. Time spent running a released prefill step is not part of a hold. It bounds each hold, not a request's TTFT: a prompt that needs `k` steps to prefill can be held before each of them, up to about `k * T` in total.
+How it fits with the other prefill controls:
 
-Tuning:
-
-- **Tune the weight first.** Holds usually end on `cost` before `T`, so the weight alone trades TTFT against ITL.
-- **Lowering `T` far enough makes it the control instead**: once most releases are `deadline`, the weight has little effect, and TTFT falls at the cost of ITL and, at high load, throughput.
-- **Check whether `T` is binding** in the summary DP rank 0 logs every 30 s (`DP prefill hold: cost=... deadline=... wait=... | ...`): it is when `deadline` is a sizeable share of `cost + deadline`.
+- **One cost fit.** The hold prices steps with the same online fit as `VLLM_PREFILL_COST_FIT`, `VLLM_PREFILL_FILL_TARGET` and `VLLM_PREFILL_TPOT_TARGET_MS`. With the hold on, the merged steps of the DP group reach that fit every step on the hold's all-reduce instead of every `VLLM_PREFILL_COST_FIT_INTERVAL` steps. The group's smallest time-budget chunk cap is agreed on the same all-reduce, every step instead of every `--dp-sync-interval` steps. Without `VLLM_PREFILL_COST_FIT` the fit only prices the hold, and the configured chunk-sizing coefficients stay as they are.
+- **Pipeline parallelism** is supported. The hold counts every decoding request on a rank as stalled by a mixed microbatch, sizes a release by the decodes of the next microbatch and the PP microbatch cap, and releases on a microbatch no rank decodes in (for example a free step of `VLLM_PP_MICROBATCH_BALANCE=pack`).
+- **A single engine**, or the independent DP ranks of a dense model, holds on its own state without any all-reduce, so nearby arrivals prefill together while requests decode.
+- It cannot be combined with `--prefill-schedule-interval > 1` or `--prefill-compute-share`.
 
 Notes and limitations:
 
-- Requires `--data-parallel-size > 1` on a MoE model and cannot be combined with `--prefill-schedule-interval > 1` or `--pipeline-parallel-size > 1`.
-- Performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
+- On a MoE DP group it performs a per-step DP CPU all-reduce (overriding `--dp-sync-interval`), which may add overhead on high-latency multi-node networks with very short decode steps.
 - The step-cost model is calibrated for text prefills; multimodal vision encoder time is not modeled separately.
 - Every request weighs the same: with `--scheduling-policy priority`, a high-priority request is held as long as any other.
 - Has no effect on prefill-only or decode-only instances of disaggregated serving.

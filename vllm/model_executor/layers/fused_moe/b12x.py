@@ -1,8 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""b12x modular tensor-parallel fused MoE backend."""
+"""b12x modular tensor-parallel fused MoE backend.
 
+With `VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE=1` the same experts class also
+serves expert parallelism through b12x `moe.ep_moe` (W4A16 only), wherever
+every EP rank sees the same BF16 tokens and global top-k: EP over DP with the
+`allgather_reducescatter` backend (summed by its reduce-scatter) and EP over a
+TP group without all2all kernels (summed by the MoE all-reduce). `moe.ep_moe`
+computes this rank's weighted partial sum over its local experts (non-local
+routes contribute zero).
+Without the switch nothing here changes: EP configs are rejected as before.
+"""
+
+import importlib
 from collections.abc import Iterable
+from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import Any
 
 import torch
@@ -44,6 +57,190 @@ _B12X_MOE_MODES: dict[
     ("nvfp4", "mxfp8"): ("w4a8_nvfp4", "modelopt_nvfp4", "w31"),
     ("nvfp4", None): ("w4a16", "modelopt_nvfp4", "w13"),
 }
+
+
+# Replicated-input EP (`moe.ep_moe`): exact plans for 1..8 tokens (its direct
+# decode routes), then power-of-two buckets up to the cap; larger calls run in
+# cap-sized chunks.
+_EP_EXACT_MAX_TOKENS = 8
+_EP_MIN_BUCKET = 16
+
+
+def b12x_ep_moe_requested(moe_parallel_config: FusedMoEParallelConfig) -> bool:
+    """Whether the opt-in b12x EP MoE applies to this parallel config.
+
+    Both EP layouts it takes hand every EP rank the same BF16 tokens and
+    global top-k and sum the rank-local partials afterwards:
+
+    - EP over DP (or SP) with `--all2all-backend allgather_reducescatter`:
+      the naive DP/EP all-gather, then its reduce-scatter;
+    - EP over a TP group without all2all kernels (DP 1): the no-DP/EP
+      prepare/finalize on the replicated tokens, then the MoE runner's
+      all-reduce (or the mHC boundary's fused all-reduce).
+    """
+    if not (
+        bool(envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE)
+        and moe_parallel_config.use_ep
+        and moe_parallel_config.ep_size > 1
+        and not moe_parallel_config.enable_eplb
+    ):
+        return False
+    if moe_parallel_config.use_all2all_kernels:
+        return moe_parallel_config.use_ag_rs_all2all_kernels
+    return not moe_parallel_config.use_passthrough_all2all
+
+
+def _ep_max_tokens() -> int:
+    return max(1, envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS)
+
+
+def _ep_buckets() -> tuple[int, ...]:
+    cap = _ep_max_tokens()
+    buckets = list(range(1, min(cap, _EP_EXACT_MAX_TOKENS) + 1))
+    bucket = _EP_MIN_BUCKET
+    while bucket < cap:
+        buckets.append(bucket)
+        bucket *= 2
+    if cap > _EP_EXACT_MAX_TOKENS:
+        buckets.append(cap)
+    return tuple(buckets)
+
+
+def _ep_bucket(tokens: int) -> int:
+    for bucket in _ep_buckets():
+        if tokens <= bucket:
+            return bucket
+    raise AssertionError("token chunk exceeds the b12x EP MoE cap")
+
+
+# b12x 0.7.6 `moe.ep_moe` builds its W4A16 launcher from metadata that its
+# `_prepared_metadata` re-derives, and gets two things wrong (it is a port the
+# TP path does not exercise):
+# - it passes `plan.w4a16_weight_layout`, a kernel layout name ("packed", ...),
+#   as `w4a16_layout`, which takes a `PreparedWeightLayout` value
+#   ("mma_packed", ...): "'packed' is not a valid PreparedWeightLayout";
+# - `_compile_arguments` then reads `weight_layout`, `scale_format`,
+#   `w13_layout` and `trellis_bits` off the returned weight plan, which has
+#   none of the first two (so MXFP4 would compile with the NVFP4 default
+#   "e4m3_k16" scales), the checkpoint's "w31" instead of the packed FC1
+#   order, and `trellis_bits=None` (`int(None)` fails).
+# `_fix_b12x_ep_moe_metadata` maps the layout name and hands
+# `_compile_arguments` the values the TP path compiles with
+# (`b12x/moe/fused_moe/_preparation.py`: weight layout, its scale format, and
+# "packed" FC1 order unless the layout is "modelopt").
+_EP_KERNEL_TO_PREPARED_LAYOUT = {
+    "packed": "mma_packed",
+    "modelopt": "source_native",
+    "trellis_t256": "trellis_native",
+    "iq2_xs": "iq2_xs_compact",
+    "iq2_xxs": "iq2_xxs_compact",
+    "q8_0": "q8_0_compact",
+}
+
+
+# id(fused launch) -> (launch, its route-pack programs); the launch is held so
+# its id cannot be reused.
+_EP_ROUTE_PACKS: dict[int, tuple[Any, Any]] = {}
+
+
+def _register_ep_route_pack(state: Any, device: torch.device) -> None:
+    """Compile the route packer a prepared packed ep_moe launch needs, with
+    the geometry run_w4a16_moe packs with (launch block size, global experts,
+    the plan's token capacity)."""
+    launch = getattr(state, "launch", None)
+    query = getattr(state, "query", None)
+    if launch is None or query is None or launch.direct_topk_routes:
+        return
+    if id(launch) in _EP_ROUTE_PACKS:
+        return
+    from b12x.moe._shared.kernels.w4a16.route_pack import (
+        compile_w4a16_route_pack_launches,
+    )
+
+    packs = compile_w4a16_route_pack_launches(
+        tokens=int(query.num_tokens),
+        topk=int(query.top_k),
+        block_size=int(launch.moe_block_size),
+        num_experts=int(query.num_experts),
+        ordinal=int(device.index if device.index is not None else 0),
+    )
+    _EP_ROUTE_PACKS[id(launch)] = (launch, packs)
+
+
+def _fix_b12x_ep_moe_metadata() -> None:
+    """Install the metadata fix once; a b12x whose layout enum takes the
+    kernel name and whose weight plan carries the compile fields is left
+    untouched."""
+    preparation = importlib.import_module("b12x.moe.ep_moe._preparation")
+    original = preparation._prepared_metadata
+    if getattr(original, "_vllm_metadata_fix", False):
+        return
+    from b12x.moe._shared.execution import PreparedWeightLayout
+
+    try:
+        PreparedWeightLayout("packed")
+        map_layout = False
+    except ValueError:
+        map_layout = True
+
+    def prepared_metadata(weight_payload):
+        args = dict(weight_payload)
+        layout = args.get("w4a16_layout")
+        if map_layout and isinstance(layout, str):
+            args["w4a16_layout"] = _EP_KERNEL_TO_PREPARED_LAYOUT.get(layout, layout)
+        plan = original(args)
+        if hasattr(plan, "scale_format") and hasattr(plan, "weight_layout"):
+            return plan
+        weight_layout = plan.w4a16_weight_layout or "packed"
+        fields: dict[str, Any] = {
+            "weight_layout": weight_layout,
+            "scale_format": plan.w4a16_scale_format or "e4m3_k16",
+            "w13_layout": plan.w13_layout if weight_layout == "modelopt" else "packed",
+        }
+        # Absent fields keep _compile_arguments' own defaults.
+        for name in ("trellis_bits", "trellis_codebook"):
+            value = getattr(plan, name, None)
+            if value is not None:
+                fields[name] = value
+        return SimpleNamespace(**fields)
+
+    prepared_metadata._vllm_metadata_fix = True  # type: ignore[attr-defined]
+    preparation._prepared_metadata = prepared_metadata
+
+    # ep_moe's runner never passes route-pack programs, which every packed
+    # (more than 8 tokens) prepared W4A16 launch requires: "prepared W4A16
+    # packed route execution is missing route-pack programs". Supply the ones
+    # `_register_ep_route_pack` compiled for that launch; any other caller of
+    # run_w4a16_moe (the TP path) is passed through unchanged.
+    kernel = importlib.import_module("b12x.moe._shared.kernels.w4a16.kernel")
+    run_w4a16_moe = kernel.run_w4a16_moe
+    if not getattr(run_w4a16_moe, "_vllm_route_pack_fix", False):
+
+        def run_with_route_pack(*args, **kwargs):
+            if kwargs.get("route_pack_launches") is None:
+                entry = _EP_ROUTE_PACKS.get(id(kwargs.get("fused_launch")))
+                if entry is not None and entry[0] is kwargs.get("fused_launch"):
+                    kwargs["route_pack_launches"] = entry[1]
+            return run_w4a16_moe(*args, **kwargs)
+
+        run_with_route_pack._vllm_route_pack_fix = True  # type: ignore[attr-defined]
+        kernel.run_w4a16_moe = run_with_route_pack
+    logger.info_once(
+        "b12x EP MoE: fixing moe.ep_moe W4A16 launcher metadata (layout name, "
+        "scale format, FC1 order) as the b12x TP path compiles it."
+    )
+
+
+@dataclass
+class _B12xEpPlans:
+    """One layer's prepared `moe.ep_moe` plans and its frozen expert map."""
+
+    expert_map: Any
+    # A global expert id this rank does not own: padded rows route to it, so
+    # the kernel filters them out.
+    pad_expert_id: int
+    plans: dict[int, Any]
+    scratch_nbytes: dict[int, int]
 
 
 def _require_b12x_fused_moe() -> Any:
@@ -302,6 +499,16 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._unit_scales: dict[torch.device, torch.Tensor] = {}
         self._plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
         self._apply_router_weight_on_input = False
+        # Opt-in replicated-input EP (VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE).
+        self._ep_moe = bool(
+            envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
+        ) and b12x_ep_moe_requested(moe_config.moe_parallel_config)
+        self._ep_plans: dict[tuple[int, int, MoEActivation, bool], Any] = {}
+        if self._ep_moe and (self._quant_mode != "w4a16" or csf_scales):
+            raise ValueError(
+                "b12x EP MoE (VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE) runs only "
+                f"W4A16 experts, got {self._quant_mode}"
+            )
 
     def _unit_scale(self, device: torch.device, num_experts: int) -> torch.Tensor:
         scale = self._unit_scales.get(device)
@@ -660,7 +867,7 @@ class B12xExperts(mk.FusedMoEExpertsModular):
             and moe_parallel_config.ep_size == 1
             and not moe_parallel_config.use_all2all_kernels
             and not moe_parallel_config.enable_eplb
-        )
+        ) or b12x_ep_moe_requested(moe_parallel_config)
 
     @staticmethod
     def activation_format() -> mk.FusedMoEActivationFormat:
@@ -746,6 +953,161 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         self._plans[key] = plan
         return plan
 
+    def _ep_state(
+        self,
+        expert_map: torch.Tensor,
+        *,
+        topk: int,
+        activation: MoEActivation,
+        apply_router_weight_on_input: bool,
+    ) -> _B12xEpPlans:
+        """The layer's `moe.ep_moe` plans; every bucket is prepared on first
+        use, because b12x cannot prepare under CUDA graph capture."""
+        key = (
+            int(expert_map.data_ptr()),
+            int(topk),
+            activation,
+            bool(apply_router_weight_on_input),
+        )
+        state = self._ep_plans.get(key)
+        if state is not None:
+            return state
+        if _is_current_stream_capturing():
+            raise RuntimeError(
+                "b12x EP MoE plans must be prepared before CUDA graph capture"
+            )
+        ep_moe = importlib.import_module("b12x.moe.ep_moe")
+        _fix_b12x_ep_moe_metadata()
+        from b12x.preparation import FrozenMapping, require_prepared
+
+        prepared = self._prepared()
+        device = prepared.w1_fp4.device
+        map_i32 = expert_map
+        if map_i32.dtype != torch.int32 or not map_i32.is_contiguous():
+            # Converted once, outside capture; the copy is this state's owner.
+            map_i32 = expert_map.to(device=device, dtype=torch.int32).contiguous()
+        global_num_experts = int(map_i32.numel())
+        ep_map = ep_moe.prepare_expert_map(
+            map_i32,
+            local_num_experts=int(prepared.num_experts),
+            global_num_experts=global_num_experts,
+        )
+        values = map_i32.tolist()
+        pad_expert_id = next((i for i, v in enumerate(values) if v < 0), 0)
+        limit, alpha, beta = self._swiglu_params(activation)
+        plans: dict[int, Any] = {}
+        scratch_nbytes: dict[int, int] = {}
+        for bucket in _ep_buckets():
+            plan = ep_moe.plan(
+                ep_moe.Caps(
+                    max_tokens=bucket,
+                    num_topk=int(topk),
+                    global_num_experts=global_num_experts,
+                    device=device,
+                    weight_plan=prepared.plan,
+                    apply_router_weight_on_input=bool(apply_router_weight_on_input),
+                    swiglu_limit=limit,
+                    swiglu_alpha=alpha,
+                    swiglu_beta=beta,
+                ),
+                expert_map=ep_map,
+                invocation=FrozenMapping({"route_ids_dtype": "int32"}),
+            )
+            _register_ep_route_pack(require_prepared(plan, "moe.ep_moe"), device)
+            plans[bucket] = plan
+            scratch_nbytes[bucket] = max(
+                1, sum(int(spec.nbytes) for spec in plan.scratch_specs())
+            )
+        state = _B12xEpPlans(
+            expert_map=ep_map,
+            pad_expert_id=pad_expert_id,
+            plans=plans,
+            scratch_nbytes=scratch_nbytes,
+        )
+        self._ep_plans[key] = state
+        logger.info_once(
+            "b12x EP MoE: prepared moe.ep_moe plans for token counts %s "
+            "(%d local of %d experts).",
+            # *_once loggers key on their arguments, which must be hashable.
+            str(list(plans)),
+            int(prepared.num_experts),
+            global_num_experts,
+        )
+        return state
+
+    def _apply_ep(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+    ) -> None:
+        """This rank's weighted partial sum over its local experts, `[M, K]`."""
+        if expert_map is None:
+            raise ValueError("b12x EP MoE requires the layer's expert map")
+        if hidden_states.dtype != torch.bfloat16 or hidden_states.dim() != 2:
+            raise ValueError("b12x EP MoE requires 2D BF16 activations")
+        ep_moe = importlib.import_module("b12x.moe.ep_moe")
+        prepared = self._prepared()
+        topk = int(topk_ids.shape[1])
+        state = self._ep_state(
+            expert_map,
+            topk=topk,
+            activation=activation,
+            apply_router_weight_on_input=apply_router_weight_on_input,
+        )
+        tokens, hidden = map(int, hidden_states.shape)
+        cap = _ep_buckets()[-1]
+        for start in range(0, tokens, cap):
+            rows = min(cap, tokens - start)
+            bucket = _ep_bucket(rows)
+            end = start + rows
+            a = hidden_states[start:end]
+            ids = topk_ids[start:end]
+            weights = topk_weights[start:end]
+            out = output[start:end]
+            if bucket == rows:
+                a_run = a.contiguous()
+                ids_run = ids.to(torch.int32).contiguous()
+                weights_run = weights.to(torch.float32).contiguous()
+                out_run = out if out.is_contiguous() else torch.empty_like(a_run)
+            else:
+                # Padded rows: zero inputs routed to a non-local expert.
+                a_run = hidden_states.new_zeros((bucket, hidden))
+                a_run[:rows].copy_(a)
+                ids_run = torch.full(
+                    (bucket, topk),
+                    state.pad_expert_id,
+                    dtype=torch.int32,
+                    device=hidden_states.device,
+                )
+                ids_run[:rows].copy_(ids)
+                weights_run = torch.zeros(
+                    (bucket, topk), dtype=torch.float32, device=hidden_states.device
+                )
+                weights_run[:rows].copy_(weights)
+                out_run = torch.empty_like(a_run)
+            scratch = torch.empty(
+                (state.scratch_nbytes[bucket],),
+                dtype=torch.uint8,
+                device=hidden_states.device,
+            )
+            binding = ep_moe.bind(
+                state.plans[bucket],
+                scratch=scratch,
+                a=a_run,
+                experts=prepared,
+                topk_weights=weights_run,
+                topk_ids=ids_run,
+                output=out_run,
+            )
+            ep_moe.run(binding=binding)
+            if out_run is not out:
+                out.copy_(out_run[:rows])
+
     def get_b12x_warmup_unit(
         self,
         layer: torch.nn.Module,
@@ -753,6 +1115,25 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         output_dtype: torch.dtype,
     ) -> B12xWarmupUnit:
         assert output_dtype == self.moe_config.in_dtype
+        if self._ep_moe:
+            expert_map = getattr(layer, "expert_map", None)
+            ep_activation = layer.activation
+            ep_topk = int(self.moe_config.experts_per_token)
+            ep_router = bool(layer.apply_router_weight_on_input)
+
+            def compile_ep() -> None:
+                if isinstance(expert_map, torch.Tensor):
+                    self._ep_state(
+                        expert_map,
+                        topk=ep_topk,
+                        activation=ep_activation,
+                        apply_router_weight_on_input=ep_router,
+                    )
+
+            # Plans bind each layer's expert map, so every layer warms its own.
+            return B12xWarmupUnit(
+                name="EP MoE", key=(type(self), "ep", id(layer)), compile=compile_ep
+            )
         prepared = self._prepared()
         activation = layer.activation
         limit, alpha, beta = self._swiglu_params(activation)
@@ -867,6 +1248,9 @@ class B12xExperts(mk.FusedMoEExpertsModular):
         activation: MoEActivation,
     ) -> tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
         del N, global_num_experts, local_num_experts, expert_tokens_meta
+        if self._ep_moe:
+            # moe.ep_moe allocates its own bucket-sized scratch per call.
+            return (0,), (0,), (M, K)
         plan = self._plan(
             tokens=M,
             topk=topk,
@@ -899,6 +1283,22 @@ class B12xExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         del w1, w2, global_num_experts
         del a1q_scale, a2_scale, workspace13, expert_tokens_meta
+        if self._ep_moe:
+            if bool(apply_router_weight_on_input) != self._apply_router_weight_on_input:
+                raise ValueError(
+                    "apply_router_weight_on_input does not match the prepared "
+                    "b12x MoE plan"
+                )
+            self._apply_ep(
+                output,
+                hidden_states,
+                topk_weights,
+                topk_ids,
+                activation,
+                expert_map,
+                bool(apply_router_weight_on_input),
+            )
+            return
         if expert_map is not None:
             raise ValueError("b12x TP MoE does not support expert maps")
         if bool(apply_router_weight_on_input) != self._apply_router_weight_on_input:

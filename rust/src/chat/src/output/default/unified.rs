@@ -15,10 +15,10 @@ use tracing::warn;
 use vllm_parser::unified::{UnifiedParser, UnifiedParserEvent, UnifiedParserOutput};
 use vllm_text::output::{DecodedText, DecodedTextEvent, SampledDelta};
 
-use crate::Result;
 use crate::error::Error;
 use crate::event::{AssistantBlockKind, ChatTokenUsage};
 use crate::output::{AssistantEvent, DecodedTextEventStream, generate_tool_call_id};
+use crate::{FinishReason, Result};
 
 /// Per-stream unified parsing state.
 struct UnifiedParserState {
@@ -88,14 +88,21 @@ impl UnifiedParserState {
     }
 
     /// Flush parser state at end-of-stream and close any remaining open calls.
-    fn finish(&mut self) -> Result<Vec<AssistantEvent>> {
+    ///
+    /// Only a stop ends the output the way the model chose; any other reason
+    /// (`max_tokens`, a repetition stop, an abort) cut it off.
+    fn finish(&mut self, finish_reason: &FinishReason) -> Result<Vec<AssistantEvent>> {
         let mut events = Vec::new();
 
         if self.parser_failed {
             return Ok(events);
         }
 
-        match self.parser.finish() {
+        let finished = match finish_reason {
+            FinishReason::Stop(_) => self.parser.finish(),
+            _ => self.parser.finish_truncated(),
+        };
+        match finished {
             Ok(output) => self.process_parser_output(output, &mut events)?,
             // The output stopped inside a tool call (`max_tokens`, a stop
             // string): drop the unfinished markup like Python's parser engine
@@ -275,8 +282,8 @@ pub(crate) async fn unified_event_stream(
                     next.record_first_content_token(timestamp, &mut first_content_token_ts);
                     y.yield_ok(next).await;
                 }
-                if finished.is_some() {
-                    for next in state.finish()? {
+                if let Some(finished) = &finished {
+                    for next in state.finish(&finished.finish_reason)? {
                         next.record_first_content_token(timestamp, &mut first_content_token_ts);
                         y.yield_ok(next).await;
                     }
@@ -977,6 +984,7 @@ mod tests {
             parameters: serde_json::json!({ "type": "object" }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         for prefix in ["", "Writing it. "] {
             let tokenizer = TestTokenizer::new()
@@ -1063,6 +1071,88 @@ mod tests {
                 })
                 .collect();
             assert_eq!(text, "Checking the weather. ", "deltas: {deltas:?}");
+        }
+    }
+
+    /// A DeepSeek V4.1 call written before `</think>` is recovered only when
+    /// the model ended the output; `max_tokens` cut it off inside reasoning.
+    #[tokio::test]
+    async fn unified_stream_recovers_unclosed_reasoning_call_only_on_stop() {
+        use vllm_parser::reasoning::{DeepSeekV41ReasoningParser, ReasoningParserContext};
+        use vllm_parser::tool::{DeepSeekV41ToolParser, ToolParserContext};
+        use vllm_parser::unified::UnifiedParser as _;
+
+        let call = concat!(
+            "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"get_weather\">\n",
+            "<｜DSML｜ parameter name=\"city\" string=\"true\">Paris</｜DSML｜ parameter>\n",
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls>",
+        );
+        for (finish_reason, recovered) in [
+            (crate::FinishReason::Stop(None), true),
+            (crate::FinishReason::Length, false),
+        ] {
+            let tokenizer: vllm_text::tokenizer::DynTokenizer = Arc::new(
+                TestTokenizer::new()
+                    .with_regular_token("<think>", 256)
+                    .with_regular_token("</think>", 257),
+            );
+            let mut parser = vllm_parser::unified::CombinedParser::new(
+                Some(
+                    DeepSeekV41ReasoningParser::create(ReasoningParserContext {
+                        tokenizer: tokenizer.clone(),
+                    })
+                    .unwrap(),
+                ),
+                Some(
+                    DeepSeekV41ToolParser::create(ToolParserContext {
+                        tools: &[],
+                        tokenizer,
+                    })
+                    .unwrap(),
+                ),
+            );
+            parser.initialize(&[256]).unwrap();
+            let vllm_text::output::DecodedTextEvent::TextDelta {
+                decoded,
+                sampled,
+                finished: Some(mut finished),
+            } = finished_delta(call)
+            else {
+                unreachable!()
+            };
+            finished.finish_reason = finish_reason.clone();
+            let events = vec![
+                decoded_delta("plan\n"),
+                vllm_text::output::DecodedTextEvent::TextDelta {
+                    decoded,
+                    sampled,
+                    finished: Some(finished),
+                },
+            ];
+            let events =
+                unified_event_stream(stream::iter(events.into_iter().map(Ok)), Box::new(parser))
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .collect::<crate::Result<Vec<_>>>()
+                    .unwrap();
+
+            let reasoning: String = events
+                .iter()
+                .filter_map(|event| match event {
+                    AssistantEvent::TextDelta {
+                        kind: AssistantBlockKind::Reasoning,
+                        delta,
+                        ..
+                    } => Some(delta.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(reasoning, format!("plan\n{call}"), "{finish_reason:?}");
+            let named = events.iter().any(|event| {
+                matches!(event, AssistantEvent::ToolCallStart { name, .. } if name == "get_weather")
+            });
+            assert_eq!(named, recovered, "{finish_reason:?}");
         }
     }
 }
