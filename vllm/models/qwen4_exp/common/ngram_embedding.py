@@ -7,6 +7,8 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import hashlib
+import json
 import mmap
 import threading
 import weakref
@@ -19,6 +21,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.config import get_current_vllm_config
 from vllm.distributed import (
     get_dp_group,
     get_engram_dp_group,
@@ -63,6 +66,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 
+from .host_table_share import SharedHostTable, checkpoint_fingerprint
 from .ple import PLEVocabParallelEmbedding
 
 logger = init_logger(__name__)
@@ -171,6 +175,10 @@ class Qwen4ExpPLEEmbedding(PLEVocabParallelEmbedding, ABC):
 
     def bind_file_shards(self) -> None:
         """Bind the checkpoint files of a disk-offloaded table after loading."""
+        return None
+
+    def publish_host_tables(self) -> None:
+        """Publish tables shared with other engines once they are loaded."""
         return None
 
     def _reduce_etp_embeddings(self, embeddings: torch.Tensor) -> torch.Tensor:
@@ -324,6 +332,7 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
             )
         if isinstance(layer, Qwen4ExpPLEEmbedding):
             layer.bind_file_shards()
+            layer.publish_host_tables()
 
     @abstractmethod
     def dequantize(
@@ -1007,3 +1016,108 @@ class Qwen4ExpPLESharedHostEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         # Read order may differ across ranks. Equal load counts ensure all shared
         # tables are ready after the last weight-loader call returns.
         torch.distributed.barrier(group=self._shared_group.cpu_group)
+
+
+# Loaders that fill parameters through their weight loaders, so the first
+# engine publishes the checkpoint's rows (not dummy or pre-processed ones).
+_HOST_SHARE_LOAD_FORMATS = ("auto", "safetensors", "pt")
+
+
+class Qwen4ExpPLEHostShareEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
+    """Pinned-host PLE tables that independent engines map from one file.
+
+    With `EngramConfig.host_share_dir`, each table lives in a file there keyed
+    by the checkpoint and the table's rows. The first engine fills and
+    publishes it; engines started later map it and skip loading it, with no
+    collective between them. Lookups are the pinned backend's.
+    """
+
+    def __init__(self, *args, prefix: str, **kwargs) -> None:
+        vllm_config = get_current_vllm_config()
+        assert vllm_config.engram_config is not None
+        self._host_share_dir = vllm_config.engram_config.host_share_dir
+        assert self._host_share_dir is not None
+        load_format = vllm_config.load_config.load_format
+        if load_format not in _HOST_SHARE_LOAD_FORMATS:
+            raise ValueError(
+                f"Engram host_share_dir requires load_format in "
+                f"{_HOST_SHARE_LOAD_FORMATS}, got {load_format!r}"
+            )
+        self._host_share_prefix = prefix
+        # Keyed by data pointer: weight loaders receive the parameter.
+        self._host_tables: dict[int, SharedHostTable] = {}
+        self._host_tables_published = False
+        super().__init__(*args, prefix=prefix, **kwargs)
+
+    def _host_share_key(
+        self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype
+    ) -> str:
+        model_config = get_current_vllm_config().model_config
+        identity = {
+            "model": model_config.model,
+            "revision": model_config.revision,
+            "files": checkpoint_fingerprint(model_config.model),
+            "prefix": self._host_share_prefix,
+            # Tells a layer's weight from its block scales.
+            "shape": [num_embeddings, embedding_dim],
+            "dtype": str(dtype),
+            "rows": [
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+            ],
+        }
+        digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+        return f"vllm_qwen4_ple_{digest[:32]}"
+
+    def allocate_embedding_weight(
+        self,
+        num_embeddings: int,
+        embedding_dim: int,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if torch.get_default_device().type == "meta":
+            return super().allocate_embedding_weight(
+                num_embeddings, embedding_dim, dtype
+            )
+        num_bytes = num_embeddings * embedding_dim * dtype.itemsize
+        if num_bytes == 0:
+            return super().allocate_embedding_weight(
+                num_embeddings, embedding_dim, dtype
+            )
+        try:
+            table = SharedHostTable(
+                self._host_share_dir,
+                self._host_share_key(num_embeddings, embedding_dim, dtype),
+                num_bytes,
+            )
+        except (OSError, RuntimeError) as exc:
+            logger.warning_once(
+                "Keeping a private PLE table: sharing it through %s failed: %s",
+                self._host_share_dir,
+                exc,
+            )
+            return super().allocate_embedding_weight(
+                num_embeddings, embedding_dim, dtype
+            )
+        weight = table.tensor.view(dtype).view(num_embeddings, embedding_dim)
+        self._host_tables[weight.data_ptr()] = table
+        return weight
+
+    def weight_loader(
+        self,
+        param: torch.Tensor,
+        loaded_weight: torch.Tensor,
+        checkpoint_start: int | None = None,
+    ) -> None:
+        table = self._host_tables.get(param.data_ptr())
+        if table is not None and self._host_tables_published:
+            # Other engines map the table, so it must not change.
+            raise RuntimeError("Engram host_share_dir does not support weight reload")
+        if table is not None and table.published:
+            return  # Another engine loaded it.
+        super().weight_loader(param, loaded_weight, checkpoint_start)
+
+    def publish_host_tables(self) -> None:
+        for table in self._host_tables.values():
+            table.publish()
+        self._host_tables_published = True

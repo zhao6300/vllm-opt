@@ -68,6 +68,15 @@ class EngramConfig:
     allow it; Flash uses private replicas. Falls back to per-replica tables when
     DP replicas are not co-located on one node or the host cannot hold them."""
 
+    host_share_dir: str | None = None
+    """Directory, on a tmpfs such as /dev/shm, where independent Qwen4Exp
+    engines on one node share their CPU-offloaded PLE tables: one file per
+    table, keyed by the checkpoint and the table's rows. The first engine fills
+    it and later ones map it, with no collective between them. Files persist
+    until deleted, so a restart maps them again. Requires CUDA and cpu_offload;
+    replaces dp_shared_memory. Weights must not change for a key: pin
+    --revision for a Hub model, or empty the directory when they change."""
+
     use_thp: bool = False
     """Back private CPU-offloaded tables with transparent huge pages (best
     effort, falls back to ordinary pinned pages). Prefaulting the tables at
@@ -117,6 +126,17 @@ class EngramConfig:
     def _validate_shared_memory(self) -> Self:
         if self.dp_shared_memory and not self.cpu_offload:
             raise ValueError("dp_shared_memory requires cpu_offload=True")
+        if self.host_share_dir is not None and (
+            not self.cpu_offload
+            or self.disk_offload
+            or self.dp_shared_memory
+            or self.use_thp
+            or self.peer_group_size
+        ):
+            raise ValueError(
+                "host_share_dir requires cpu_offload=True and no disk_offload, "
+                "dp_shared_memory, use_thp or peer_group_size"
+            )
         if self.use_thp and (not self.cpu_offload or self.dp_shared_memory):
             raise ValueError(
                 "use_thp requires cpu_offload=True and dp_shared_memory=False"
@@ -173,6 +193,11 @@ class EngramConfig:
                 raise ValueError(
                     "disk_offload requires a Qwen4Exp model on CUDA or XPU"
                 )
+        if self.host_share_dir is not None:
+            from vllm.platforms import current_platform
+
+            if field != "ple_layer_ids" or not current_platform.is_cuda():
+                raise ValueError("host_share_dir requires a Qwen4Exp model on CUDA")
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"
@@ -199,6 +224,7 @@ class EngramConfig:
                 self.cpu_offload
                 and not self.use_thp
                 and not self.peer_group_size
+                and self.host_share_dir is None
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
                 and (
@@ -273,8 +299,8 @@ class EngramConfig:
 
     def compile_factors(self) -> CompileFactors:
         """Hash settings that affect embedding execution and graph structure."""
-        # The store only matters at startup; a per-launch path must not
-        # invalidate the compile cache.
+        # The store and the share directory only matter at startup; their paths
+        # must not invalidate the compile cache.
         return get_compile_factors(
-            self, {"peer_group_store", "peer_group_rdma_inflight"}
+            self, {"peer_group_store", "peer_group_rdma_inflight", "host_share_dir"}
         )
