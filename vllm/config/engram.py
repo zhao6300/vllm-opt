@@ -248,6 +248,9 @@ class EngramConfig:
             raise ValueError(
                 "Engram embedding_across_dp is not supported with elastic EP yet."
             )
+        if self.host_share_dir is not None and parallel_config.nnodes > 1:
+            # One lock holder per engine coordinates the directory of one node.
+            raise ValueError("host_share_dir requires an engine on a single node")
         if self.disk_offload and parallel_config.enable_elastic_ep:
             raise ValueError("disk_offload is not supported with elastic EP.")
         if self.peer_group_size:

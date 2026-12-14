@@ -27,6 +27,7 @@ from vllm.distributed import (
     get_engram_dp_group,
     get_etp_group,
     get_tp_group,
+    get_world_group,
 )
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.forward_context import DPMetadata, get_forward_context
@@ -66,7 +67,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 
-from .host_table_share import SharedHostTable, checkpoint_fingerprint
+from .host_table_share import (
+    HostShareLock,
+    SharedHostTable,
+    checkpoint_fingerprint,
+)
 from .ple import PLEVocabParallelEmbedding
 
 logger = init_logger(__name__)
@@ -1028,8 +1033,9 @@ class Qwen4ExpPLEHostShareEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
 
     With `EngramConfig.host_share_dir`, each table lives in a file there keyed
     by the checkpoint and the table's rows. The first engine fills and
-    publishes it; engines started later map it and skip loading it, with no
-    collective between them. Lookups are the pinned backend's.
+    publishes it; engines that start meanwhile wait for it, and later ones map
+    it and skip loading it, with no collective between engines. Lookups are
+    the pinned backend's.
     """
 
     def __init__(self, *args, prefix: str, **kwargs) -> None:
@@ -1047,6 +1053,11 @@ class Qwen4ExpPLEHostShareEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         # Keyed by data pointer: weight loaders receive the parameter.
         self._host_tables: dict[int, SharedHostTable] = {}
         self._host_tables_published = False
+        # Tables are created and published under the engine's directory lock.
+        self._host_share_lock = HostShareLock.get(
+            self._host_share_dir, get_world_group()
+        )
+        self._host_share_lock.enter()
         super().__init__(*args, prefix=prefix, **kwargs)
 
     def _host_share_key(
@@ -1118,6 +1129,9 @@ class Qwen4ExpPLEHostShareEmbedding(Qwen4ExpPLEPinnedHostEmbedding):
         super().weight_loader(param, loaded_weight, checkpoint_start)
 
     def publish_host_tables(self) -> None:
+        if self._host_tables_published:
+            return
         for table in self._host_tables.values():
             table.publish()
         self._host_tables_published = True
+        self._host_share_lock.leave()

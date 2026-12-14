@@ -2,11 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Host tables that independent engines on one node map from one file.
 
-The first engine to open a table fills a temporary file and renames it to the
-table's key once loaded. It holds the key's lock until then, so engines that
-start meanwhile wait and map the renamed file instead of loading their own
-copy. A writer that crashes releases the lock with its process, and the next
-writer removes its temporary file.
+An engine holds the directory's lock while it builds its tables: tables whose
+file exists are mapped, the others are filled into temporary files and renamed
+to their keys once loaded. Engines that start meanwhile wait for the lock and
+then map the renamed files instead of loading their own copies. A writer that
+crashes releases the lock with its process, and the next writer removes its
+temporary files.
 """
 
 import fcntl
@@ -19,6 +20,7 @@ from typing import BinaryIO
 import numpy as np
 import torch
 
+from vllm.distributed.parallel_state import GroupCoordinator
 from vllm.logger import init_logger
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.host_memory import (
@@ -43,6 +45,52 @@ def checkpoint_fingerprint(model: str) -> list[tuple[str, int, int]]:
     ]
 
 
+class HostShareLock:
+    """An engine's hold on a host-share directory while its tables load.
+
+    The engine's ranks enter and leave it together, and only rank 0 locks the
+    directory. Per-rank locks would let two engines starting at once each
+    hold some ranks' tables while their other ranks wait for each other in
+    collectives.
+    """
+
+    _locks: dict[str, "HostShareLock"] = {}
+
+    def __init__(self, directory: str, group: GroupCoordinator) -> None:
+        self.directory = directory
+        self.group = group
+        self._file: BinaryIO | None = None
+        self._num_layers = 0
+
+    @classmethod
+    def get(cls, directory: str, group: GroupCoordinator) -> "HostShareLock":
+        lock = cls._locks.get(directory)
+        if lock is None:
+            lock = cls._locks[directory] = cls(directory, group)
+        return lock
+
+    def enter(self) -> None:
+        """Hold the directory for one more layer; every rank calls it."""
+        if self._num_layers == 0:
+            if self.group.rank_in_group == 0:
+                os.makedirs(self.directory, exist_ok=True)
+                self._file = open(os.path.join(self.directory, ".lock"), "ab")  # noqa: SIM115
+                # Blocks while another engine loads its tables.
+                fcntl.flock(self._file, fcntl.LOCK_EX)
+            torch.distributed.barrier(group=self.group.cpu_group)
+        self._num_layers += 1
+
+    def leave(self) -> None:
+        """Release the directory once every layer published its tables."""
+        self._num_layers -= 1
+        if self._num_layers == 0:
+            # Every rank's tables are published before another engine maps them.
+            torch.distributed.barrier(group=self.group.cpu_group)
+            if self._file is not None:
+                self._file.close()
+                self._file = None
+
+
 def _unregister(mapping: mmap.mmap, pointer: int) -> None:
     # Holds the mapping until CUDA has released the registration.
     if (err := unregister_host_range(pointer)) != 0:
@@ -55,21 +103,18 @@ def _unregister(mapping: mmap.mmap, pointer: int) -> None:
 class SharedHostTable:
     """One registered host table, backed by a file of a host-share directory.
 
+    Must be created while the engine holds the directory's `HostShareLock`.
     `published` tells whether another engine already filled it. Otherwise this
     engine fills `tensor` and calls `publish` once it is loaded.
     """
 
     def __init__(self, directory: str, key: str, num_bytes: int) -> None:
-        os.makedirs(directory, exist_ok=True)
         self.path = os.path.join(directory, key)
-        self._lock: BinaryIO | None = open(f"{self.path}.lock", "ab")  # noqa: SIM115
         self._temp_path: str | None = None
+        self.published = (
+            os.path.isfile(self.path) and os.path.getsize(self.path) == num_bytes
+        )
         try:
-            # Blocks while another engine fills the table.
-            fcntl.flock(self._lock, fcntl.LOCK_EX)
-            self.published = (
-                os.path.isfile(self.path) and os.path.getsize(self.path) == num_bytes
-            )
             if self.published:
                 path, mode = self.path, "r+b"
             else:
@@ -83,11 +128,9 @@ class SharedHostTable:
                 if not self.published:
                     file.truncate(num_bytes)
                 mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-            if self.published:
-                self._release()
             self.tensor = self._register(mapping, num_bytes)
         except BaseException:
-            self._release()
+            self._remove_temp()
             raise
         logger.info(
             "%s shared PLE table %s (%.2f GiB)",
@@ -138,13 +181,8 @@ class SharedHostTable:
         os.replace(self._temp_path, self.path)
         self._temp_path = None
         self.published = True
-        self._release()
 
-    def _release(self) -> None:
-        """Remove an unpublished file and release the lock."""
+    def _remove_temp(self) -> None:
         if self._temp_path is not None:
             os.unlink(self._temp_path)
             self._temp_path = None
-        if self._lock is not None:
-            self._lock.close()
-            self._lock = None
