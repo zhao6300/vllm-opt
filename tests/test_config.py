@@ -492,6 +492,8 @@ def test_deepseek_v41_pp_sp_initializes_single_dp_communication(enabled):
         ),
         parallel_config=parallel,
         attention_config=AttentionConfig(indexer_sparse_logits=False),
+        kernel_config=KernelConfig(),
+        cache_config=CacheConfig(),
         additional_config={"deepseek_v41_pp_sp": enabled},
     )
     DeepseekV4ForCausalLMConfig.verify_and_update_config(cast(VllmConfig, config))
@@ -518,10 +520,113 @@ def test_deepseek_v41_single_dp_pp_sp_rejects_unvalidated_collectives():
             all2all_backend="deepep_high_throughput",
         ),
         attention_config=AttentionConfig(indexer_sparse_logits=False),
+        kernel_config=KernelConfig(),
+        cache_config=CacheConfig(),
         additional_config={"deepseek_v41_pp_sp": True},
     )
     with pytest.raises(ValueError, match="requires allgather_reducescatter"):
         DeepseekV4ForCausalLMConfig.verify_and_update_config(cast(VllmConfig, config))
+
+
+def _deepseek_v41_defaults_config(
+    model_type: str,
+    attention_config: AttentionConfig | None = None,
+    kernel_config: KernelConfig | None = None,
+    cache_config: CacheConfig | None = None,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(model_type=model_type),
+            hf_text_config=SimpleNamespace(model_type=model_type),
+        ),
+        parallel_config=SimpleNamespace(
+            decode_context_parallel_size=1,
+            prefill_context_parallel_size=1,
+            enable_expert_parallel=False,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            all2all_backend="allgather_reducescatter",
+        ),
+        attention_config=attention_config
+        or AttentionConfig(indexer_sparse_logits=False),
+        kernel_config=kernel_config or KernelConfig(),
+        cache_config=cache_config or CacheConfig(),
+        additional_config={},
+    )
+
+
+@pytest.mark.parametrize(
+    "model_type, family, expected",
+    [
+        ("deepseek_v41", 120, True),
+        ("deepseek_v41", 121, True),
+        ("deepseek_v41", 100, False),
+        ("deepseek_v41", 90, False),
+        ("deepseek_v4", 120, False),
+    ],
+)
+def test_deepseek_v41_sm12x_defaults(
+    monkeypatch, model_type: str, family: int, expected: bool
+):
+    import vllm.model_executor.models.config as model_configs
+    import vllm.utils.deep_gemm as deep_gemm
+    from vllm.model_executor.models.config import DeepseekV4ForCausalLMConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    monkeypatch.setattr(model_configs.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        model_configs.current_platform,
+        "is_device_capability_family",
+        lambda f: f == family,
+    )
+    monkeypatch.setattr(deep_gemm, "mqa_logits_use_mx_scales", lambda: False)
+    config = _deepseek_v41_defaults_config(model_type)
+
+    DeepseekV4ForCausalLMConfig.verify_and_update_config(cast(VllmConfig, config))
+
+    if expected:
+        assert (
+            config.attention_config.backend
+            == AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
+        )
+        assert config.attention_config.indexer_kv_dtype == "mxfp4"
+        assert config.kernel_config.sparse_indexer_topk_backend == "per_row"
+        assert config.cache_config.cache_dtype == "nvfp4_ds_mla"
+    else:
+        assert config.attention_config.backend is None
+        assert config.attention_config.indexer_kv_dtype == "auto"
+        assert config.kernel_config.sparse_indexer_topk_backend == "auto"
+        assert config.cache_config.cache_dtype == "auto"
+
+
+def test_deepseek_v41_sm12x_defaults_respect_explicit_values(monkeypatch):
+    import vllm.model_executor.models.config as model_configs
+    import vllm.utils.deep_gemm as deep_gemm
+    from vllm.model_executor.models.config import DeepseekV4ForCausalLMConfig
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    monkeypatch.setattr(model_configs.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(
+        model_configs.current_platform,
+        "is_device_capability_family",
+        lambda f: f == 120,
+    )
+    monkeypatch.setattr(deep_gemm, "mqa_logits_use_mx_scales", lambda: False)
+    attention = AttentionConfig(
+        backend=AttentionBackendEnum.FLASHMLA_SPARSE_DSV41,
+        indexer_kv_dtype="fp8",
+        indexer_sparse_logits=False,
+    )
+    kernel = KernelConfig(sparse_indexer_topk_backend="persistent")
+    cache = CacheConfig(cache_dtype="fp8_ds_mla")
+    config = _deepseek_v41_defaults_config("deepseek_v41", attention, kernel, cache)
+
+    DeepseekV4ForCausalLMConfig.verify_and_update_config(cast(VllmConfig, config))
+
+    assert attention.backend == AttentionBackendEnum.FLASHMLA_SPARSE_DSV41
+    assert attention.indexer_kv_dtype == "fp8"
+    assert kernel.sparse_indexer_topk_backend == "persistent"
+    assert cache.cache_dtype == "fp8_ds_mla"
 
 
 def test_kda_recoverssm_derivation_is_revalidated():

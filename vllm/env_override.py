@@ -101,6 +101,10 @@ _maybe_set_cuda_compatibility_path()
 if _get_torch_version_attr("hip") and not os.environ.get("ROCP_TOOL_LIBRARIES"):
     os.environ.setdefault("ROCPROFILER_REGISTER_FORCE_LOAD", "0")
 
+os.environ.setdefault("NCCL_P2P_LEVEL", "SYS")
+os.environ.setdefault("NCCL_PROTO", "LL,LL128,Simple")
+os.environ.setdefault("CUDA_DEVICE_MAX_CONNECTIONS", "64")
+
 import torch
 
 from vllm.utils.torch_version import is_torch_equal_or_newer

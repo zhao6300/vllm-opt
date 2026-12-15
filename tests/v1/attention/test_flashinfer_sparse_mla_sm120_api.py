@@ -916,10 +916,10 @@ def _footer_decode_attention(monkeypatch, monkeypatch_env=None):
 
 def test_sm120_cake_env_selects_footer_scale_layout(monkeypatch) -> None:
     monkeypatch.delenv("VLLM_FLASHINFER_DSV41_SM120_CAKE", raising=False)
-    assert not DeepseekV4FlashInferSM120Attention.uses_footer_scale_layout()
-
-    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_CAKE", "1")
     assert DeepseekV4FlashInferSM120Attention.uses_footer_scale_layout()
+
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_CAKE", "0")
+    assert not DeepseekV4FlashInferSM120Attention.uses_footer_scale_layout()
 
 
 def test_sm120_footer_decode_keeps_paged_slots_and_dispatches_cake(

@@ -401,7 +401,7 @@ def test_prefill_rejects_few_rows_below_long_keys():
     # dense, while 64K+ keys bypass it.
     assert (
         sai._sm120_fused_indexer_topk_prefill_kwargs(
-            **_prefill_inputs(rows=1024, keys=32768)
+            **_prefill_inputs(rows=32, keys=32768)
         )
         is None
     )

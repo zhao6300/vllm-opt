@@ -979,6 +979,34 @@ class NemotronLabsDiffusionForBlockDiffusionConfig(VerifyAndUpdateConfig):
             model_config.override_generation_config["max_new_tokens"] = None
 
 
+def _apply_deepseek_v41_sm12x_defaults(vllm_config: "VllmConfig") -> None:
+    """Default DeepSeek-V4.1 on SM12x to its FlashInfer sparse-MLA stack."""
+    model_config = vllm_config.model_config
+    if getattr(model_config.hf_config, "model_type", None) != "deepseek_v41":
+        return
+    if not current_platform.is_cuda() or not (
+        current_platform.is_device_capability_family(120)
+        or current_platform.is_device_capability_family(121)
+    ):
+        return
+    from vllm.v1.attention.backends.registry import AttentionBackendEnum
+
+    attention_config = vllm_config.attention_config
+    if attention_config.backend is None:
+        attention_config.backend = AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
+    if attention_config.indexer_kv_dtype == "auto":
+        attention_config.indexer_kv_dtype = "mxfp4"
+    kernel_config = vllm_config.kernel_config
+    if kernel_config.sparse_indexer_topk_backend == "auto":
+        kernel_config.sparse_indexer_topk_backend = "per_row"
+    cache_config = vllm_config.cache_config
+    if (
+        cache_config.cache_dtype == "auto"
+        and attention_config.backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE_DSV41
+    ):
+        cache_config.cache_dtype = "nvfp4_ds_mla"
+
+
 class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
@@ -990,6 +1018,7 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
                 vllm_config
             )
         _set_deepseek_indexer_logits_dtype(vllm_config)
+        _apply_deepseek_v41_sm12x_defaults(vllm_config)
 
         model_config = vllm_config.model_config
         additional = vllm_config.additional_config
