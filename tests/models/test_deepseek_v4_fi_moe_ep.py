@@ -36,7 +36,7 @@ from vllm.model_executor.layers.fused_moe.experts import flashinfer_moe_ep as fi
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
     FlashInferMoeEpExperts,
     epilogue_from_quant_config,
-    sm107_nvfp4_epilogue,
+    static_nvfp4_epilogue,
 )
 from vllm.model_executor.layers.fused_moe.oracle.fp8 import (
     Fp8MoeBackend,
@@ -301,7 +301,7 @@ def test_sm107_epilogue_uses_checkpoint_activation_scales(monkeypatch):
     g2 = torch.tensor([3e-4, 4e-4])
     g1_orig, g2_orig = g1.clone(), g2.clone()
 
-    epilogue = sm107_nvfp4_epilogue(
+    epilogue = static_nvfp4_epilogue(
         fi_ep.FlashInferMoeEpEpilogue(fc1_alpha=g1, fc2_alpha=g2),
         torch.tensor([[1e-3, 1e-3], [4e-3, 4e-3]]),
         torch.tensor([1e-4, 5e-4]),
@@ -347,7 +347,7 @@ def test_sm107_epilogue_rejects_invalid_activation_scales(
         fc1_alpha=torch.ones(1), fc2_alpha=torch.ones(1)
     )
     with pytest.raises(ValueError, match=match) as error:
-        sm107_nvfp4_epilogue(epilogue, w13_input_scale, w2_input_scale)
+        static_nvfp4_epilogue(epilogue, w13_input_scale, w2_input_scale)
     assert "activation input scales" in str(error.value)
 
 

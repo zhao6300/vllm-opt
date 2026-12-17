@@ -347,13 +347,16 @@ safe to A/B against the default:
   configs fall through to the usual list; `--moe-backend flashinfer_cutlass`
   selects it explicitly without the switch.
 - `VLLM_FLASHINFER_MOE_EP_SM120=1` lets `--moe-backend flashinfer_moe_ep_cutedsl`
-  run on SM120 with FlashInfer's MXFP4 x MXFP8 CuTeDSL megakernel, which
-  dispatches the tokens, runs the expert GEMMs and combines the outputs over
-  PCIe P2P in one kernel. The backend binds `--all2all-backend passthrough`
+  run on SM120 with FlashInfer's CuTeDSL megakernels, which dispatch the
+  tokens, run the expert GEMMs and combine the outputs over PCIe P2P in one
+  kernel: MXFP4 x MXFP8 for MXFP4 experts, NVFP4 x NVFP4 for NVFP4 experts. The backend binds `--all2all-backend passthrough`
   and, with TP > 1 and EP, turns on sequence parallelism: the MoE all-reduce is
   replaced by the megakernel's dispatch/combine and attention's by a
   reduce-scatter and all-gather (see `VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP`).
-  The MXFP4 weights go in as loaded. Batches up to
+  The MXFP4 weights go in as loaded. NVFP4 experts need FlashInfer 0.7.7 or
+  newer and the checkpoint's static activation input scales: as on SM107, the
+  layer maximum over the EP group sets the activation and FC1-output
+  quantization, and weight reload is not supported. Batches up to
   `VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS` tokens per rank (comma list,
   default `128`) use a workspace of that capacity, larger ones the full one;
   each capacity costs one kernel frontend build and graph capture per MoE

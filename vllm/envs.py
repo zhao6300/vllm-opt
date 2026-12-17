@@ -1453,9 +1453,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE", "0"))
     ),
     # Opt-in: let --moe-backend flashinfer_moe_ep_cutedsl run on SM120 with
-    # FlashInfer's MXFP4 x MXFP8 CuTeDSL megakernel (dispatch, expert GEMMs
-    # and combine in one kernel over PCIe P2P). Off, SM120 stays unsupported
-    # by that backend.
+    # FlashInfer's CuTeDSL megakernels (dispatch, expert GEMMs and combine in
+    # one kernel over PCIe P2P): MXFP4 x MXFP8 for MXFP4 experts, and NVFP4 x
+    # NVFP4 (FlashInfer 0.7.7 or newer) for NVFP4 experts with static
+    # activation scales. Off, SM120 stays unsupported by that backend.
     "VLLM_FLASHINFER_MOE_EP_SM120": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_EP_SM120", "0"))
     ),

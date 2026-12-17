@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import importlib
 import importlib.util
 import os
@@ -63,12 +64,15 @@ _FORMAT_CAPABILITIES: dict[FlashInferMoeEpWeightFormat, frozenset[tuple[int, int
     "mxfp4": _BLACKWELL_CAPABILITIES | {_SM107_CAPABILITY, _SM90_CAPABILITY},
     "fp8_block": frozenset({_SM90_CAPABILITY}),
 }
-# SM120 (RTX PRO 6000 Blackwell): FlashInfer's MXFP4 x MXFP8 CuTeDSL
-# megakernel, which dispatches and combines over PCIe P2P inside the kernel.
-# Opt-in (VLLM_FLASHINFER_MOE_EP_SM120); off, SM120 stays unsupported.
+# SM120 (RTX PRO 6000 Blackwell): FlashInfer's MXFP4 x MXFP8 and NVFP4 x NVFP4
+# CuTeDSL megakernels, which dispatch and combine over PCIe P2P inside the
+# kernel. Opt-in (VLLM_FLASHINFER_MOE_EP_SM120); off, SM120 stays unsupported.
 _SM120_CAPABILITY = (12, 0)
 if envs.VLLM_FLASHINFER_MOE_EP_SM120:
-    _FORMAT_CAPABILITIES["mxfp4"] = _FORMAT_CAPABILITIES["mxfp4"] | {_SM120_CAPABILITY}
+    for _format in ("mxfp4", "nvfp4"):
+        _FORMAT_CAPABILITIES[_format] = _FORMAT_CAPABILITIES[_format] | {
+            _SM120_CAPABILITY
+        }
 
 
 def _sm120_workspace_capacities() -> tuple[int, ...]:
@@ -109,11 +113,21 @@ def is_sm107_device() -> bool:
 
 
 def is_sm120_moe_ep_device() -> bool:
-    """SM120 with the opt-in MXFP4 megakernel enabled."""
+    """SM120 with the opt-in megakernels enabled."""
     return (
         _current_capability() == _SM120_CAPABILITY
         and _SM120_CAPABILITY in _FORMAT_CAPABILITIES["mxfp4"]
     )
+
+
+@functools.cache
+def _has_sm120_nvfp4_megakernel() -> bool:
+    """Whether FlashInfer ships the SM120 NVFP4 megakernel (0.7.7 or newer)."""
+    try:
+        module = importlib.import_module("flashinfer.moe_ep")
+    except ImportError:
+        return False
+    return hasattr(module, "Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig")
 
 
 def sm90_weight_format(quant_config: FusedMoEQuantConfig) -> Sm90WeightFormat | None:
@@ -255,7 +269,17 @@ def flashinfer_moe_ep_unsupported_reasons(
         unsupported.append("EPLB on SM120")
     if (
         is_sm120_moe_ep_device()
+        and weight_format == "nvfp4"
+        and not _has_sm120_nvfp4_megakernel()
+    ):
+        unsupported.append(
+            "NVFP4 weights on SM120 without FlashInfer's SM120 NVFP4 megakernel "
+            "(FlashInfer 0.7.7 or newer)"
+        )
+    if (
+        is_sm120_moe_ep_device()
         and spec.kernel == "cutedsl"
+        and weight_format == "mxfp4"
         and importlib.util.find_spec("nvshmem") is None
     ):
         # The SM120 CuTeDSL megakernel bootstraps NVSHMEM through nvshmem4py.
@@ -438,11 +462,14 @@ class _FlashInferMoeEpApi:
         self.Sm90Mxfp4MegaMoeConfig = Sm90_Fp8_Mxfp4_Bf16_PullCutedsl_MegaMoeConfig
         self.Sm107Nvfp4MegaMoeConfig = Sm107_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig
         self.Sm107Mxfp4MegaMoeConfig = Sm107_Mxfp8_Mxfp4_Bf16_Cutedsl_MegaMoeConfig
-        # Present from FlashInfer 0.7.6; only the SM120 opt-in needs it.
+        # Present from FlashInfer 0.7.6 (MXFP4) and 0.7.7 (NVFP4); only the
+        # SM120 opt-in needs them.
+        moe_ep = importlib.import_module("flashinfer.moe_ep")
         self.Sm120Mxfp4MegaMoeConfig = getattr(
-            importlib.import_module("flashinfer.moe_ep"),
-            "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig",
-            None,
+            moe_ep, "Sm120_Mxfp4_Mxfp8_Bf16_Cutedsl_MegaMoeConfig", None
+        )
+        self.Sm120Nvfp4MegaMoeConfig = getattr(
+            moe_ep, "Sm120_Nvfp4_Nvfp4_Bf16_Cutedsl_MegaMoeConfig", None
         )
 
 
@@ -506,11 +533,9 @@ class FlashInferMoeEp:
             )
         )
         sm107_mxfp4 = sm107 and weight_format == "mxfp4"
-        sm120_mxfp4 = (
-            is_sm120_moe_ep_device()
-            and weight_format == "mxfp4"
-            and spec.kernel == "cutedsl"
-        )
+        sm120 = is_sm120_moe_ep_device() and spec.kernel == "cutedsl"
+        sm120_mxfp4 = sm120 and weight_format == "mxfp4"
+        sm120_nvfp4 = sm120 and weight_format == "nvfp4"
         if sm107 and moe.routing_method is RoutingMethodType.DeepseekV4:
             # The DeepSeek-V4 router can return non-finite scores on valid routes,
             # which FlashInfer 0.7.3's SM107 route check turns into a device assert.
@@ -543,6 +568,23 @@ class FlashInferMoeEp:
                 top_k=moe.experts_per_token,
                 gate_up_clamp=moe.swiglu_limit,
                 fast_math=True,
+                knobs=None,
+            )
+        elif sm120_nvfp4:
+            if api.Sm120Nvfp4MegaMoeConfig is None:
+                raise RuntimeError(
+                    "VLLM_FLASHINFER_MOE_EP_SM120 with NVFP4 experts needs "
+                    "FlashInfer's SM120 NVFP4 megakernel (FlashInfer 0.7.7 or newer)"
+                )
+            # NVFP4 activations quantized in the kernel with the static input
+            # scale, like SM107 (`static_nvfp4_epilogue`). As on the MXFP4
+            # kernel, the top-k weights are applied at the combine.
+            megakernel = api.Sm120Nvfp4MegaMoeConfig(
+                intermediate_size=moe.intermediate_size,
+                top_k=moe.experts_per_token,
+                gate_up_clamp=moe.swiglu_limit,
+                fast_math=True,
+                input_norm_const=epilogue.input_norm_const,
                 knobs=None,
             )
         elif spec.kernel == "cutedsl":
@@ -636,13 +678,13 @@ class FlashInferMoeEp:
                 for capacity in _SM90_WORKSPACE_CAPACITIES
                 if capacity < moe.max_num_tokens
             ]
-        elif sm120_mxfp4:
+        elif sm120:
             self._workspaces = [
                 (capacity, self._mega_layer.create_workspace(capacity))
                 for capacity in _sm120_workspace_capacities()
                 if capacity < moe.max_num_tokens
             ]
-        self._sm120_mxfp4 = sm120_mxfp4
+        self._sm120 = sm120
         self._device = weights.w13.device
         self._hidden_size = moe.hidden_dim
         self._max_num_tokens = moe.max_num_tokens
@@ -666,8 +708,8 @@ class FlashInferMoeEp:
 
     @property
     def topk_indices_dtype(self) -> torch.dtype:
-        # The SM90 and SM120 MXFP4 kernels take int64 expert ids.
-        if self._sm90_format == "mxfp4" or self._sm120_mxfp4:
+        # The SM90 MXFP4 and SM120 kernels take int64 expert ids.
+        if self._sm90_format == "mxfp4" or self._sm120:
             return torch.int64
         return torch.int32
 
@@ -726,7 +768,7 @@ class FlashInferMoeEp:
             return None
         dp_metadata = get_forward_context().dp_metadata
         if dp_metadata is None:
-            if not self._sm120_mxfp4:
+            if not self._sm120:
                 return None
             num_tokens = int(local_tokens)
         else:

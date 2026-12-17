@@ -49,7 +49,7 @@ from vllm.model_executor.layers.fused_moe.config import (
 )
 from vllm.model_executor.layers.fused_moe.experts.flashinfer_moe_ep import (
     FlashInferMoeEpExperts,
-    sm107_nvfp4_epilogue,
+    static_nvfp4_epilogue,
 )
 from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     FlashInferMoeEp,
@@ -818,7 +818,7 @@ def _sm107_nvfp4_init_warmup_forward(
         )
         g1_orig, g2_orig = g1.clone(), g2.clone()
         # Ranks disagree on the activation scales; the EP maximum wins.
-        epilogue = sm107_nvfp4_epilogue(
+        epilogue = static_nvfp4_epilogue(
             FlashInferMoeEpEpilogue(fc1_alpha=g1, fc2_alpha=g2),
             torch.full((num_local_experts, 2), 2.0 ** -(3 + rank % 2), device=device),
             torch.full((num_local_experts,), 2.0 ** -(4 + rank % 2), device=device),
