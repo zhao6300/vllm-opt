@@ -358,6 +358,11 @@ safe to A/B against the default:
   default `128`) use a workspace of that capacity, larger ones the full one;
   each capacity costs one kernel frontend build and graph capture per MoE
   layer at startup. EPLB is not supported.
+- `VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP=1` lets `FLASHINFER_MLA_SPARSE_SM120`
+  run with `--decode-context-parallel-size`. Each DCP rank keeps the sparse
+  top-k entries it stores, attends them with the DCP-gathered query heads
+  (at most 128) and returns the base-2 LSE; a row with no local entries
+  returns output 0 and LSE `-inf`, and the DCP merge combines the ranks.
 - `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` runs the DeepSeek-V4.1 lagged mHC
   pre and the shifted post+pre (post mix-back, RMS-scaled projection,
   Sinkhorn, collapse with the previous sublayer's pre-mix and RMSNorm) on

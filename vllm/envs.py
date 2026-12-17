@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_PRECISION: str = "fp8"
     VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE: bool = False
     VLLM_FLASHINFER_MOE_EP_SM120: bool = False
+    VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP: bool = False
     VLLM_FLASHINFER_MOE_EP_SM120_WORKSPACE_TOKENS: str = "128"
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
@@ -1457,6 +1458,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # by that backend.
     "VLLM_FLASHINFER_MOE_EP_SM120": lambda: bool(
         int(os.getenv("VLLM_FLASHINFER_MOE_EP_SM120", "0"))
+    ),
+    # Opt-in: let FLASHINFER_MLA_SPARSE_SM120 run under decode context
+    # parallelism (--decode-context-parallel-size). Each rank attends its
+    # shard of the sparse top-k and returns the LSE that the DCP merge uses.
+    # Off, DCP stays unsupported by that backend.
+    "VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP", "0"))
     ),
     # Extra per-rank token capacities (comma list) of the SM120 megakernel's
     # workspaces, besides the full one; each one costs a kernel frontend setup
