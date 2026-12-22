@@ -69,6 +69,10 @@ pub struct AppState {
     has_engine_core_client: bool,
     /// How `/v1/decisions` reads the model, when it serves the endpoint.
     decisions: Option<NextTokenReads>,
+    /// Responses API store (`VLLM_ENABLE_RESPONSES_API_STORE`).
+    pub(crate) responses: crate::routes::openai::responses::ResponseStore,
+    /// Lowering policy of the Anthropic Messages API.
+    pub(crate) anthropic: crate::routes::anthropic::probe::PromptPolicyResolver,
 }
 
 impl AppState {
@@ -101,11 +105,16 @@ impl AppState {
             profiler: None,
             has_engine_core_client: false,
             decisions: None,
+            responses: Default::default(),
+            anthropic: Default::default(),
         }
     }
 
     /// Set HTTP/API-server behavior switches.
     pub fn with_api_server_options(mut self, options: ApiServerOptions) -> Self {
+        self.anthropic = crate::routes::anthropic::probe::PromptPolicyResolver::new(
+            options.anthropic_disabled_thinking_effort,
+        );
         self.api_server_options = options;
         self
     }

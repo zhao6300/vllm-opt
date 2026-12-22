@@ -1,0 +1,49 @@
+<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)
+
+You are an assistant.
+
+## Tools
+
+You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="$TOOL_NAME">
+<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>
+...
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="$TOOL_NAME2">
+...
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
+
+If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.
+
+Otherwise, output directly after </think> with tool calls or final response.
+
+### Available Tool Schemas
+
+{"name": "weather::get_forecast", "description": "Weather service tools.\nForecast for a city.", "strict": true, "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}, "required": ["city"]}, "x-cost": null, "examples": [{"city": "Paris"}]}
+{"parameters": {"type": "object", "properties": {"title": {"type": "string"}}}, "name": "calendar::create_event"}
+{"name": "plain", "description": null}
+
+You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
+<｜User｜>Plan a picnic in Paris.<｜Assistant｜><think>Check the weather, then book it.</think>
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="weather::get_forecast">
+<｜DSML｜ parameter name="city" string="true">Paris</｜DSML｜ parameter>
+<｜DSML｜ parameter name="days" string="false">2</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="calendar::create_event">
+<｜DSML｜ parameter name="title" string="true">Picnic</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="plain">
+<｜DSML｜ parameter name="arguments" string="true">[1, 2]</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls><｜end▁of▁sentence｜><｜User｜><tool_result>sunny</tool_result>
+
+<tool_result>booked</tool_result>
+
+<tool_result>ok</tool_result><｜Assistant｜><think>

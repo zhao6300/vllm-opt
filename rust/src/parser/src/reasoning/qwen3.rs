@@ -12,10 +12,17 @@ use super::{
     ReasoningParserContext, Result,
 };
 
+const TOOL_CALL_START: &str = "<tool_call>";
+
 /// Reasoning parser for the Qwen3/Qwen3.5 family.
 ///
-/// This parser uses standard `<think>...</think>` delimiters. A `<tool_call>`
-/// emitted before `</think>` ends reasoning and starts the tool call.
+/// This parser uses standard `<think>...</think>` delimiters, following the
+/// Python frontend's Qwen3 parser grammar.
+///
+/// A `<tool_call>` token inside reasoning ends it, because the model may start
+/// a call without closing `</think>` first; a tokenizer without that token
+/// leaves `</think>` the only end. A `<think>` inside reasoning and a
+/// `</think>` after it are dropped.
 pub struct Qwen3ReasoningParser {
     inner: DelimitedReasoningParser,
 }
@@ -23,13 +30,14 @@ pub struct Qwen3ReasoningParser {
 impl Qwen3ReasoningParser {
     /// Create a Qwen3 parser backed by the shared delimited state machine.
     pub fn new(tokenizer: DynTokenizer) -> Result<Self> {
-        let tool_call_start = Marker::token_in(tokenizer.as_ref(), "<tool_call>");
+        let tool_call_start = Marker::token_in(tokenizer.as_ref(), TOOL_CALL_START);
         Ok(Self {
             inner: DelimitedReasoningParserBuilder::new(tokenizer, "<think>", "</think>")
+                .with_implicit_ends(tool_call_start)
+                .with_stray_delimiters_dropped()
                 .with_after_start("\n")
                 .with_before_end("\n")
                 .with_after_end("\n\n")
-                .with_implicit_ends(tool_call_start)
                 .build()?,
         })
     }
@@ -65,12 +73,36 @@ impl ReasoningParser for Qwen3ReasoningParser {
 mod tests {
     use std::sync::Arc;
 
+    use vllm_tokenizer::test_utils::decode_chunks;
+    use xgrammar_structural_tag::ToolChoice;
+    use xgrammar_structural_tag::format::Format;
+
     use super::Qwen3ReasoningParser;
+    use crate::output_grammar::OutputGrammarContext;
     use crate::reasoning::ReasoningParser;
     use crate::reasoning::tests::{
         SPECIAL_BOUNDARY_ID, THINK_END_ID, THINK_START_ID, content_str, fake_tokenizer, push_str,
         reasoning_str,
     };
+
+    /// Stream `chunks` after `prompt` with a tokenizer that has `<tool_call>`,
+    /// and return the whole reasoning and content.
+    fn stream(prompt: &[u32], chunks: &[&str]) -> (String, String) {
+        let tokenizer = Arc::new(fake_tokenizer());
+        let mut parser = Qwen3ReasoningParser::new(tokenizer.clone()).unwrap();
+        parser.initialize(prompt).unwrap();
+        let (mut reasoning, mut content) = (String::new(), String::new());
+        let mut deltas: Vec<_> = decode_chunks(tokenizer.as_ref(), chunks)
+            .into_iter()
+            .map(|chunk| parser.push(chunk).unwrap())
+            .collect();
+        deltas.push(parser.finish().unwrap());
+        for delta in &deltas {
+            reasoning.push_str(reasoning_str(delta).unwrap_or_default());
+            content.push_str(content_str(delta).unwrap_or_default());
+        }
+        (reasoning, content)
+    }
 
     #[test]
     fn qwen3_without_prompt_markers_expects_start_token() {
@@ -119,5 +151,61 @@ mod tests {
         let delta = push_str(&mut parser, "answer");
         assert_eq!(delta.reasoning, None);
         assert_eq!(content_str(&delta), Some("answer"));
+    }
+    #[test]
+    fn qwen3_tool_call_token_ends_reasoning() {
+        assert_eq!(
+            stream(
+                &[THINK_START_ID],
+                &["\nreason\n\n<tool_", "call>\n<function=f>"]
+            ),
+            (
+                "reason\n\n".to_string(),
+                "<tool_call>\n<function=f>".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn qwen3_drops_stray_delimiters_once_reasoning_is_closed() {
+        assert_eq!(
+            stream(
+                &[THINK_START_ID],
+                &["\n<think>reason\n</think>\n\nan</think>swer"]
+            ),
+            ("reason".to_string(), "answer".to_string())
+        );
+        // Thinking off: the prompt closed reasoning.
+        assert_eq!(
+            stream(&[THINK_START_ID, THINK_END_ID], &["\n\n</think>answer"]),
+            (String::new(), "answer".to_string())
+        );
+    }
+
+    #[test]
+    fn qwen3_output_grammar_keeps_the_tool_call_token_out_of_reasoning() {
+        let tokenizer = Arc::new(fake_tokenizer());
+        let mut parser = Qwen3ReasoningParser::new(tokenizer).unwrap();
+        parser.initialize(&[THINK_START_ID]).unwrap();
+        let tool_choice = ToolChoice::required();
+        let ctx = OutputGrammarContext {
+            tools: &[],
+            tool_choice: &tool_choice,
+            tool_strict_level: Default::default(),
+            parallel_tool_calls: true,
+            answer: None,
+        };
+        let visible = Format::const_string("visible");
+        assert_eq!(
+            parser.wrap_visible_format(&ctx, &visible).unwrap(),
+            Some(Format::sequence(vec![
+                Format::sequence(vec![
+                    Format::any_tokens_excluding(&["</think>", "<tool_call>"]),
+                    Format::token("</think>"),
+                    Format::const_string("\n\n"),
+                ]),
+                visible,
+            ]))
+        );
     }
 }

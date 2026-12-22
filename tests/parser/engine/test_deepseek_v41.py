@@ -12,7 +12,11 @@ from tests.parser.engine.replay_harness import (
     collect_output,
     replay_streaming,
 )
-from vllm.parser.deepseek_v41 import deepseek_v41_config
+from vllm.parser.deepseek_v41 import (
+    DSML_TOOL_END_VARIANTS,
+    DSML_TOOL_START_VARIANTS,
+    deepseek_v41_config,
+)
 from vllm.parser.parser_manager import ParserManager
 
 CALLS = (
@@ -22,6 +26,12 @@ CALLS = (
     '</｜DSML｜ invoke>\n<｜DSML｜ invoke name="add">\n'
     '<｜DSML｜ parameter name="x" string="false">1.5</｜DSML｜ parameter>\n'
     '<｜DSML｜ parameter name="y" string="false">2.25</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+
+CALL = (
+    '\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name="get_weather">\n'
+    '<｜DSML｜ parameter name="city" string="true">杭州</｜DSML｜ parameter>\n'
     "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
 )
 
@@ -147,6 +157,134 @@ def test_v4_wrapper_name_ends_reasoning():
     assert output.reasoning == "Plan."
     assert not output.content.strip()
     assert [call["name"] for call in output.tool_calls] == ["get_weather", "add"]
+
+
+@pytest.mark.parametrize("wrapper", DSML_TOOL_START_VARIANTS)
+@pytest.mark.parametrize("thinking", [False, True])
+def test_wrapper_spelling_variants_open_tool_block(wrapper, thinking):
+    """A drifted wrapper spelling must not leak into content, and inside
+    reasoning it must end reasoning like the canonical wrapper."""
+    text = ("Plan." if thinking else "Checking.") + CALL.replace(
+        "<｜DSML｜ calls>", wrapper
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": thinking}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50] if thinking else [51],
+        )
+    )
+    assert output.reasoning == ("Plan." if thinking else "")
+    assert "DSML" not in output.content
+    assert [call["name"] for call in output.tool_calls] == ["get_weather"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "杭州"}
+
+
+@pytest.mark.parametrize("closer", DSML_TOOL_END_VARIANTS)
+def test_wrapper_closer_variants_close_the_block(closer):
+    """A drifted closer must end the call instead of leaking into arguments."""
+    text = "Checking." + CALL.replace("</｜DSML｜ invoke>\n", "").replace(
+        "</｜DSML｜ calls>", closer
+    )
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+        )
+    )
+    assert "DSML" not in output.content
+    assert [call["name"] for call in output.tool_calls] == ["get_weather"]
+    assert json.loads(output.tool_calls[0]["arguments"]) == {"city": "杭州"}
+
+
+ORPHAN_CALL = (
+    '\n<｜DSML｜ invoke name="get_weather">\n'
+    '<｜DSML｜ parameter name="city" string="true">杭州</｜DSML｜ parameter>\n'
+    "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 10000])
+def test_orphan_invoke_in_reasoning_stays_reasoning(chunk_size):
+    """An invoke inside reasoning is a draft (#55954): it must not become a
+    tool call, because the model also drafts calls in `<think>`."""
+    text = "Plan." + ORPHAN_CALL
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": True}),
+            tokens,
+            chunk_size=chunk_size,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert output.reasoning.startswith("Plan.")
+    assert "｜DSML｜ invoke" in output.reasoning
+    assert not output.content.strip()
+    assert not output.tool_calls
+
+
+def test_orphan_invoke_in_reasoning_stays_reasoning_non_streaming():
+    text = "Plan." + ORPHAN_CALL
+    tokenizer, tokens = tokenizer_for(text, False)
+    reasoning, content, calls = parser_for(tokenizer, {"thinking": True}).parse(
+        text,
+        _test_request(tools=DUMMY_TOOLS),
+        enable_auto_tools=True,
+        model_output_token_ids=[tid for tid, _ in tokens],
+    )
+    assert (reasoning or "").startswith("Plan.")
+    assert "｜DSML｜ invoke" in (reasoning or "")
+    assert not (content or "").strip()
+    assert not calls
+
+
+@pytest.mark.parametrize(
+    "suffix", ["<｜DSML｜", "<｜DSML｜ calls", "<｜DSML｜ inv", "</｜DSML｜ invo"]
+)
+def test_partial_wrapper_at_eos_is_dropped(suffix):
+    """A wrapper cut by max_tokens or a stop string must not surface as
+    content."""
+    text = "Checking.\n\n" + suffix
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": False}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+        )
+    )
+    assert output.content == "Checking.\n\n"
+    assert not output.tool_calls
+
+
+def test_partial_wrapper_at_eos_in_reasoning_is_dropped():
+    text = "Plan.<｜DSML｜ inv"
+    tokenizer, tokens = tokenizer_for(text, False)
+    output = collect_output(
+        replay_streaming(
+            parser_for(tokenizer, {"thinking": True}),
+            tokens,
+            chunk_size=1,
+            finished_on_last=True,
+            tools=DUMMY_TOOLS,
+            prompt_token_ids=[50],
+        )
+    )
+    assert output.reasoning == "Plan."
+    assert "DSML" not in output.reasoning
 
 
 @pytest.mark.parametrize(

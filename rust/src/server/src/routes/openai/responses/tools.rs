@@ -16,12 +16,13 @@
 //! items.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use itertools::Itertools as _;
 use serde_json::{Value, json};
 use vllm_chat::ChatTool;
 
+use super::custom::custom_tool_as_chat_tool;
 use super::types::{
     NamespaceTool, NamespacedTool, ResponseInputItem, ResponsesInput, ResponsesTool, ToolSearchTool,
 };
@@ -83,11 +84,17 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
         }) => {
             let mut new_functions = Vec::new();
             for function in functions {
-                let NamespacedTool::Function(declared) = &function;
+                let NamespacedTool::Function(declared) = &function else {
+                    new_functions.push(function);
+                    continue;
+                };
                 let existing = namespaces_named(tools, &name)
                     .flat_map(|namespace| namespace.tools.iter_mut())
                     .chain(&mut new_functions)
-                    .find(|NamespacedTool::Function(existing)| existing.name == declared.name);
+                    .find(|existing| {
+                        matches!(existing, NamespacedTool::Function(existing)
+                            if existing.name == declared.name)
+                    });
                 match existing {
                     Some(existing) => *existing = function,
                     None => new_functions.push(function),
@@ -106,6 +113,19 @@ fn merge_declared_tool(tools: &mut Vec<ResponsesTool>, declared: ResponsesTool) 
                 })),
             }
         }
+        ResponsesTool::Custom(custom) => {
+            let existing = tools.iter_mut().find(|tool| {
+                matches!(tool, ResponsesTool::Custom(existing) if existing.name == custom.name)
+            });
+            let custom = ResponsesTool::Custom(custom);
+            match existing {
+                Some(existing) => *existing = custom,
+                None => tools.push(custom),
+            }
+        }
+        // Like Python, which keys only named tools: a built-in tool has no
+        // name to replace it by, so it is appended.
+        built_in => tools.push(built_in),
     }
 }
 
@@ -151,15 +171,18 @@ pub(crate) struct ResponsesToolNames {
     /// Whether the request has a `tool_search` tool, whose function calls are
     /// tool search calls.
     tool_search: bool,
+    /// Names of `custom` tools, whose calls are reported as
+    /// `custom_tool_call` items.
+    custom: HashSet<String>,
 }
 
 impl ResponsesToolNames {
     /// Convert the request tools to the function tools the model is shown, in
     /// request order, together with the names to map calls back.
-    pub(super) fn convert(tools: &[ResponsesTool]) -> (Vec<ChatTool>, Self) {
+    pub(super) fn convert(tools: &[ResponsesTool]) -> Result<(Vec<ChatTool>, Self), ApiError> {
         let mut names = Self::default();
-        let chat_tools = names.convert_tools(tools, &[]);
-        (chat_tools, names)
+        let chat_tools = names.convert_tools(tools, &[])?;
+        Ok((chat_tools, names))
     }
 
     /// Convert the tools a `tool_search_output` item loaded like the request
@@ -177,12 +200,16 @@ impl ResponsesToolNames {
                 "tool_search_output items cannot load a tool_search tool."
             );
         }
-        Ok(self.convert_tools(tools, declared))
+        self.convert_tools(tools, declared)
     }
 
     /// Convert `tools` to function tools, recording the flat names of
     /// namespaced functions except those in `declared`.
-    fn convert_tools(&mut self, tools: &[ResponsesTool], declared: &[ChatTool]) -> Vec<ChatTool> {
+    fn convert_tools(
+        &mut self,
+        tools: &[ResponsesTool],
+        declared: &[ChatTool],
+    ) -> Result<Vec<ChatTool>, ApiError> {
         let mut chat_tools = Vec::with_capacity(tools.len());
         for tool in tools {
             match tool {
@@ -190,7 +217,7 @@ impl ResponsesToolNames {
                     chat_tools.push(ChatTool::from(function.clone()));
                 }
                 ResponsesTool::Namespace(namespace) => {
-                    for NamespacedTool::Function(function) in &namespace.tools {
+                    for function in namespace.tools.iter().filter_map(NamespacedTool::as_function) {
                         let identity = ToolIdentity {
                             namespace: Some(&namespace.name),
                             name: &function.name,
@@ -209,14 +236,26 @@ impl ResponsesToolNames {
                     self.tool_search = true;
                     chat_tools.push(tool_search_function(tool_search));
                 }
+                ResponsesTool::Custom(tool) => {
+                    chat_tools.push(custom_tool_as_chat_tool(tool)?);
+                    self.custom.insert(tool.name.clone());
+                }
+                // Built-in tools are never shown to the model, like Python's
+                // `get_function_tools`.
+                _ => {}
             }
         }
-        chat_tools
+        Ok(chat_tools)
     }
 
     /// Whether a call of `called_name` is a tool search call.
     pub(super) fn is_tool_search(&self, called_name: &str) -> bool {
         self.tool_search && called_name == TOOL_SEARCH_NAME
+    }
+
+    /// Whether `name` is a `custom` tool.
+    pub(super) fn is_custom(&self, name: &str) -> bool {
+        self.custom.contains(name)
     }
 
     /// The identity of a called tool name. Names of other tools pass through
@@ -248,6 +287,7 @@ impl ResponsesToolNames {
     ) -> Result<String, ApiError> {
         let is_exact = self.namespaced.contains_key(&name)
             || self.is_tool_search(&name)
+            || self.custom.contains(&name)
             || tools.clone().into_iter().any(
                 |tool| matches!(tool, ResponsesTool::Function(function) if function.name == name),
             );
@@ -258,13 +298,14 @@ impl ResponsesToolNames {
             .into_iter()
             .filter_map(|tool| match tool {
                 ResponsesTool::Namespace(namespace) => Some(namespace),
-                ResponsesTool::Function(_) | ResponsesTool::ToolSearch(_) => None,
+                _ => None,
             })
             .flat_map(|namespace| {
                 namespace
                     .tools
                     .iter()
-                    .filter(|NamespacedTool::Function(function)| function.name == name)
+                    .filter_map(NamespacedTool::as_function)
+                    .filter(|function| function.name == name)
                     .map(|_| {
                         ToolIdentity {
                             namespace: Some(&namespace.name),
@@ -321,6 +362,7 @@ fn tool_search_function(tool: &ToolSearchTool) -> ChatTool {
         ),
         strict: None,
         defer_loading: None,
+        definition: None,
     }
 }
 
@@ -367,7 +409,7 @@ mod tests {
             }
         ]));
 
-        let (shown, _) = ResponsesToolNames::convert(&tools);
+        let (shown, _) = ResponsesToolNames::convert(&tools).unwrap();
 
         let names = shown.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
         assert_eq!(names, ["lookup", "crm__get_contact"]);
@@ -377,17 +419,118 @@ mod tests {
     }
 
     #[test]
-    fn custom_tools_inside_a_namespace_are_rejected() {
-        let error = serde_json::from_value::<Vec<ResponsesTool>>(json!([{
+    fn built_in_tools_are_kept_for_the_echo_and_hidden_from_the_model() {
+        let tools = request_tools(json!([
+            {"type": "web_search", "search_context_size": "low"},
+            {"type": "function", "name": "lookup"},
+            namespace("crm", &["get_contact"]),
+            {"type": "code_interpreter", "container": {"type": "auto"}},
+        ]));
+
+        let (shown, _) = ResponsesToolNames::convert(&tools).unwrap();
+
+        let names = shown.iter().map(|tool| tool.name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names, ["lookup", "crm__get_contact"]);
+        expect![[r#"
+            [
+                "built-in web_search",
+                "lookup: ",
+                "crm: Grouped tools. [get_contact: ]",
+                "built-in code_interpreter",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+        assert_eq!(
+            serde_json::to_value(&tools[0]).unwrap(),
+            json!({"type": "web_search", "search_context_size": "low"})
+        );
+    }
+
+    #[test]
+    fn a_misspelled_tool_type_is_still_rejected() {
+        let error = serde_json::from_value::<Vec<ResponsesTool>>(json!([
+            {"type": "function", "name": "lookup"},
+            {"type": "web_serch"},
+        ]))
+        .expect_err("misspelled tool type");
+
+        let report = error.to_report_string();
+        assert!(report.contains("unknown variant `web_serch`"), "{report}");
+        assert!(report.contains("`web_search_preview`"), "{report}");
+    }
+
+    #[test]
+    fn built_in_tools_of_additional_tools_items_are_appended() {
+        let (_, tools) = hoist(
+            json!([additional_tools(json!([
+                {"type": "web_search"},
+                function("get_time", ""),
+                {"type": "web_search"},
+            ]))]),
+            json!([function("get_weather", "")]),
+        );
+
+        expect![[r#"
+            [
+                "get_weather: ",
+                "built-in web_search",
+                "get_time: ",
+                "built-in web_search",
+            ]
+        "#]]
+        .assert_debug_eq(&summary(&tools));
+    }
+
+    #[test]
+    fn non_function_tools_inside_a_namespace_are_dropped_from_the_model_view() {
+        let tools = request_tools(json!([{
             "type": "namespace",
             "name": "crm",
             "description": "CRM tools.",
-            "tools": [{"type": "custom", "name": "raw"}]
-        }]))
-        .expect_err("custom tool inside a namespace");
+            "tools": [
+                {"type": "custom", "name": "raw"},
+                {"type": "function", "name": "lookup"}
+            ]
+        }]));
 
-        let report = error.to_report_string();
-        assert!(report.contains("unknown variant `custom`"), "{report}");
+        let (shown, _) = ResponsesToolNames::convert(&tools).unwrap();
+        assert_eq!(
+            shown.iter().map(|t| t.name.as_str()).collect_vec(),
+            ["crm__lookup"]
+        );
+        // Still echoed as sent.
+        let echoed = serde_json::to_value(&tools).unwrap();
+        assert_eq!(
+            echoed[0]["tools"][0],
+            json!({"type": "custom", "name": "raw"})
+        );
+        assert_eq!(echoed[0]["tools"][1]["type"], "function");
+    }
+
+    #[test]
+    fn custom_tool_is_shown_as_a_single_string_function() {
+        let tools = request_tools(json!([
+            {"type": "custom", "name": "apply_patch", "description": "Patch files.",
+             "format": {"type": "text"}}
+        ]));
+
+        let (shown, names) = ResponsesToolNames::convert(&tools).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "apply_patch");
+        assert_eq!(shown[0].description.as_deref(), Some("Patch files."));
+        assert_eq!(shown[0].parameters["required"], json!(["input"]));
+        assert_eq!(shown[0].parameters["properties"]["input"]["type"], "string");
+        assert!(names.is_custom("apply_patch"));
+    }
+
+    #[test]
+    fn grammar_custom_tool_is_rejected() {
+        let tools = request_tools(json!([
+            {"type": "custom", "name": "sql", "format": {"type": "grammar", "syntax": "lark",
+             "definition": "start: \"x\""}}
+        ]));
+
+        assert!(ResponsesToolNames::convert(&tools).is_err());
     }
 
     #[test]
@@ -395,7 +538,8 @@ mod tests {
         let (_, names) = ResponsesToolNames::convert(&request_tools(json!([
             {"type": "function", "name": "lookup"},
             namespace("mcp__computer_use", &["get_app_state"]),
-        ])));
+        ])))
+        .unwrap();
 
         assert_eq!(
             names.decode("mcp__computer_use__get_app_state"),
@@ -419,7 +563,7 @@ mod tests {
             namespace("crm", &["get_contact", "lookup", "search"]),
             namespace("docs", &["search"]),
         ]));
-        let (_, names) = ResponsesToolNames::convert(&tools);
+        let (_, names) = ResponsesToolNames::convert(&tools).unwrap();
         let resolve = |name: &str| names.resolve_choice(name.to_string(), &tools);
 
         assert_eq!(resolve("lookup").unwrap(), "lookup");
@@ -456,7 +600,7 @@ mod tests {
             {"type": "function", "name": "jira_search", "defer_loading": true},
             namespace("catalog", &["tool_search"]),
         ]));
-        let (shown, names) = ResponsesToolNames::convert(&tools);
+        let (shown, names) = ResponsesToolNames::convert(&tools).unwrap();
 
         expect![[r#"
             [
@@ -479,6 +623,7 @@ mod tests {
                     },
                     strict: None,
                     defer_loading: None,
+                    definition: None,
                 },
                 Tool {
                     name: "jira_search",
@@ -488,6 +633,7 @@ mod tests {
                     defer_loading: Some(
                         true,
                     ),
+                    definition: None,
                 },
                 Tool {
                     name: "catalog__tool_search",
@@ -495,6 +641,7 @@ mod tests {
                     parameters: Null,
                     strict: None,
                     defer_loading: None,
+                    definition: None,
                 },
             ]
         "#]]
@@ -512,7 +659,7 @@ mod tests {
             "description": "Find tools",
             "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
         }]));
-        let (shown, _) = ResponsesToolNames::convert(&own);
+        let (shown, _) = ResponsesToolNames::convert(&own).unwrap();
         assert_eq!(shown[0].description.as_deref(), Some("Find tools"));
         assert_eq!(
             shown[0].parameters,
@@ -522,7 +669,8 @@ mod tests {
         // Without a `tool_search` tool, a function of that name is ordinary.
         let (_, names) = ResponsesToolNames::convert(&request_tools(
             json!([{"type": "function", "name": "tool_search"}]),
-        ));
+        ))
+        .unwrap();
         assert!(!names.is_tool_search("tool_search"));
     }
 
@@ -548,7 +696,7 @@ mod tests {
     #[test]
     fn loaded_namespaced_functions_report_their_namespace() {
         let declared = request_tools(json!([{"type": "function", "name": "gh__open_pr"}]));
-        let (declared_shown, mut names) = ResponsesToolNames::convert(&declared);
+        let (declared_shown, mut names) = ResponsesToolNames::convert(&declared).unwrap();
         let loaded = names
             .load(
                 &request_tools(json!([
@@ -632,10 +780,15 @@ mod tests {
                     namespace
                         .tools
                         .iter()
-                        .map(|NamespacedTool::Function(f)| function(f))
+                        .filter_map(NamespacedTool::as_function)
+                        .map(function)
                         .join(", ")
                 ),
                 ResponsesTool::ToolSearch(_) => "tool_search".to_string(),
+                built_in => {
+                    let built_in = serde_json::to_value(built_in).unwrap();
+                    format!("built-in {}", built_in["type"].as_str().unwrap())
+                }
             })
             .collect()
     }

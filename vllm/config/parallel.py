@@ -414,6 +414,13 @@ class ParallelConfig:
     `VLLM_MORI_EP_V2` and the deployment by `resolve_mori_all2all`; not meant
     to be set by users."""
 
+    enable_sequence_parallel_moe: bool = False
+    """Allow model-selected sequence-parallel MoE with a single DP rank.
+
+    Model config hooks enable this before communication groups are created.
+    The model must shard its inputs and set FusedMoE's is_sequence_parallel.
+    """
+
     max_parallel_loading_workers: int | None = Field(default=None, ge=1)
     """Maximum number of parallel loading workers when loading model
     sequentially in multiple batches. To avoid RAM OOM when using tensor
@@ -455,9 +462,10 @@ class ParallelConfig:
     dbo_schedule: DBOSchedule | None = None
     """What one microbatch overlaps with the other's compute:
     `dispatch-combine-overlap` its expert all-to-all, `all-reduce-overlap` its
-    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank;
-    it is the default without expert parallelism and opt-in with expert
-    parallelism. Everywhere else the default is `dispatch-combine-overlap`."""
+    TP all-reduces. `all-reduce-overlap` needs tensor parallelism on one DP rank
+    without sequence-parallel MoE; it is the default without expert parallelism
+    and opt-in with expert parallelism. Everywhere else the default is
+    `dispatch-combine-overlap`."""
 
     disable_nccl_for_dp_synchronization: bool | None = None
     """Forces the dp synchronization logic in vllm/v1/worker/dp_utils.py 
@@ -1075,7 +1083,7 @@ class ParallelConfig:
             )
             and self.enable_expert_parallel
             and self.tensor_parallel_size > 1
-            and self.data_parallel_size > 1
+            and (self.data_parallel_size > 1 or self.enable_sequence_parallel_moe)
         )
 
     @property
@@ -1501,9 +1509,13 @@ class ParallelConfig:
             )
 
         # VllmConfig checks for model and MoE backend exceptions once the
-        # communication backend has been resolved.
+        # communication backend has been resolved. Without sequence-parallel
+        # MoE, expert parallelism on one DP rank has no all-to-all: the MoE
+        # output is a TP all-reduce too.
         single_dp_rank_tp = (
-            self.tensor_parallel_size > 1 and self.data_parallel_size == 1
+            self.tensor_parallel_size > 1
+            and self.data_parallel_size == 1
+            and not self.use_sequence_parallel_moe
         )
         if self.dbo_schedule is None:
             # TODO: Tune dbo_prefill_token_threshold and
@@ -1519,7 +1531,7 @@ class ParallelConfig:
         elif self.dbo_schedule == "all-reduce-overlap" and not single_dp_rank_tp:
             raise ValueError(
                 "dbo_schedule=all-reduce-overlap needs tensor parallelism on one "
-                "DP rank."
+                "DP rank without sequence-parallel MoE."
             )
 
         return self

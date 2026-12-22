@@ -13,7 +13,8 @@ pub use vllm_parser::tool::{
     DeepSeekV41ToolParser, Glm45MoeToolParser, Glm47MoeToolParser, Granite4ToolParser,
     HermesToolParser, Internlm2ToolParser, KimiK2ToolParser, Llama3JsonToolParser, MiMoToolParser,
     MinimaxM2ToolParser, MinimaxM3ToolParser, MistralToolParser, Qwen3CoderToolParser,
-    Qwen3JsonToolParser, SeedOssToolParser, Step5ToolParser, ToolParser, ToolParserError,
+    Qwen3JsonToolParser, Qwen4ToolParser, SeedOssToolParser, Step5ToolParser, ToolParser,
+    ToolParserError,
 };
 
 use crate::parser::registered;
@@ -83,7 +84,7 @@ pub(crate) fn register_builtin(registry: &mut ToolParserRegistry) {
         .register(names::MISTRAL, MistralToolParser::create)
         .register(names::QWEN3_CODER, Qwen3CoderToolParser::create)
         .register(names::QWEN3_XML, Qwen3CoderToolParser::create)
-        .register(names::QWEN4, Qwen3CoderToolParser::create)
+        .register(names::QWEN4, Qwen4ToolParser::create)
         .register(names::QWEN3_JSON, Qwen3JsonToolParser::create)
         .register(names::STEP5, Step5ToolParser::create)
         .register(names::SEED_OSS, SeedOssToolParser::create);

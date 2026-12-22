@@ -1,0 +1,39 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are an assistant.",
+      "response_format": {
+        "type": "object",
+        "properties": {
+          "answer": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "answer"
+        ]
+      }
+    },
+    {
+      "role": "user",
+      "content": "best ramen in Tokyo",
+      "task": "query"
+    },
+    {
+      "role": "assistant",
+      "content": "ramen Tokyo ranking"
+    },
+    {
+      "role": "user",
+      "content": "Thanks, and say hi."
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "Greet back.",
+      "content": "{\"answer\": \"hi\"}",
+      "task": "title"
+    }
+  ]
+}

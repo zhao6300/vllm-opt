@@ -235,15 +235,20 @@ class BaseFrontendArgs:
     by the base model unless it names a loaded LoRA adapter. Useful behind
     proxies and gateways that send other names. Replaces the deprecated
     `VLLM_SKIP_MODEL_NAME_VALIDATION` environment variable."""
-    fingerprint_mode: Literal["full", "hash", "custom", "none"] = "full"
+    fingerprint_mode: Literal["full", "hash", "custom", "none"] = (
+        "full" if envs.VLLM_EXPOSE_DEPLOYMENT_INFO else "none"
+    )
     """Controls the `system_fingerprint` field on responses.
 
-    - `full` (default): `vllm-<version>[-<parallelism>]-<hash8>`. Encodes
-      server version, non-trivial parallelism degrees (tp/pp/dp/ep), and an
-      8-char config hash.
+    - `full`: `vllm-<version>[-<parallelism>]-<hash8>`. Encodes server
+      version, non-trivial parallelism degrees (tp/pp/dp/ep), and an 8-char
+      config hash.
     - `hash`: `vllm-<version>-<hash8>`. Parallelism stripped.
     - `custom`: emits the literal string from `--fingerprint-value`.
     - `none`: the field is omitted (serialized as `null`).
+
+    `VLLM_EXPOSE_DEPLOYMENT_INFO` is authoritative: when it is unset, the
+    field is omitted regardless of this flag.
     """
     fingerprint_value: str | None = None
     """Literal fingerprint string used when `--fingerprint-mode=custom`."""

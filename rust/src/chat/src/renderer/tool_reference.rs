@@ -125,6 +125,7 @@ mod tests {
             parameters,
             strict: Some(true),
             defer_loading: Some(true),
+            definition: None,
         };
         let tools = vec![
             tool(

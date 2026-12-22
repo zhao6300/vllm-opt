@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 mod abort_requests;
-mod anthropic;
+pub(crate) mod anthropic;
 mod cache;
 mod checkpoint;
 mod collective_rpc;
@@ -19,6 +19,7 @@ mod output_log;
 mod pause;
 mod profile;
 pub(super) mod render;
+mod route_log;
 mod server_info;
 mod sleep;
 mod tokenize;
@@ -40,6 +41,7 @@ use tracing::{info, warn};
 
 use crate::middleware;
 use crate::routes::openai::utils::types::{ErrorDetail, ErrorResponse};
+use crate::routes::route_log::LoggedRouter;
 use crate::state::AppState;
 use crate::utils::Json;
 
@@ -97,6 +99,8 @@ fn not_implemented(message: String) -> (StatusCode, Json<ErrorResponse>) {
 struct RouteGates {
     /// `VLLM_SERVER_DEV_MODE`: development-only routes.
     dev_mode: bool,
+    /// `VLLM_EXPOSE_DEPLOYMENT_INFO`: the development route `/server_info`.
+    deployment_info: bool,
     /// `VLLM_ALLOW_RUNTIME_LORA_UPDATING`: LoRA load and unload routes.
     runtime_lora_updating: bool,
     /// `--enable-scale-out`: scale-out routes, which answer 403 when disabled.
@@ -107,6 +111,7 @@ impl RouteGates {
     fn resolve(state: &AppState) -> Self {
         Self {
             dev_mode: state.api_server_options.server_dev_mode,
+            deployment_info: state.api_server_options.expose_deployment_info,
             runtime_lora_updating: state.api_server_options.allow_runtime_lora_updating,
             scale_out: state.api_server_options.enable_scale_out,
         }
@@ -127,7 +132,7 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     gates.dev_mode &= has_engine_core;
     gates.runtime_lora_updating &= has_engine_core;
 
-    let mut router = Router::new()
+    let mut router = LoggedRouter::new()
         // Health & monitoring
         .route("/health", get(health::health))
         .route("/health_generate", get(health::health_generate))
@@ -138,6 +143,8 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
         .route("/v1/models", get(openai::list_models))
         .route("/v1/completions", post(openai::completions))
         .route("/v1/chat/completions", post(openai::chat_completions))
+        .route("/v1/messages", post(anthropic::create_messages))
+        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // TODO: implement batched chat completions.
         .route("/v1/chat/completions/batch", post(not_supported))
         // TODO: implement elastic EP scaling.
@@ -156,9 +163,6 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             "/generative_scoring",
             post(generative_scoring::generative_scoring),
         )
-        // Anthropic-compatible endpoints
-        .route("/v1/messages", post(anthropic::messages))
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
         // vLLM specific endpoints
         .route("/tokenize", post(tokenize::tokenize))
         .route("/detokenize", post(tokenize::detokenize));
@@ -221,10 +225,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
     } else {
         info!("{SCALE_OUT_DISABLED_MESSAGE}");
         for (path, _) in scale_out_routes {
-            router = router.route(path, post(disabled_scale_out));
+            router = router.disabled_route(path, post(disabled_scale_out));
         }
         for path in UNIMPLEMENTED_SCALE_OUT_ROUTES {
-            router = router.route(path, post(disabled_scale_out));
+            router = router.disabled_route(path, post(disabled_scale_out));
         }
     }
 
@@ -290,8 +294,10 @@ fn build_router_with_gates(state: Arc<AppState>, mut gates: RouteGates) -> Route
             .route("/pause", post(pause::pause))
             .route("/resume", post(pause::resume))
             .route("/is_paused", get(pause::is_paused))
-            .route("/server_info", get(server_info::server_info))
-            .route("/get_world_size", get(world_size::get_world_size))
+            .route("/get_world_size", get(world_size::get_world_size));
+        if gates.deployment_info {
+            router = router.route("/server_info", get(server_info::server_info));
+        }
     }
 
     if has_engine_core {

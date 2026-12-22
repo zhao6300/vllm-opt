@@ -449,7 +449,7 @@ impl ChatRenderer for InklingChatRenderer {
             }
 
             match message {
-                ChatMessage::System { content } => {
+                ChatMessage::System { content, .. } => {
                     self.write_chat_content(
                         &mut out,
                         tool_context,
@@ -465,7 +465,7 @@ impl ChatRenderer for InklingChatRenderer {
                         content,
                     )?;
                 }
-                ChatMessage::User { content } => {
+                ChatMessage::User { content, .. } => {
                     self.write_chat_content(
                         &mut out,
                         tool_context,
@@ -473,7 +473,7 @@ impl ChatRenderer for InklingChatRenderer {
                         content,
                     )?;
                 }
-                ChatMessage::Assistant { content } => {
+                ChatMessage::Assistant { content, .. } => {
                     self.write_assistant_content(&mut out, content, &mut tool_call_id_to_name)?;
                 }
                 ChatMessage::ToolResponse {

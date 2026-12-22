@@ -562,6 +562,7 @@ fn tools() -> Vec<Tool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
         Tool {
             name: "now".to_string(),
@@ -569,6 +570,7 @@ fn tools() -> Vec<Tool> {
             parameters: Value::Null,
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ]
 }
@@ -714,6 +716,7 @@ fn ergo_grammar_follows_tool_choice() {
             parameters: json!({ "description": "Open parameters" }),
             strict: Some(true),
             defer_loading: None,
+            definition: None,
         }],
         ToolChoice::required(),
         Auto,

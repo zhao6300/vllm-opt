@@ -20,8 +20,10 @@ use vllm_metrics::{METRICS, RenderRequestType};
 use vllm_text::TextRequestProcessor;
 use vllm_text::backend::hf::{HfOverrides, HfToken, ModelSource};
 
+use crate::config::AnthropicDisabledThinkingEffort;
 use crate::lora::{LoraModelResolution, check_lora_module};
 use crate::model_names::ServedModelNames;
+use crate::routes::anthropic::probe::PromptPolicyResolver;
 use crate::state::AppState;
 use crate::tls::ServerTls;
 use crate::{
@@ -77,6 +79,8 @@ pub struct RenderConfig {
     pub media_access: MediaAccess,
     /// How many requests may prepare media at once.
     pub media_concurrency: NonZeroUsize,
+    /// `--anthropic-disabled-thinking-effort`.
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     pub tls: Option<TlsConfig>,
 }
 
@@ -115,6 +119,8 @@ pub(crate) struct RenderState {
     pub(crate) text: TextRequestProcessor,
     pub(crate) chat: ChatRequestProcessor,
     pub(crate) lora_modules: Vec<LoraModulePath>,
+    /// Lowering policy of the Anthropic Messages API.
+    pub(crate) anthropic: PromptPolicyResolver,
 }
 
 impl RenderState {
@@ -131,6 +137,8 @@ pub(crate) trait RenderContext: Send + Sync + 'static {
     fn text_processor(&self) -> &TextRequestProcessor;
     /// The primary served model name, the `model_name` label of frontend metrics.
     fn served_model_name(&self) -> &str;
+    /// Lowering policy of the Anthropic Messages API.
+    fn anthropic(&self) -> &PromptPolicyResolver;
     /// Resolve the requested model against the served models and LoRA adapters.
     fn resolve_model(
         &self,
@@ -161,6 +169,10 @@ impl RenderContext for AppState {
         self.chat.served_model_name()
     }
 
+    fn anthropic(&self) -> &PromptPolicyResolver {
+        &self.anthropic
+    }
+
     async fn resolve_model(&self, model: Option<&str>) -> LoraModelResolution {
         self.resolve_model_with_loras(model).await
     }
@@ -177,6 +189,10 @@ impl RenderContext for RenderState {
 
     fn served_model_name(&self) -> &str {
         self.served_model_names.primary()
+    }
+
+    fn anthropic(&self) -> &PromptPolicyResolver {
+        &self.anthropic
     }
 
     /// Accept LoRA adapter names as the model, like Python. Rendering does not
@@ -272,6 +288,7 @@ async fn build_state(config: &RenderConfig, registry: &ModelRegistry) -> Result<
         text,
         chat,
         lora_modules: config.lora_modules.clone(),
+        anthropic: PromptPolicyResolver::new(config.anthropic_disabled_thinking_effort),
     }))
 }
 
@@ -380,6 +397,7 @@ mod tests {
             mm_processor_kwargs: Default::default(),
             media_access: Default::default(),
             media_concurrency: NonZeroUsize::MIN,
+            anthropic_disabled_thinking_effort: Default::default(),
             tls: None,
         }
     }

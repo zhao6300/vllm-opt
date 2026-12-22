@@ -10,6 +10,7 @@ from typing import Any
 
 import torch
 
+import vllm.envs as envs
 from vllm.model_executor.warmup.jit_warmup import WarmupIntRange, zip_inputs
 from vllm.model_executor.warmup.jit_warmup_tilelang_helper import (
     TileLangLaunchSpec,
@@ -22,6 +23,12 @@ from vllm.tilelang_utils import T, tilelang, tilelang_jit
 from vllm.utils.math_utils import cdiv
 
 ENABLE_PDL = current_platform.is_arch_support_pdl() and current_platform.is_cuda()
+# VLLM_DSV41_EARLY_PDL_TRIGGER: trigger the PDL dependents right after this
+# kernel's own grid-dependency wait rather than after its last store. A
+# dependent launched with PDL may then start the work before its own wait
+# (e.g. loading weights) while this kernel finishes; it still waits for the
+# whole grid, and so for every output, before reading them.
+EARLY_PDL_TRIGGER = ENABLE_PDL and envs.VLLM_DSV41_EARLY_PDL_TRIGGER
 
 # TileLang's HIP AllReduce shuffle phase ignores a nonzero reduction-group
 # offset, so the 64-thread RMSNorm reduction must be wave64-aligned and use
@@ -191,6 +198,8 @@ def mhc_pre_big_fuse_tilelang(
     with T.Kernel(num_tokens, threads=96) as i:
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
         ##################################################################
         # _pre_norm_fn_fwd_norm
         rms = T.alloc_fragment(1, T.float32)
@@ -308,7 +317,7 @@ def mhc_pre_big_fuse_tilelang(
 
                 T.copy(ol, layer_input[i, i0_h * hidden_block])
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -373,6 +382,8 @@ def mhc_pre_big_fuse_with_norm_tilelang(
     with T.Kernel(num_tokens, threads=96) as i:
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
         mixes_shared = T.alloc_shared(hc_mult3, T.float32)
         if split_mode != "input":
             rms = T.alloc_fragment(1, T.float32)
@@ -523,7 +534,7 @@ def mhc_pre_big_fuse_with_norm_tilelang(
 
                 T.copy(ol, layer_input[i, i0_h * hidden_block])
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -575,6 +586,8 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
 
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
 
         for i_split in T.serial(n_splits):
             rms[0] += gemm_out_sqrsum[i_split, i]
@@ -685,7 +698,7 @@ def mhc_pre_big_fuse_broadcast_with_norm_tilelang(
 
                 T.copy(ol, layer_input[i, i0_h * hidden_block])
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -748,6 +761,8 @@ def mhc_fused_tilelang(
 
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
 
         T.copy(post_mix[i_n, 0], s_post)
         T.copy(comb_mix[i_n, 0, 0], s_comb)
@@ -806,7 +821,7 @@ def mhc_fused_tilelang(
                     v2 += s_warp[w, tile_n]
                 rp_out[i_ks, i_n] = v2
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -844,6 +859,8 @@ def mhc_post_tilelang(
         c_local = T.alloc_fragment(hc, T.float32)
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
         T.copy(a[i_n, 0, 0], a_local)
         T.copy(c[i_n, 0], c_local)
 
@@ -859,7 +876,7 @@ def mhc_post_tilelang(
                     x_local[i_hco, i1_h] += a_local[i_hci, i_hco] * b_local[i_hci, i1_h]
 
             T.copy(x_local, x[i_n, 0, i0_h * h_blk])
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -900,6 +917,8 @@ def hc_prenorm_gemm_tilelang(
 
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
 
         for it in T.serial(k_iters):
             i_k = i_s * k_per_split + it * n_thr + tid
@@ -943,7 +962,7 @@ def hc_prenorm_gemm_tilelang(
                     reduced_sqr += warp_sqr[i_w]
                 sqrsum[i_s, i_n] = reduced_sqr
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -980,6 +999,8 @@ def hc_prenorm_gemm_block_m_tilelang(
 
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
 
         for it in T.serial(k_iters):
             i_k = it * n_thr + tid
@@ -1038,7 +1059,7 @@ def hc_prenorm_gemm_block_m_tilelang(
                             reduced_sqr[i_m] += warp_sqr[i_w, i_m]
                         sqrsum[0, token_idx] = reduced_sqr[i_m]
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 
@@ -1078,6 +1099,8 @@ def hc_head_fuse_tilelang(
     with T.Kernel(num_tokens, threads=n_thr) as i:
         if ENABLE_PDL:
             T.pdl_sync()
+            if EARLY_PDL_TRIGGER:
+                T.pdl_trigger()
 
         # ------------------------------------------------------------------
         # Pass 1 – for each residual channel m_c and h_block:
@@ -1135,7 +1158,7 @@ def hc_head_fuse_tilelang(
 
             T.copy(ol, out[i, i0_h * h_block], disable_tma=True)
 
-        if ENABLE_PDL:
+        if ENABLE_PDL and not EARLY_PDL_TRIGGER:
             T.pdl_trigger()
 
 

@@ -70,6 +70,7 @@ fn weather_tool() -> ChatTool {
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     }
 }
 
@@ -175,6 +176,7 @@ fn renders_multiple_calls_named_results_and_json_floats() {
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let request = with_tools(
         request(vec![
@@ -235,6 +237,7 @@ fn renders_tool_choice_as_an_instruction() {
         parameters: json!({"type": "object"}),
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let weather_spec = "{\"description\":\"Get weather information\",\"name\":\"get_weather\",\
          \"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"}},\

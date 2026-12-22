@@ -2,13 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DeepSeek V4 FlashInfer sparse MLA backend."""
 
+import functools
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, ClassVar, cast
 
 import torch
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.models.deepseek_v4.nvidia.flashinfer_sparse import (
     get_flashinfer_dsv4_workspace,
     packed_block_span,
@@ -20,7 +24,15 @@ from vllm.models.deepseek_v41.attention import DeepseekV4Attention
 from vllm.models.deepseek_v41.common.ops import (
     build_flashinfer_mixed_sparse_indices,
     compute_global_topk_indices_and_lens,
+    remap_flashinfer_sparse_indices,
 )
+from vllm.models.deepseek_v41.common.ops import (
+    paged_cache_block_span as _packed_block_span,
+)
+from vllm.models.deepseek_v41.common.ops import (
+    paged_cache_page_rows as _paged_cache_page_rows,
+)
+from vllm.models.deepseek_v41.nvidia.ops.b12x_wo import install_b12x_wo_packing
 from vllm.models.deepseek_v41.nvidia.ops.o_proj import (
     dsv41_o_proj,
     register_dsv41_o_proj_warmup,
@@ -34,6 +46,7 @@ from vllm.models.deepseek_v41.sparse_mla import (
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_sparse_mla_dsv4
+from vllm.utils.math_utils import cdiv
 from vllm.v1.attention.backend import (
     AttentionCGSupport,
     CommonAttentionMetadata,
@@ -45,6 +58,624 @@ from vllm.v1.kv_cache_interface import KVCacheSpec
 
 if TYPE_CHECKING:
     from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadata
+
+logger = init_logger(__name__)
+
+# FlashInfer resolves its decode plan -- the only plan that carves scratch out
+# of the caller-owned workspace -- for at most this many rows; wider batches
+# resolve to a prefill plan whose scratch is allocated by the caller.
+_FLASHINFER_DSV4_DECODE_MAX_TOKENS = 64
+# Decode-plan scratch is ``tokens * heads * chunk_capacity`` slots of bf16
+# partials (``value_dim`` wide) plus one fp32 LSE entry per slot. Both are
+# fixed for the DeepSeek V4 family.
+_FLASHINFER_DSV4_VALUE_DIM = 512
+_FLASHINFER_DSV4_DECODE_CHUNK_WIDTH = 64
+# The compiled split-K resolver tiles at 32 candidates; sizing the caller
+# scratch with this width bounds every plan the wrapper can resolve.
+_FLASHINFER_DSV4_SPLITK_TILE = 32
+_sparse_mla_sm120_wrappers: dict[tuple, object] = {}
+
+
+@functools.cache
+def sm120_sparse_mla_compute_precision() -> str:
+    """The SM120 sparse-MLA wrapper's compute route.
+
+    `fp8` (default) is the route this backend always used. `bf16`
+    (`VLLM_FLASHINFER_DSV41_SM120_PRECISION=bf16`) dequantizes the 528-byte
+    UE8M0 records and computes in BF16, the route SGLang's SM120 DSv4.1
+    integration defaults to (sgl-project/sglang#45851: single-op error
+    0.2-0.3% against 3.2-3.9% for FP8). The cake decode kernel computes in
+    BF16 either way.
+    """
+    value = envs.VLLM_FLASHINFER_DSV41_SM120_PRECISION.strip().lower() or "fp8"
+    if value not in ("fp8", "bf16"):
+        logger.warning_once(
+            "VLLM_FLASHINFER_DSV41_SM120_PRECISION=%s is not fp8 or bf16; using fp8.",
+            value,
+        )
+        return "fp8"
+    return value
+
+
+@dataclass
+class _Sm120CallerBuffers:
+    """Caller-owned scratch the wrapper must not free.
+
+    `prepare` drops the previous plan, and any tensors it owns, whenever a
+    calibration update changes the resolved plan. A captured graph keeps the
+    addresses it baked, so the caller has to hold the scratch for the life of
+    the process. All layers share one bundle and use it sequentially on one
+    stream: the plan runs on this stream, so its kernels consume the scratch
+    before the next step's launch. That holds under pipeline parallelism too --
+    PP microbatches are staggered across steps (a request decodes every M
+    steps), so a worker never runs two forwards at once, and the PP handler's
+    side stream only carries sampled tokens. Two forwards on different streams
+    (dual-batch overlap) would need one bundle per stream; `in_use` fails
+    closed on the Python-level re-entry but cannot see graph replays.
+    The plan object itself is a host-side descriptor (the C++
+    `ExecutionPlan` is plain data), so replacing it frees no device memory.
+    """
+
+    lse: torch.Tensor
+    mid: torch.Tensor | None
+    mlse: torch.Tensor | None
+    stream: torch.cuda.Stream | None = None
+    in_use: bool = False
+    # Set by the first attention call; the buffers are frozen from then on.
+    used: bool = False
+    # (topk, extra_topk, kv_scale_format, extra_fp4) of every layer sharing
+    # the bundle: the target and the DSpark drafter resolve different widths.
+    bounds: set[tuple[int, int, str, bool]] = field(default_factory=set)
+
+
+_sparse_mla_sm120_caller_buffers: dict[
+    tuple[torch.device, int, bool], _Sm120CallerBuffers
+] = {}
+
+
+def _sm120_scratch_slots(
+    *,
+    padded_heads: int,
+    max_tokens: int,
+    topk: int,
+    extra_topk: int,
+    sm_count: int,
+) -> tuple[int, int]:
+    """Upper bound on decode-plan scratch slots and its rounded head count.
+
+    Decode plans are the only ones that carve scratch. The FP8 split-K plan
+    sizes `tokens * decode_scratch_heads(heads) * chunk_capacity` with a
+    64-candidate chunk; the compiled resolver's split-K variant tiles at 32 and
+    is selected only while `2 * tokens * ceil(heads / 32) < SMs`. Its 8-head
+    CTA is selected at every token count, with the split count capped by the
+    wave budget. Taking the maximum covers both.
+    """
+    # Match ``decode_scratch_heads``: 8 heads stay at 8, everything else
+    # rounds up to a multiple of 16 (attention_plan.h:99).
+    scratch_heads = 8 if padded_heads == 8 else cdiv(padded_heads, 16) * 16
+    profile_slots = (
+        _FLASHINFER_DSV4_DECODE_MAX_TOKENS
+        * scratch_heads
+        * (
+            cdiv(topk, _FLASHINFER_DSV4_DECODE_CHUNK_WIDTH)
+            + cdiv(extra_topk, _FLASHINFER_DSV4_DECODE_CHUNK_WIDTH)
+        )
+    )
+    if padded_heads <= 8:
+        compiled_slots = padded_heads * max(max_tokens, 2 * sm_count)
+    else:
+        head_blocks = cdiv(padded_heads, _FLASHINFER_DSV4_SPLITK_TILE)
+        splitk_rows = max(1, (sm_count - 1) // (2 * head_blocks))
+        compiled_slots = splitk_rows * padded_heads * 8
+    return max(profile_slots, compiled_slots), scratch_heads
+
+
+def _validate_sm120_caller_buffers(
+    buffers: _Sm120CallerBuffers,
+    *,
+    device: torch.device,
+    padded_heads: int,
+    topk: int,
+    extra_topk: int,
+    kv_scale_format: str,
+    extra_fp4: bool,
+) -> None:
+    """Resolve every decode plan at startup and check the scratch fits.
+
+    Scratch is not largest at the widest batch: fewer tokens can buy more
+    split-K partitions, and a calibrated profile may select a different
+    variant per token bucket. Resolve every decode token count under the
+    stored profiles, the no-profile fallback, and a forced split-K route,
+    then compare the worst workspace with the caller buffers. This turns a
+    sizing mistake into a startup failure instead of a mid-serving
+    `prefix_scratch` error.
+    """
+    from flashinfer.mla._sparse_mla_sm120 import _execution as fi_exec
+    from flashinfer.mla._sparse_mla_sm120 import _policy as fi_policy
+    from flashinfer.mla._sparse_mla_sm120._prepared import prepare as prepare_plan
+
+    model = fi_exec.resolve_model_type(_FLASHINFER_DSV4_VALUE_DIM, kv_scale_format)
+    facts = fi_exec.query("format_info", model)
+    row_bytes = int(facts["bytes_per_token"])
+    fp4_row_bytes = int(facts["fp4_bytes_per_token"])
+    page_size = 64
+
+    def page_stride(rows: int, row: int) -> int:
+        return (rows * row + 15) // 16 * 16
+
+    def resolve(tokens: int, pass_extra_topk: int, pass_extra_fp4: bool):
+        pass_row = fp4_row_bytes if pass_extra_fp4 else row_bytes
+        metadata = fi_exec.AttentionMetadata(
+            model=model,
+            tokens=tokens,
+            heads=padded_heads,
+            topk=topk,
+            extra_topk=pass_extra_topk,
+            page_size=page_size,
+            extra_page_size=page_size if pass_extra_topk else 0,
+            page_stride_bytes=page_stride(page_size, row_bytes),
+            extra_page_stride_bytes=(
+                page_stride(page_size, pass_row) if pass_extra_topk else 0
+            ),
+            row_stride_bytes=row_bytes,
+            indices_stride=topk,
+            extra_indices_stride=pass_extra_topk,
+            lse_stride=padded_heads,
+            has_lengths=True,
+            has_extra_lengths=pass_extra_topk > 0,
+            has_sink=False,
+            extra_fp4=pass_extra_fp4,
+            variant=0,
+            extra_row_stride_bytes=pass_row if pass_extra_topk else 0,
+        )
+        return prepare_plan(
+            metadata,
+            device,
+            sm120_sparse_mla_compute_precision(),
+            False,
+            0,
+            owned=False,
+            caller_mid=True,
+            caller_mlse=True,
+            caller_lse=True,
+        )
+
+    forced_splitk = fi_policy.PlannedCall(fi_policy.KernelVariant.DECODE_SPLITK, -1)
+
+    def no_profile(*_args, **_kwargs):
+        return None
+
+    def splitk_route(*_args, **_kwargs):
+        return forced_splitk
+
+    # The buffers are shared by compressed and SWA-only layers; check both the
+    # FP4-extra layout and the no-extra one (which can take the compiled split-K
+    # resolver).
+    passes = [(extra_topk, extra_fp4)]
+    if extra_topk:
+        passes.append((0, False))
+
+    stored_selection = fi_policy.profile_selection
+    routes = (stored_selection, no_profile, splitk_route)
+    worst = (0, 0, (0, 0), 0, 0)
+    try:
+        for pass_extra_topk, pass_extra_fp4 in passes:
+            for tokens in range(1, _FLASHINFER_DSV4_DECODE_MAX_TOKENS + 1):
+                for route in routes:
+                    fi_policy.profile_selection = route
+                    try:
+                        plan = resolve(tokens, pass_extra_topk, pass_extra_fp4)
+                    except ValueError:
+                        # This route cannot serve this token count.
+                        continue
+                    (
+                        (_, _, mid_bytes, _),
+                        (_, _, mlse_bytes, _),
+                        (
+                            lse_shape,
+                            _,
+                            _,
+                            _,
+                        ),
+                    ) = plan.workspace
+                    worst = (
+                        max(worst[0], mid_bytes),
+                        max(worst[1], mlse_bytes),
+                        (
+                            max(worst[2][0], lse_shape[0]),
+                            max(worst[2][1], lse_shape[1]),
+                        ),
+                        tokens,
+                        pass_extra_topk,
+                    )
+    finally:
+        fi_policy.profile_selection = stored_selection
+
+    mid_bytes, mlse_bytes, lse_shape, tokens, worst_extra_topk = worst
+    mid_fits = buffers.mid is not None and (
+        buffers.mid.numel() * buffers.mid.element_size() >= mid_bytes
+    )
+    mlse_fits = buffers.mlse is not None and (
+        buffers.mlse.numel() * buffers.mlse.element_size() >= mlse_bytes
+    )
+    if not (
+        buffers.lse.shape[0] >= lse_shape[0]
+        and buffers.lse.shape[1] >= lse_shape[1]
+        and mid_fits
+        and mlse_fits
+    ):
+        raise RuntimeError(
+            "SM120 sparse-MLA caller scratch is too small for the widest "
+            f"decode plan (tokens={tokens}, extra_topk={worst_extra_topk}, "
+            f"mid={mid_bytes} B, mlse={mlse_bytes} B, lse={lse_shape}); "
+            "allocated lse="
+            f"{tuple(buffers.lse.shape)}, mid="
+            f"{buffers.mid.numel() if buffers.mid is not None else 0}, mlse="
+            f"{buffers.mlse.numel() if buffers.mlse is not None else 0}"
+        )
+
+
+def _sm120_caller_buffers_for_layer(
+    *,
+    device: torch.device,
+    padded_heads: int,
+    max_tokens: int,
+    topk: int,
+    extra_topk: int,
+    kv_scale_format: str,
+    extra_fp4: bool,
+    scratch: bool,
+) -> _Sm120CallerBuffers:
+    """The process-wide caller buffers of every layer with `padded_heads` heads.
+
+    Layers built with different bounds share one bundle: the DSpark drafter's
+    non-causal SWA index row is wider than the target's. The bundle grows to
+    the largest bound while the model is being built, which is before any
+    attention call or graph capture, and is frozen once a call has used it.
+    """
+    key = (device, padded_heads, scratch)
+    buffers = _sparse_mla_sm120_caller_buffers.get(key)
+    bound = (topk, extra_topk, kv_scale_format, extra_fp4)
+    if buffers is None:
+        buffers = _Sm120CallerBuffers(
+            torch.empty((0, padded_heads), dtype=torch.float32, device=device),
+            None,
+            None,
+        )
+        _sparse_mla_sm120_caller_buffers[key] = buffers
+    elif bound in buffers.bounds and buffers.lse.shape[0] >= max_tokens:
+        return buffers
+
+    lse_rows = max(buffers.lse.shape[0], max_tokens)
+    slots = 0
+    if scratch:
+        sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+        slots = max(
+            _sm120_scratch_slots(
+                padded_heads=padded_heads,
+                max_tokens=lse_rows,
+                topk=b_topk,
+                extra_topk=b_extra_topk,
+                sm_count=sm_count,
+            )[0]
+            for b_topk, b_extra_topk, _, _ in buffers.bounds | {bound}
+        )
+    grow = buffers.lse.shape[0] < lse_rows or (
+        scratch and (buffers.mlse is None or buffers.mlse.numel() < slots)
+    )
+    if grow:
+        if buffers.used or (
+            device.type == "cuda" and torch.cuda.is_current_stream_capturing()
+        ):
+            raise RuntimeError(
+                "the SM120 caller scratch must grow after it was used; build "
+                "every layer that shares it before the first attention call"
+            )
+        # Layers hold the bundle, not its tensors, so replacing them here
+        # reaches every layer built earlier.
+        buffers.lse = torch.empty(
+            (lse_rows, padded_heads), dtype=torch.float32, device=device
+        )
+        if scratch:
+            buffers.mid = torch.empty(
+                slots * _FLASHINFER_DSV4_VALUE_DIM,
+                dtype=torch.bfloat16,
+                device=device,
+            )
+            buffers.mlse = torch.empty(slots, dtype=torch.float32, device=device)
+    buffers.bounds.add(bound)
+    if scratch:
+        for b_topk, b_extra_topk, b_format, b_extra_fp4 in sorted(buffers.bounds):
+            _validate_sm120_caller_buffers(
+                buffers,
+                device=device,
+                padded_heads=padded_heads,
+                topk=b_topk,
+                extra_topk=b_extra_topk,
+                kv_scale_format=b_format,
+                extra_fp4=b_extra_fp4,
+            )
+    return buffers
+
+
+# Row-padded copies of a short wrapper call's operands
+# (`VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS`), one per device, role, row tail
+# and dtype. Layers share them: the copy-in, the kernel and the copy-out run in
+# order on one stream. Kept for the process so captured graphs keep addresses.
+_sm120_min_tokens_scratch: dict[tuple, torch.Tensor] = {}
+
+
+def _sm120_min_tokens_buffer(
+    role: str, like: torch.Tensor, rows: int, fill: int | float | None
+) -> torch.Tensor:
+    """A persistent contiguous `[rows, *like.shape[1:]]` buffer for `role`."""
+    key = (like.device, role, tuple(like.shape[1:]), like.dtype, rows)
+    buf = _sm120_min_tokens_scratch.get(key)
+    if buf is None:
+        if like.is_cuda and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"the SM120 row-padding buffer for {role} {tuple(like.shape)} "
+                "must be created by the eager warmup before graph capture"
+            )
+        buf = torch.empty((rows, *like.shape[1:]), dtype=like.dtype, device=like.device)
+        if fill is not None:
+            buf.fill_(fill)
+        _sm120_min_tokens_scratch[key] = buf
+    return buf
+
+
+def _pad_sm120_rows(
+    role: str,
+    tensor: torch.Tensor,
+    rows: int,
+    pad: int | float | None,
+) -> torch.Tensor:
+    """`tensor`'s rows first, then `rows - len(tensor)` rows set to `pad`
+    (left as they are when `pad` is None)."""
+    buf = _sm120_min_tokens_buffer(role, tensor, rows, 0 if pad is None else pad)
+    n = tensor.shape[0]
+    buf[:n].copy_(tensor)
+    if pad is not None:
+        buf[n:].fill_(pad)
+    return buf
+
+
+def _sparse_mla_sm120_paged_attention(
+    query: torch.Tensor,
+    swa_kv_cache: torch.Tensor,
+    sparse_indices: torch.Tensor,
+    output: torch.Tensor,
+    sm_scale: float,
+    *,
+    topk_length: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    extra_kv_cache: torch.Tensor | None,
+    extra_sparse_indices: torch.Tensor | None,
+    extra_sparse_topk_lens: torch.Tensor | None,
+    extra_kv_fp4: bool,
+    prefill_impl: str | None,
+    kv_scale_format: str,
+    caller: _Sm120CallerBuffers | None = None,
+) -> None:
+    """Run FlashInfer's SM120 sparse MLA wrapper in-place."""
+    from flashinfer.mla._sparse_mla_sm120 import SparseMLASm120Wrapper
+
+    has_extra_kv_cache = extra_kv_cache is not None
+    extra_kv_flag = extra_kv_fp4 and has_extra_kv_cache
+    # `d_v` is baked into the wrapper at construction, so layers with different
+    # value widths need their own; the per-call plans carry heads/topk.
+    precision = sm120_sparse_mla_compute_precision()
+    device_key = (
+        query.device,
+        query.shape[-1],
+        extra_kv_flag,
+        kv_scale_format,
+        precision,
+    )
+    wrapper = _sparse_mla_sm120_wrappers.get(device_key)
+    if wrapper is None:
+        wrapper = SparseMLASm120Wrapper(
+            d_v=query.shape[-1],
+            kv_scale_format=kv_scale_format,
+            kv_cache_format="fp8",
+            extra_kv_fp4=extra_kv_flag,
+            compute_precision=precision,
+            device=query.device,
+        )
+        _sparse_mla_sm120_wrappers[device_key] = wrapper
+    num_tokens = query.shape[0]
+    min_tokens = envs.VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS
+    padded_output = None
+    if 0 < num_tokens < min_tokens:
+        # Padded rows have zero-length windows, so the kernel reads no KV for
+        # them; only the first `num_tokens` output rows are copied back.
+        query = _pad_sm120_rows("q", query, min_tokens, None)
+        sparse_indices = _pad_sm120_rows("indices", sparse_indices, min_tokens, -1)
+        topk_length = _pad_sm120_rows("lens", topk_length, min_tokens, 0)
+        if extra_sparse_indices is not None:
+            extra_sparse_indices = _pad_sm120_rows(
+                "extra_indices", extra_sparse_indices, min_tokens, -1
+            )
+        if extra_sparse_topk_lens is not None:
+            extra_sparse_topk_lens = _pad_sm120_rows(
+                "extra_lens", extra_sparse_topk_lens, min_tokens, 0
+            )
+        padded_output = output
+        output = _sm120_min_tokens_buffer("output", output, min_tokens, 0)
+        if caller is not None and caller.lse.shape[0] < min_tokens:
+            raise RuntimeError(
+                f"VLLM_FLASHINFER_DSV41_SM120_MIN_TOKENS={min_tokens} exceeds the "
+                f"{caller.lse.shape[0]} LSE rows of the SM120 caller scratch"
+            )
+    if caller is not None:
+        if caller.in_use:
+            raise RuntimeError(
+                "SM120 sparse-MLA caller scratch is re-entered; every layer must "
+                "call it sequentially."
+            )
+        caller.in_use = True
+        caller.used = True
+    try:
+        if (
+            caller is not None
+            and caller.mid is not None
+            and query.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            stream = torch.cuda.current_stream(query.device)
+            if caller.stream is None:
+                caller.stream = stream
+            elif caller.stream.cuda_stream != stream.cuda_stream:
+                # A strict single-stream assertion is wrong: vLLM's graph
+                # capture runs the eager warmup pass on the capture stream
+                # (cudagraph_utils.py:477-505). Drain the old stream before the
+                # shared scratch is touched from the new one.
+                caller.stream.synchronize()
+                caller.stream = stream
+        wrapper.run(
+            q=query,
+            kv_cache=swa_kv_cache,
+            indices=sparse_indices,
+            output=output,
+            sm_scale=sm_scale,
+            topk_length=topk_length,
+            attn_sink=attn_sink,
+            extra_kv_cache=extra_kv_cache,
+            extra_indices=extra_sparse_indices,
+            extra_topk_length=extra_sparse_topk_lens,
+            prefill_impl=prefill_impl,
+            out_lse=None if caller is None else caller.lse,
+            mid_out=None if caller is None else caller.mid,
+            mid_lse=None if caller is None else caller.mlse,
+        )
+    finally:
+        if caller is not None:
+            caller.in_use = False
+    if padded_output is not None:
+        padded_output.copy_(output[:num_tokens])
+
+
+def _cake_dsv41_sm120_paged_attention(
+    query: torch.Tensor,
+    swa_kv_cache: torch.Tensor,
+    sparse_indices: torch.Tensor,
+    output: torch.Tensor,
+    sm_scale: float,
+    *,
+    topk_length: torch.Tensor,
+    attn_sink: torch.Tensor | None,
+    extra_kv_cache: torch.Tensor | None,
+    extra_sparse_indices: torch.Tensor | None,
+    extra_sparse_topk_lens: torch.Tensor | None,
+    workspace: torch.Tensor,
+) -> None:
+    """Run FlashInfer's SM120 DSv4.1 `cake` mixed-cache decode in-place.
+
+    The split-K scratch is carved from the caller-owned workspace, so a captured
+    graph never re-allocates it.
+    """
+    from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import functional_run
+
+    functional_run(
+        query,
+        swa_kv_cache,
+        sparse_indices,
+        output,
+        workspace,
+        sm_scale,
+        lengths=topk_length,
+        sink=attn_sink,
+        extra=extra_kv_cache,
+        extra_indices=extra_sparse_indices,
+        extra_lengths=extra_sparse_topk_lens,
+    )
+
+
+# Flat-row (storage-offset) sparse indices of a padded inline-scale cache. One
+# buffer per device, role and width — a dense row is required for prefill — and
+# resized only by rows, which keeps every captured graph's buffer in place.
+# The remap kernel and the attention kernel reading its output run back to back
+# on the step's stream, so layers can share a buffer.
+_storage_offset_index_scratch: dict[tuple[torch.device, str, int], torch.Tensor] = {}
+
+
+def _get_storage_offset_index_scratch(
+    device: torch.device, role: str, capacity_rows: int, width: int
+) -> torch.Tensor:
+    """Reusable index scratch, sized so captured graphs never see it move."""
+    key = (device, role, width)
+    scratch = _storage_offset_index_scratch.get(key)
+    if scratch is None:
+        scratch = torch.empty((capacity_rows, width), dtype=torch.int32, device=device)
+        _storage_offset_index_scratch[key] = scratch
+    elif scratch.shape[0] < capacity_rows:
+        raise RuntimeError(
+            "the storage-offset index scratch was allocated with a smaller "
+            "capacity; every caller must size it with the same row bound"
+        )
+    return scratch
+
+
+def _flashinfer_dsv4_workspace_bytes(
+    vllm_config: VllmConfig,
+    *,
+    padded_heads: int,
+    window_size: int,
+    compress_ratio: int,
+) -> int:
+    """Workspace FlashInfer's SM120 DSV4 decode plan needs for this layer.
+
+    The plan sizes its partial and LSE scratch from the widest dense index row it
+    resolves -- the SWA window plus the compressed top-k width -- times the
+    number of rows, heads and candidate chunks. Every V4.1 layer that owns a
+    compressed cache gathers its top-k over the shared `index_topk`-wide
+    buffer, so a long-context model needs more than the 128 MiB floor even for a
+    small decode batch.
+    """
+    topk = required_sm120_sparse_topk(vllm_config, window_size)
+    extra_topk = (
+        int(getattr(vllm_config.model_config.hf_config, "index_topk", 0))
+        if compress_ratio > 0
+        else 0
+    )
+    chunk_capacity = cdiv(topk, _FLASHINFER_DSV4_DECODE_CHUNK_WIDTH) + cdiv(
+        extra_topk, _FLASHINFER_DSV4_DECODE_CHUNK_WIDTH
+    )
+    slots = _FLASHINFER_DSV4_DECODE_MAX_TOKENS * padded_heads * chunk_capacity
+    scratch = slots * (_FLASHINFER_DSV4_VALUE_DIM * 2 + 4)
+    metadata = _FLASHINFER_DSV4_DECODE_MAX_TOKENS * padded_heads * 4
+    return scratch + metadata
+
+
+def _cake_dsv41_workspace_bytes(
+    vllm_config: VllmConfig,
+    *,
+    padded_heads: int,
+    window_size: int,
+    compress_ratio: int,
+    max_tokens: int,
+) -> int:
+    """Split-K scratch FlashInfer's `cake` DSv4.1 decode needs for this layer.
+
+    Same shape of requirement as the sparse decode plan -- rows x candidate
+    chunks -- but with its own chunk width and merge buffers. `max_tokens` is
+    the rows one launch takes, so the buffer covers the widest step.
+    """
+    from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
+        cake_sparse_mla_sm120_dsv41_mixed_scratch_bytes,
+    )
+
+    extra_topk = (
+        int(getattr(vllm_config.model_config.hf_config, "index_topk", 0))
+        if compress_ratio > 0
+        else 0
+    )
+    return cake_sparse_mla_sm120_dsv41_mixed_scratch_bytes(
+        max_tokens,
+        padded_heads,
+        required_sm120_sparse_topk(vllm_config, window_size),
+        extra_topk,
+    )
 
 
 class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
@@ -60,14 +691,20 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
         "fp8",
         "fp8_e4m3",
         "fp8_ds_mla",
+        "nvfp4_ds_mla",
     ]
 
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         # SM12x kernels only instantiate 64-token sparse-MLA blocks (128
-        # trips the block_kv assert, #59203).
-        if current_platform.is_device_capability_family(120):
-            return [64]
+        # trips the block_kv assert, #59203); SM90 pages must contain 64
+        # compressed states. Wider manager blocks may hold several.
+        if (
+            current_platform.is_device_capability_family(90)
+            or current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(121)
+        ):
+            return [MultipleOf(64)]
         return [128]
 
     @staticmethod
@@ -113,7 +750,12 @@ class DeepseekV4FlashInferMLASparseBackend(DeepseekV4SparseMLABackend):
                 return "kv_cache_dtype not supported"
             return None
         if device_capability.major == 12:
-            if kv_cache_dtype not in ("fp8", "fp8_e4m3", "fp8_ds_mla"):
+            if kv_cache_dtype not in (
+                "fp8",
+                "fp8_e4m3",
+                "fp8_ds_mla",
+                "nvfp4_ds_mla",
+            ):
                 return "kv_cache_dtype not supported"
             from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
 
@@ -235,6 +877,7 @@ class DeepseekV4FlashInferMLAAttention(DeepseekV4Attention):
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
+        install_b12x_wo_packing(self)
         register_dsv41_o_proj_warmup(self)
         # Per-tensor FP8 scale buffers + precomputed scalar BMM scales. Only the
         # per-tensor FP8 cache path consumes these; bf16 reads ``self.scale``.
@@ -578,6 +1221,20 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
     backend_cls = DeepseekV4FlashInferMLASparseBackend
     swa_backend_cls = DeepseekSparseSWAFlashInferBackend
     use_fp8_ds_mla_layout: ClassVar[bool] = True
+    use_fp4_extra_kv: bool = current_platform.is_device_capability_family(
+        120
+    ) or current_platform.is_device_capability_family(121)
+    # Built in ``__init__``; None when a test constructs a bare instance.
+    _sm120_caller_buffers: _Sm120CallerBuffers | None = None
+
+    @classmethod
+    def packed_kv_cache_dtype(cls) -> CacheDType:
+        return "nvfp4_ds_mla"
+
+    @classmethod
+    def uses_footer_scale_layout(cls) -> bool:
+        """`cake` reads page-footer scale records; the sparse kernels do not."""
+        return envs.VLLM_FLASHINFER_DSV41_SM120_CAKE
 
     @staticmethod
     def _get_workspace(device: torch.device) -> torch.Tensor:
@@ -602,18 +1259,117 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         super().__init__(vllm_config, *args, **kwargs)
         from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_config
 
-        required_topk = required_sm120_sparse_topk(vllm_config, self.window_size)
-        if not has_flashinfer_sparse_mla_sm120_config(self.padded_heads, required_topk):
-            raise RuntimeError(
-                "FLASHINFER_MLA_SPARSE_DSV4 on SM120 requires a FlashInfer "
-                "DSV4 sparse MLA decode specialization for "
-                f"(num_q_heads={self.padded_heads}, top_k={required_topk}). "
-                "Install a FlashInfer build containing "
-                "flashinfer-ai/flashinfer#4380."
+        # Upper bound on a step's tokens: the flat-row index scratch is sized
+        # once from it so a captured graph never outgrows its buffer.
+        self.max_num_batched_tokens = (
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
+        if (
+            current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(121)
+        ) and self.kv_cache_dtype != "nvfp4_ds_mla":
+            raise ValueError(
+                "FLASHINFER_MLA_SPARSE_DSV4 on SM120 requires nvfp4_ds_mla "
+                "for the FP4 compressed cache"
             )
+        required_topk = required_sm120_sparse_topk(vllm_config, self.window_size)
+        if not has_flashinfer_sparse_mla_sm120_config(
+            self.padded_heads,
+            required_topk,
+            dsv41=True,
+        ):
+            raise RuntimeError(
+                "FLASHINFER_MLA_SPARSE_DSV41 on SM120 requires a FlashInfer "
+                "DSv4.1 sparse MLA decode specialization for "
+                f"(num_q_heads={self.padded_heads}, top_k={required_topk}). "
+                "Install a FlashInfer build containing the DSV4.1 SM120 "
+                "dispatch specialization."
+            )
+        self.kv_scale_format = (
+            "ue8m0_g32" if self.kv_footer_scale else "ue8m0_g32_inline"
+        )
+        if self.kv_footer_scale:
+            from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120_cake
+
+            if not has_flashinfer_sparse_mla_sm120_cake(self.padded_heads):
+                raise RuntimeError(
+                    "VLLM_FLASHINFER_DSV41_SM120_CAKE requires a FlashInfer "
+                    "build with the SM120 DeepSeek-V4.1 `cake` mixed-cache "
+                    f"decode kernel for {self.padded_heads} query heads, and "
+                    "it rewrites the KV cache into the layout that kernel "
+                    "reads. Unset it to keep the default inline-scale records."
+                )
+            # Load the kernel family now: it must not land inside a captured
+            # step.
+            from flashinfer.mla._sparse_mla_sm120.cake_dsv41_mixed import (
+                get_cake_sparse_mla_sm120_dsv41_mixed_module,
+            )
+
+            get_cake_sparse_mla_sm120_dsv41_mixed_module()
+            self.cake_max_tokens = envs.VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS
+            if self.cake_max_tokens < 1:
+                raise ValueError(
+                    "VLLM_FLASHINFER_DSV41_SM120_CAKE_MAX_TOKENS must be a "
+                    f"positive decode row count, got {self.cake_max_tokens}"
+                )
+            logger.info_once(
+                "Sparse MLA decode runs on FlashInfer's cake kernels "
+                "(VLLM_FLASHINFER_DSV41_SM120_CAKE), %d decode rows per "
+                "launch; wider steps take several launches of the same cache, "
+                "and prefill stays on the sparse kernels. The V4.1 KV caches "
+                "hold page-footer scale records, so caches written by the "
+                "default inline records cannot be reused.",
+                self.cake_max_tokens,
+            )
+        # The workspace is per device and shared by every layer, so size it here
+        # (outside CUDA graph capture) for the widest plan this layer can ask for.
+        # Cake carves its split-K scratch from the same buffer.
+        workspace_bytes = _flashinfer_dsv4_workspace_bytes(
+            vllm_config,
+            padded_heads=self.padded_heads,
+            window_size=self.window_size,
+            compress_ratio=self.compress_ratio,
+        )
+        if self.kv_footer_scale:
+            workspace_bytes = max(
+                workspace_bytes,
+                _cake_dsv41_workspace_bytes(
+                    vllm_config,
+                    padded_heads=self.padded_heads,
+                    window_size=self.window_size,
+                    compress_ratio=self.compress_ratio,
+                    max_tokens=self.cake_max_tokens,
+                ),
+            )
+        workspace = get_flashinfer_dsv4_workspace(
+            torch.device("cuda", torch.accelerator.current_device_index()),
+            workspace_bytes,
+        )
+        if self.kv_footer_scale:
+            self._cake_workspace_tensor = workspace
+        self.use_fp4_extra_kv = self.kv_cache_dtype == "nvfp4_ds_mla" and (
+            current_platform.is_device_capability_family(120)
+            or current_platform.is_device_capability_family(121)
+        )
+        # The wrapper drops a replaced plan's owned tensors. Anything a captured
+        # graph baked must outlive the plan, so the caller owns the scratch.
+        self._sm120_caller_buffers = _sm120_caller_buffers_for_layer(
+            device=torch.device("cuda", torch.accelerator.current_device_index()),
+            padded_heads=self.padded_heads,
+            max_tokens=self.max_num_batched_tokens,
+            topk=required_sm120_sparse_topk(vllm_config, self.window_size),
+            extra_topk=int(
+                getattr(vllm_config.model_config.hf_config, "index_topk", 0)
+            ),
+            kv_scale_format=self.kv_scale_format,
+            extra_fp4=self.use_fp4_extra_kv,
+            scratch=True,
+        )
+
         self._einsum_recipe, self._tma_aligned_scales = compute_fp8_einsum_recipe(
             self._o_proj_block_size
         )
+        install_b12x_wo_packing(self)
         # Per-tensor FP8 cache path scales.
         if self.kv_cache_torch_dtype != torch.float8_e4m3fn:
             return
@@ -642,6 +1398,11 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
         self._get_workspace(
             torch.device("cuda", torch.accelerator.current_device_index())
         )
+
+    def _cake_workspace(self) -> torch.Tensor:
+        # Resolved at init: growing the shared workspace inside a captured step
+        # would move a buffer an earlier graph already points at.
+        return self._cake_workspace_tensor
 
     def _forward_sparse_impl(
         self,
@@ -747,6 +1508,41 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             q = padded_query
         return q.contiguous()
 
+    def _storage_offset_indices(
+        self,
+        indices: torch.Tensor | None,
+        cache: torch.Tensor | None,
+        block_size: int,
+        role: str,
+        row_offset: int = 0,
+    ) -> torch.Tensor | None:
+        """Rewrite paged slot ids as flat cache rows for an inline-scale cache.
+
+        FlashInfer's DSv4.1 kernels address a record as `row * row_pitch`, so
+        a page padded to whole rows (the interleaved V4.1 layout) or sharing its
+        block with another layer needs storage-offset indices. Compact pages map
+        ids to themselves and keep the metadata's buffer. Footer-scale pages are
+        addressed by paged slot id, so they keep the metadata's buffer too.
+        """
+        if indices is None or cache is None or self.kv_footer_scale:
+            return indices
+        page_rows = _paged_cache_page_rows(cache)
+        page_span = _packed_block_span(cache)
+        if page_rows == block_size and page_span == block_size:
+            return indices
+        width = indices.shape[-1]
+        rows = indices.numel() // width
+        scratch = _get_storage_offset_index_scratch(
+            indices.device, role, self.max_num_batched_tokens, width
+        )
+        return remap_flashinfer_sparse_indices(
+            indices,
+            block_size,
+            page_rows,
+            page_span,
+            out=scratch[row_offset : row_offset + rows],
+        )
+
     def _forward_decode(
         self,
         q: torch.Tensor,
@@ -761,6 +1557,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
         extra_sparse_indices = None
         extra_sparse_lengths = None
+        compressed_block_size = 0
         if not swa_only:
             if attn_metadata is None:
                 raise RuntimeError(
@@ -776,12 +1573,12 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 )
             # Local indices filled by the index-source layer's indexer.
             is_valid = swa_metadata.is_valid_token[:num_decode_tokens]
-            block_size = attn_metadata.block_size // self.compress_ratio
+            compressed_block_size = attn_metadata.block_size // self.compress_ratio
             global_indices, extra_sparse_lengths = compute_global_topk_indices_and_lens(
                 self.topk_indices_buffer[:num_decode_tokens],
                 swa_metadata.token_to_req_indices,
                 attn_metadata.block_table[:num_decodes],
-                block_size,
+                compressed_block_size,
                 is_valid,
             )
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
@@ -797,19 +1594,65 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             raise RuntimeError(
                 "Compressed sparse MLA decode requires compressed sparse indices."
             )
-        flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+        swa_indices = self._storage_offset_indices(
+            swa_indices, swa_cache, swa_metadata.block_size, "swa"
+        )
+        extra_sparse_indices = self._storage_offset_indices(
+            extra_sparse_indices, extra_cache, compressed_block_size, "extra"
+        )
+        if self.kv_footer_scale:
+            # One cake launch takes as many rows as the shared split-K scratch
+            # covers; a wider step splits into launches of that size, which
+            # still beats the sparse kernels (~2x at 512 rows). Each launch
+            # resolves its own split plan, so a chunked step can differ from a
+            # single wide launch by one rounding step of the split merge.
+            cap = self.cake_max_tokens
+            logger.info_once(
+                "A decode step of at most %d tokens runs on the cake kernels; "
+                "wider steps take one launch per %d tokens.",
+                cap,
+                cap,
+            )
+            for lo in range(0, num_decode_tokens, cap):
+                hi = min(lo + cap, num_decode_tokens)
+                _cake_dsv41_sm120_paged_attention(
+                    query=q[lo:hi],
+                    swa_kv_cache=swa_cache,
+                    sparse_indices=cast(torch.Tensor, swa_indices)[lo:hi],
+                    output=output[lo:hi],
+                    sm_scale=self.scale,
+                    topk_length=swa_lens[lo:hi],
+                    attn_sink=self.attn_sink,
+                    extra_kv_cache=extra_cache,
+                    extra_sparse_indices=(
+                        extra_sparse_indices[lo:hi]
+                        if extra_sparse_indices is not None
+                        else None
+                    ),
+                    extra_sparse_topk_lens=(
+                        extra_sparse_lengths[lo:hi]
+                        if extra_sparse_lengths is not None
+                        else None
+                    ),
+                    workspace=self._cake_workspace(),
+                )
+            return
+        _sparse_mla_sm120_paged_attention(
             query=q,
             swa_kv_cache=swa_cache,
-            workspace_buffer=self._get_workspace(q.device),
             sparse_indices=swa_indices,
-            compressed_kv_cache=extra_cache,
-            out=output,
-            bmm1_scale=self.scale,
-            sinks=self.attn_sink,
-            kv_layout="NHD",
-            swa_topk_lens=swa_lens,
+            output=output,
+            sm_scale=self.scale,
+            topk_length=swa_lens,
+            attn_sink=self.attn_sink,
+            extra_kv_cache=extra_cache,
             extra_sparse_indices=extra_sparse_indices,
             extra_sparse_topk_lens=extra_sparse_lengths,
+            extra_kv_fp4=self.use_fp4_extra_kv,
+            # Same preference as prefill: a padded call takes a prefill kernel.
+            prefill_impl=envs.VLLM_FLASHINFER_SM120_PREFILL_IMPL,
+            kv_scale_format=self.kv_scale_format,
+            caller=self._sm120_caller_buffers,
         )
 
     def _forward_prefill(
@@ -834,6 +1677,7 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
 
         extra_sparse_indices: torch.Tensor | None = None
         extra_sparse_lengths: torch.Tensor | None = None
+        compressed_block_size = 0
         if not swa_only:
             if self.topk_indices_buffer is None:
                 raise RuntimeError(
@@ -856,13 +1700,13 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             prefill_token_slice = slice(
                 num_decode_tokens, num_decode_tokens + num_prefill_tokens
             )
-            block_size = attn_metadata.block_size // self.compress_ratio
+            compressed_block_size = attn_metadata.block_size // self.compress_ratio
             extra_sparse_indices, extra_sparse_lengths = (
                 compute_global_topk_indices_and_lens(
                     local_topk_indices,
                     swa_metadata.token_to_req_indices[prefill_token_slice],
                     attn_metadata.block_table,
-                    block_size,
+                    compressed_block_size,
                     swa_metadata.is_valid_token[prefill_token_slice],
                 )
             )
@@ -906,23 +1750,42 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
             )
 
             q_chunk = q[query_start:query_end]
-            swa_indices_chunk = swa_metadata.prefill_swa_indices[query_start:query_end]
+            # Flat cache rows keep the step's global row index: decode rows own
+            # [0, num_decode_tokens), so a mixed step's prefills must not
+            # overwrite them in the shared remap scratch.
+            row_offset = num_decode_tokens + query_start
+            swa_indices_chunk = self._storage_offset_indices(
+                swa_metadata.prefill_swa_indices[query_start:query_end],
+                swa_kv_paged,
+                swa_metadata.block_size,
+                "swa",
+                row_offset=row_offset,
+            )
+            extra_sparse_indices_chunk = self._storage_offset_indices(
+                extra_sparse_indices_chunk,
+                extra_kv_paged,
+                compressed_block_size,
+                "extra",
+                row_offset=row_offset,
+            )
             swa_lens_chunk = swa_metadata.prefill_swa_lens[query_start:query_end]
             if extra_kv_paged is not None and extra_sparse_indices_chunk is None:
                 raise RuntimeError(
                     "Compressed sparse MLA prefill requires compressed sparse indices."
                 )
-            flashinfer_trtllm_batch_decode_sparse_mla_dsv4(
+            _sparse_mla_sm120_paged_attention(
                 query=q_chunk,
                 swa_kv_cache=swa_kv_paged,
-                workspace_buffer=self._get_workspace(q.device),
                 sparse_indices=swa_indices_chunk,
-                compressed_kv_cache=extra_kv_paged,
-                out=output[query_start:query_end],
-                bmm1_scale=self.scale,
-                sinks=self.attn_sink,
-                kv_layout="NHD",
-                swa_topk_lens=swa_lens_chunk,
+                output=output[query_start:query_end],
+                sm_scale=self.scale,
+                topk_length=swa_lens_chunk,
+                attn_sink=self.attn_sink,
+                extra_kv_cache=extra_kv_paged,
                 extra_sparse_indices=extra_sparse_indices_chunk,
                 extra_sparse_topk_lens=extra_sparse_lengths_chunk,
+                extra_kv_fp4=self.use_fp4_extra_kv,
+                prefill_impl=envs.VLLM_FLASHINFER_SM120_PREFILL_IMPL,
+                kv_scale_format=self.kv_scale_format,
+                caller=self._sm120_caller_buffers,
             )

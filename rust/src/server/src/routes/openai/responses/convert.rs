@@ -24,14 +24,17 @@ use vllm_chat::{
 use vllm_text::output::TextDecodeOptions;
 use vllm_text::{EffectiveSampling, SamplingParams};
 
+use super::custom::encode_input;
+use super::store::PreviousResponse;
 use super::tools::{ResponsesToolNames, TOOL_SEARCH_NAME, ToolIdentity, hoist_additional_tools};
 use super::types::{
     AgentMessageContentPart, InputTokensDetails, OutputTokensDetails, ResponseEchoFields,
     ResponseInclude, ResponseInputAgentMessage, ResponseInputContentPart, ResponseInputItem,
     ResponseInputReasoning, ResponseInputRole, ResponseItemStatus, ResponseMessageContent,
-    ResponseObject, ResponseTextConfig, ResponseTextFormat, ResponseToolChoice,
-    ResponseToolChoiceObject, ResponseTruncation, ResponseUsage, ResponsesInput,
-    ResponsesReasoning, ResponsesRequest, ResponsesResponse, ResponsesTool, ServiceTier,
+    ResponseObject, ResponseOutputContentPart, ResponseOutputItem, ResponseTextConfig,
+    ResponseTextFormat, ResponseToolChoice, ResponseToolChoiceObject, ResponseTruncation,
+    ResponseUsage, ResponsesInput, ResponsesReasoning, ResponsesRequest, ResponsesResponse,
+    ResponsesTool, ServiceTier,
 };
 use super::validate;
 use crate::error::{ApiError, bail_invalid_request, chat_request_error};
@@ -60,6 +63,7 @@ pub(crate) struct ResponseMeta {
     pub tool_choice: ResponseToolChoice,
     pub parallel_tool_calls: bool,
     pub previous_response_id: Option<String>,
+    pub background: bool,
     pub reasoning: Option<ResponsesReasoning>,
     pub service_tier: ServiceTier,
     pub top_logprobs: i32,
@@ -80,6 +84,9 @@ pub(crate) struct PreparedResponsesRequest {
     pub output_text_top_logprobs: Option<usize>,
     /// Maps called tool names back to namespaced functions in the output.
     pub tool_names: ResponsesToolNames,
+    /// `skip_special_tokens` for the raw output message, set when
+    /// `enable_response_messages` is requested.
+    pub raw_messages_skip_special_tokens: Option<bool>,
     pub chat_request: ChatRequest,
 }
 
@@ -89,9 +96,11 @@ pub(crate) fn prepare_responses_request(
     request: ResponsesRequest,
     lora_resolution: &LoraModelResolution,
     ctx: ResolvedRequestContext,
+    store_enabled: bool,
+    previous: Option<PreviousResponse>,
 ) -> Result<PreparedResponsesRequest, ApiError> {
     lora_resolution.model_names.check(request.model.as_deref())?;
-    validate::validate_request(&request)?;
+    validate::validate_request(&request, store_enabled)?;
 
     let request_id = ctx.request_id.clone();
 
@@ -110,7 +119,8 @@ pub(crate) fn prepare_responses_request(
         reasoning,
         include_reasoning,
         service_tier,
-        background: _,
+        background,
+        store: _,
         stream,
         temperature,
         watermarking,
@@ -141,7 +151,7 @@ pub(crate) fn prepare_responses_request(
         chat_template_kwargs,
         media_io_kwargs: _,
         mm_processor_kwargs: _,
-        enable_response_messages: _,
+        enable_response_messages,
         structured_outputs,
         kv_transfer_params,
         ec_transfer_params,
@@ -151,24 +161,38 @@ pub(crate) fn prepare_responses_request(
     let response_model = lora_resolution.response_model();
 
     hoist_additional_tools(&mut input, &mut tools);
-    let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools);
+    let (converted_tools, mut tool_names) = ResponsesToolNames::convert(&tools)?;
     let ConvertedInput {
         messages,
         continue_final,
         loaded_tools,
-    } = convert_input(&instructions, input, &mut tool_names, &converted_tools)?;
+    } = convert_input(
+        &instructions,
+        previous.as_ref(),
+        input,
+        &mut tool_names,
+        &converted_tools,
+    )?;
     let generation_prompt_mode = if continue_final {
         GenerationPromptMode::ContinueFinalAssistant
     } else {
         GenerationPromptMode::StartNewAssistant
     };
 
+    let other_tool_choice = match &tool_choice {
+        Some(
+            choice @ (ResponseToolChoice::Other(_)
+            | ResponseToolChoice::Object(ResponseToolChoiceObject::Custom(_))),
+        ) => Some(choice.clone()),
+        _ => None,
+    };
     let requested_tool_choice = normalize_tool_choice(
         tool_choice,
         tools.iter().chain(&loaded_tools),
         &tool_names,
         converted_tools.is_empty() && loaded_tools.is_empty(),
     )?;
+    let requested_auto = matches!(requested_tool_choice, None | Some(ChatToolChoice::Auto));
     let tool_context = ResolvedToolContext::new(
         &messages,
         converted_tools,
@@ -177,7 +201,15 @@ pub(crate) fn prepare_responses_request(
     )
     .map_err(|error| chat_request_error("failed to resolve request tools", error))?;
 
-    let tool_choice_echo = echo_tool_choice(&tool_context);
+    // Python turns `auto` into `none` only when `tools` is empty: with
+    // built-in tools alone it stays `auto`, though the model is shown none.
+    let tool_choice_echo = match tool_context.tool_choice {
+        _ if other_tool_choice.is_some() => other_tool_choice.unwrap(),
+        ChatToolChoice::None if requested_auto && !tools.is_empty() => {
+            ResponseToolChoice::Value(ToolChoiceValue::Auto)
+        }
+        _ => echo_tool_choice(&tool_context),
+    };
 
     let reasoning_effort = reasoning.as_ref().and_then(|reasoning| reasoning.effort);
 
@@ -310,6 +342,7 @@ pub(crate) fn prepare_responses_request(
         tool_choice: tool_choice_echo,
         parallel_tool_calls: parallel_tool_calls.unwrap_or(true),
         previous_response_id,
+        background: background.unwrap_or(false),
         reasoning,
         service_tier: service_tier.unwrap_or_default(),
         top_logprobs,
@@ -323,6 +356,8 @@ pub(crate) fn prepare_responses_request(
         include_reasoning,
         output_text_top_logprobs: output_text_logprobs.then_some(top_logprobs as usize),
         tool_names,
+        raw_messages_skip_special_tokens: enable_response_messages
+            .then(|| skip_special_tokens.unwrap_or(true)),
         chat_request,
     })
 }
@@ -363,9 +398,15 @@ fn normalize_tool_choice<'a>(
     };
     Ok(Some(match tool_choice {
         ResponseToolChoice::Value(ToolChoiceValue::None) => ChatToolChoice::None,
-        ResponseToolChoice::Value(ToolChoiceValue::Auto) => ChatToolChoice::Auto,
+        // Python passes unrecognized `type` choices through as non-named.
+        ResponseToolChoice::Value(ToolChoiceValue::Auto) | ResponseToolChoice::Other(_) => {
+            ChatToolChoice::Auto
+        }
         ResponseToolChoice::Value(ToolChoiceValue::Required) => ChatToolChoice::Required,
-        ResponseToolChoice::Object(ResponseToolChoiceObject::Function(FunctionChoice { name })) => {
+        ResponseToolChoice::Object(
+            ResponseToolChoiceObject::Function(FunctionChoice { name })
+            | ResponseToolChoiceObject::Custom(FunctionChoice { name }),
+        ) => {
             if tools_empty {
                 bail_invalid_request!(
                     param = "tool_choice",
@@ -440,6 +481,7 @@ struct ConvertedInput {
 /// them.
 fn convert_input(
     instructions: &Option<String>,
+    previous: Option<&PreviousResponse>,
     input: ResponsesInput,
     tool_names: &mut ResponsesToolNames,
     declared: &[ChatTool],
@@ -451,6 +493,31 @@ fn convert_input(
         let mut instructions = ChatContent::Text(instructions.clone());
         strip_system_billing_headers(&mut instructions);
         messages.push(ChatMessage::system(instructions));
+    }
+    // Like Python's `construct_input_messages`: the earlier conversation
+    // without its system messages (instructions do not carry over), then the
+    // text of the previous response's messages. Its reasoning and tool calls
+    // are dropped.
+    if let Some(previous) = previous {
+        if let Some(history) = &previous.messages {
+            messages.extend(
+                history
+                    .iter()
+                    .filter(|message| !matches!(message, ChatMessage::System { .. }))
+                    .cloned(),
+            );
+        }
+        for item in &previous.output {
+            if let ResponseOutputItem::Message { content, .. } = item {
+                for part in content {
+                    if let ResponseOutputContentPart::OutputText { text, .. } = part {
+                        messages.push(ChatMessage::assistant_blocks(vec![
+                            AssistantContentBlock::Text { text: text.clone() },
+                        ]));
+                    }
+                }
+            }
+        }
     }
 
     let items = match input {
@@ -540,6 +607,22 @@ fn convert_input(
                     tools: Some(tools),
                 });
                 loaded_tools.extend(output.tools);
+            }
+            ResponseInputItem::CustomToolCall(call) => {
+                // Like Python, the call goes to the model as a shim function
+                // call carrying the free-form input.
+                assistant.push_block(AssistantContentBlock::ToolCall(AssistantToolCall {
+                    id: call.call_id,
+                    name: call.name,
+                    arguments: encode_input(call.input.as_deref().unwrap_or_default()),
+                }));
+            }
+            ResponseInputItem::CustomToolCallOutput(output) => {
+                assistant.flush(&mut messages);
+                messages.push(ChatMessage::tool_response(
+                    output.output.into_text_content()?,
+                    output.call_id,
+                ));
             }
             ResponseInputItem::Reasoning(reasoning) => {
                 if reasoning.encrypted_content.is_some() {
@@ -890,6 +973,7 @@ pub(crate) fn build_response(
         tool_choice,
         parallel_tool_calls,
         previous_response_id,
+        background,
         reasoning,
         service_tier,
         top_logprobs,
@@ -906,7 +990,7 @@ pub(crate) fn build_response(
         created_at,
         status: ResponseItemStatus::InProgress,
         error: None,
-        background: false,
+        background,
         incomplete_details: None,
         instructions,
         max_output_tokens: sampling.max_tokens,
@@ -930,6 +1014,8 @@ pub(crate) fn build_response(
         presence_penalty: sampling.presence_penalty,
         frequency_penalty: sampling.frequency_penalty,
         kv_transfer_params: None,
+        input_messages: None,
+        output_messages: None,
         ec_transfer_params: None,
     }
 }
@@ -1018,7 +1104,7 @@ mod tests {
             lora_request: None,
         };
 
-        let prepared = prepare_responses_request(request, &served, Default::default())
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
@@ -1034,7 +1120,7 @@ mod tests {
                 name: "crm__get_contact".to_string(),
             }))
         );
-        let ChatMessage::Assistant { content } = &prepared.chat_request.messages[1] else {
+        let ChatMessage::Assistant { content, .. } = &prepared.chat_request.messages[1] else {
             panic!("assistant turn: {:?}", prepared.chat_request.messages);
         };
         assert!(
@@ -1073,7 +1159,7 @@ mod tests {
             lora_request: None,
         };
 
-        let prepared = prepare_responses_request(request, &served, Default::default())
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
             .expect("prepare request");
 
         let tool_context = &prepared.chat_request.tool_context;
@@ -1090,6 +1176,103 @@ mod tests {
             }
         );
         expect![[r#"{"type":"allowed_tools","mode":"required","tools":[{"type":"function","name":"crm__get_contact"}]}"#]].assert_eq(&serde_json::to_string(&prepared.meta.tool_choice).unwrap());
+    }
+
+    /// Built-in tools (Codex declares `web_search` in every request) are
+    /// accepted and echoed, and the model is shown the function tools alone.
+    #[test]
+    fn built_in_tools_are_echoed_and_not_shown_to_the_model() {
+        let tools = json!([
+            {"type": "function", "name": "lookup", "parameters": {"type": "object"}},
+            {"type": "web_search", "search_context_size": "low"},
+            {"type": "mcp", "server_label": "deepwiki", "server_url": "https://example.com"},
+            {"type": "web_search_preview_2025_03_11"},
+        ]);
+        let request: ResponsesRequest =
+            serde_json::from_value(json!({"input": "hi", "tools": tools.clone()}))
+                .expect("deserialize request");
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+
+        let prepared = prepare_responses_request(request, &served, Default::default(), false, None)
+            .expect("prepare request");
+
+        let names = prepared.chat_request.tool_context.initial_tools().iter().map(|t| &t.name);
+        assert_eq!(names.collect::<Vec<_>>(), ["lookup"]);
+        assert_eq!(serde_json::to_value(&prepared.meta.tools).unwrap(), tools);
+    }
+
+    /// Python turns `auto` into `none` only without `tools`: built-in tools
+    /// alone keep it, an explicit `none` stays `none`.
+    #[test]
+    fn the_echoed_tool_choice_is_auto_with_built_in_tools_alone() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let echoed = |tools: Value, tool_choice: Option<&str>| {
+            let mut request = json!({"input": "hi", "tools": tools});
+            if let Some(choice) = tool_choice {
+                request["tool_choice"] = json!(choice);
+            }
+            let request = serde_json::from_value(request).expect("deserialize request");
+            let prepared =
+                prepare_responses_request(request, &served, Default::default(), false, None)
+                    .expect("prepare request");
+            serde_json::to_value(prepared.meta.tool_choice).unwrap()
+        };
+        let web_search = json!([{"type": "web_search"}]);
+
+        assert_eq!(echoed(web_search.clone(), None), json!("auto"));
+        assert_eq!(echoed(web_search.clone(), Some("auto")), json!("auto"));
+        assert_eq!(echoed(web_search, Some("none")), json!("none"));
+        assert_eq!(echoed(json!([]), None), json!("none"));
+    }
+
+    /// With no function tool the model can call, a tool choice that requires
+    /// a call can never be satisfied, as in Python's `require_function_tools`.
+    #[test]
+    fn a_required_call_needs_a_function_tool_besides_the_built_in_ones() {
+        let served = LoraModelResolution {
+            model_names: ServedModelNames::new(vec!["test-model".to_string()]),
+            lora_request: None,
+        };
+        let prepare = |tools: Value, tool_choice: Value| {
+            let request = serde_json::from_value(
+                json!({"input": "hi", "tools": tools, "tool_choice": tool_choice}),
+            )
+            .expect("deserialize request");
+            prepare_responses_request(request, &served, Default::default(), false, None)
+        };
+        let web_search = json!([{"type": "web_search"}]);
+
+        let Err(required) = prepare(web_search.clone(), json!("required")) else {
+            panic!("required without a function tool");
+        };
+        let Err(named) = prepare(web_search, json!({"type": "function", "name": "lookup"})) else {
+            panic!("named function without a function tool");
+        };
+        expect![[r#"
+            (
+                InvalidRequest {
+                    message: "tool_choice requires at least one available tool",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+                InvalidRequest {
+                    message: "Tool choice 'function' not found in 'tools' parameter.",
+                    param: Some(
+                        "tool_choice",
+                    ),
+                },
+            )
+        "#]]
+        .assert_debug_eq(&(required, named));
+        let with_function = json!([{"type": "web_search"}, {"type": "function", "name": "lookup"}]);
+        assert!(prepare(with_function, json!("required")).is_ok());
     }
 
     #[test]
@@ -1109,7 +1292,9 @@ mod tests {
             lora_request: None,
         };
 
-        let Err(error) = prepare_responses_request(request, &served, Default::default()) else {
+        let Err(error) =
+            prepare_responses_request(request, &served, Default::default(), false, None)
+        else {
             panic!("mcp tools are not supported");
         };
         expect![[r#"
@@ -1148,7 +1333,7 @@ mod tests {
                 request["tool_choice"] = tool_choice;
             }
             let request = serde_json::from_value(request).expect("deserialize request");
-            prepare_responses_request(request, &served, Default::default())
+            prepare_responses_request(request, &served, Default::default(), false, None)
                 .expect("prepare request")
         };
 
@@ -1238,7 +1423,7 @@ mod tests {
         ]))
         .expect("deserialize Responses input");
 
-        let messages = convert_input(&None, input, &mut ResponsesToolNames::default(), &[])
+        let messages = convert_input(&None, None, input, &mut ResponsesToolNames::default(), &[])
             .expect("convert Responses input")
             .messages;
         assert_eq!(
@@ -1270,7 +1455,7 @@ mod tests {
 
     fn convert_messages(input: Value) -> Result<Vec<ChatMessage>, ApiError> {
         let input = serde_json::from_value(input).expect("deserialize Responses input");
-        convert_input(&None, input, &mut ResponsesToolNames::default(), &[])
+        convert_input(&None, None, input, &mut ResponsesToolNames::default(), &[])
             .map(|converted| converted.messages)
     }
 
@@ -1372,7 +1557,7 @@ mod tests {
             lora_request: None,
         };
         let request = serde_json::from_value(request).expect("deserialize request");
-        prepare_responses_request(request, &served, Default::default())
+        prepare_responses_request(request, &served, Default::default(), false, None)
     }
 
     fn tool_search_tool() -> Value {
@@ -1447,6 +1632,7 @@ mod tests {
                             },
                         ),
                     ],
+                    task: None,
                 },
                 ToolResponse {
                     content: Parts(
@@ -1475,6 +1661,7 @@ mod tests {
                                 defer_loading: Some(
                                     true,
                                 ),
+                                definition: None,
                             },
                             Tool {
                                 name: "github__open_pr",
@@ -1484,6 +1671,7 @@ mod tests {
                                 },
                                 strict: None,
                                 defer_loading: None,
+                                definition: None,
                             },
                         ],
                     ),
@@ -1515,7 +1703,7 @@ mod tests {
         .unwrap();
 
         let messages = &prepared.chat_request.messages;
-        let ChatMessage::Assistant { content } = &messages[1] else {
+        let ChatMessage::Assistant { content, .. } = &messages[1] else {
             panic!("assistant turn: {messages:?}");
         };
         let calls = content.tool_calls().map(|call| call.id.as_str()).collect_vec();
@@ -1697,5 +1885,45 @@ mod tests {
                 image(Some(llm_multimodal::ImageDetail::High))
             ])
         );
+    }
+
+    #[test]
+    fn previous_response_history_precedes_input_without_system_or_reasoning() {
+        let previous = PreviousResponse {
+            messages: Some(std::sync::Arc::new(vec![
+                ChatMessage::system("old instructions"),
+                ChatMessage::user("first"),
+            ])),
+            output: vec![ResponseOutputItem::Message {
+                id: "m".to_string(),
+                role: crate::routes::openai::responses::types::AssistantRole,
+                status: ResponseItemStatus::Completed,
+                content: vec![ResponseOutputContentPart::OutputText {
+                    text: "answer".to_string(),
+                    annotations: vec![],
+                    logprobs: vec![],
+                }],
+            }],
+        };
+        let messages = convert_input(
+            &Some("new instructions".to_string()),
+            Some(&previous),
+            ResponsesInput::Text("second".to_string()),
+            &mut ResponsesToolNames::default(),
+            &[],
+        )
+        .unwrap()
+        .messages;
+        let roles: Vec<String> = messages
+            .iter()
+            .map(|message| match message {
+                ChatMessage::System { .. } => "system".to_string(),
+                ChatMessage::User { .. } => "user".to_string(),
+                ChatMessage::Assistant { .. } => "assistant".to_string(),
+                _ => "other".to_string(),
+            })
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant", "user"]);
+        assert_eq!(messages[0], ChatMessage::system("new instructions"));
     }
 }

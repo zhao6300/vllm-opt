@@ -78,6 +78,7 @@ fn tools() -> Vec<Tool> {
             }),
             strict: Some(true),
             defer_loading: None,
+            definition: None,
         },
         Tool {
             name: "get_time".to_string(),
@@ -88,6 +89,7 @@ fn tools() -> Vec<Tool> {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ]
 }
@@ -583,6 +585,7 @@ fn parameterless_tool_takes_no_arguments() {
         parameters,
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let required = |parameters| {
         grammar_with(
