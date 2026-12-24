@@ -29,6 +29,7 @@ from vllm.model_executor.layers.fused_moe.flashinfer_moe_ep import (
     apply_topk_in_fc1,
     flashinfer_moe_ep_unsupported_reasons,
     is_sm107_device,
+    is_sm120_moe_ep_device,
     sm90_weight_format,
     supports_current_device,
     validate_flashinfer_moe_ep_layer,
@@ -189,9 +190,9 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
 
         The oracle supplies the weights in the backend's input format.
         Per-expert global scales arrive through the quant config and become
-        epilogue alphas. On SM107 the checkpoint's activation input scales also
-        set the activation and FC1-output quantization of NVFP4 experts
-        (`sm107_nvfp4_epilogue`); MXFP4 experts have no such scales.
+        epilogue alphas. On SM107 and SM120 the checkpoint's activation input
+        scales also set the activation and FC1-output quantization of NVFP4
+        experts (`static_nvfp4_epilogue`); MXFP4 experts have no such scales.
         """
         validate_flashinfer_moe_ep_layer(layer)  # type: ignore[arg-type]
         sm90_format = sm90_weight_format(self.quant_config)
@@ -207,21 +208,29 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             if self.quant_config.use_fp8_w8a8 and self.quant_config.is_block_quantized
             else cast(FlashInferMoeEpWeightFormat, self.quant_config.weight_quant_dtype)
         )
+        if is_sm120_moe_ep_device() and layer.apply_router_weight_on_input:
+            # The SM120 kernels weight the expert output at the combine.
+            raise ValueError(
+                f"{self.moe_config.moe_backend} on SM120 does not support "
+                "apply_router_weight_on_input"
+            )
         epilogue = epilogue_from_quant_config(self.quant_config)
-        if is_sm107_device():
-            # Every rank refuses a reload here, before any collective.
-            if getattr(layer, "_experts_sm107_loaded", False):
+        static_nvfp4 = weight_format == "nvfp4" and is_sm120_moe_ep_device()
+        if is_sm107_device() or static_nvfp4:
+            # The epilogue scales the alphas in place, so every rank refuses a
+            # reload here, before any collective.
+            if getattr(layer, "_experts_epilogue_loaded", False):
                 raise NotImplementedError(
                     "reloading weights is not supported with "
-                    f"{self.moe_config.moe_backend} on SM107"
+                    f"{self.moe_config.moe_backend} on this GPU"
                 )
             if weight_format == "nvfp4":
-                epilogue = sm107_nvfp4_epilogue(
+                epilogue = static_nvfp4_epilogue(
                     epilogue,
                     getattr(layer, "w13_input_scale", None),
                     getattr(layer, "w2_input_scale", None),
                 )
-            layer._experts_sm107_loaded = True
+            layer._experts_epilogue_loaded = True
         # Alias kernel buffers so supported EPLB paths permute the live weights.
         # Block-FP8 layers may name their scales weight_scale_inv.
         scale = (
@@ -280,8 +289,8 @@ def epilogue_from_quant_config(
 
     The weight global scales (`g1_alphas`/`g2_alphas`) become the fc1/fc2
     alphas. Activations are quantized dynamically inside the megakernel, so on
-    SM100/SM103 the checkpoint's input scales drop out; SM107 uses them
-    (`sm107_nvfp4_epilogue`). MXFP4 checkpoints carry no global scales
+    SM100/SM103 the checkpoint's input scales drop out; SM107 and SM120 use
+    them (`static_nvfp4_epilogue`). MXFP4 checkpoints carry no global scales
     and keep the default epilogue. The alphas alias the layer's parameters, so
     EPLB permutations reach the kernel.
     """
@@ -299,13 +308,13 @@ def epilogue_from_quant_config(
     )
 
 
-def sm107_nvfp4_epilogue(
+def static_nvfp4_epilogue(
     epilogue: FlashInferMoeEpEpilogue,
     w13_input_scale: torch.Tensor | None,
     w2_input_scale: torch.Tensor | None,
 ) -> FlashInferMoeEpEpilogue:
-    """NVFP4 epilogue of the SM107 megakernel from the checkpoint's activation
-    scales.
+    """NVFP4 epilogue of the SM107 and SM120 megakernels, which quantize
+    activations with static scales, from the checkpoint's activation scales.
 
     With unit norm constants small activations can underflow the E4M3 block scales.
     Tokens are quantized on their source rank, so the activation grid is the
@@ -315,7 +324,7 @@ def sm107_nvfp4_epilogue(
     """
     if w13_input_scale is None or w2_input_scale is None:
         raise ValueError(
-            "the SM107 megakernel needs the checkpoint's NVFP4 activation input scales"
+            "the NVFP4 megakernel needs the checkpoint's NVFP4 activation input scales"
         )
     assert epilogue.fc1_alpha is not None and epilogue.fc2_alpha is not None
     amax = torch.stack((w13_input_scale.amax(), w2_input_scale.amax())).float()
@@ -331,7 +340,7 @@ def sm107_nvfp4_epilogue(
     w13_amax, w2_amax = amax.tolist()
     if not (0.0 < w13_amax < math.inf and 0.0 < w2_amax < math.inf):
         raise ValueError(
-            "the SM107 megakernel needs finite NVFP4 activation input scales with "
+            "the NVFP4 megakernel needs finite NVFP4 activation input scales with "
             f"a positive maximum per MoE layer over the EP group; got {w13_amax} "
             f"(w13) and {w2_amax} (w2); inf means a non-finite entry on some rank"
         )

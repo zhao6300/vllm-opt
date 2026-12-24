@@ -35,8 +35,18 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     """SM120 FlashInfer sparse-MLA implementation."""
 
     is_sparse = True
+    # DCP partials: the kernel's base-2 LSE, with output 0 and LSE -inf for a
+    # row without valid entries (the merge identity). The backend gates DCP
+    # behind VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP.
+    can_return_lse_for_decode = True
+    supports_dcp = True
+    lse_base_on_e = False
     # Opt in only when the model's sparse indices enforce the window.
     supports_indexed_sliding_window = False
+    # No masked-MHA prefill kernel; the sparse MLA layer reads this whenever a
+    # top-k mask workspace exists, and the generic impl only sets it in
+    # `__init__`, which this subclass does not inherit.
+    masked_mha_available = False
 
     def get_fp8_ds_mla_row_bytes(self) -> int:
         if self.kv_lora_rank == 512 and self.qk_rope_head_dim == 0:
@@ -126,6 +136,11 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if isinstance(q, tuple):
             q = torch.cat(q, dim=-1)
+
+        if self.dcp_world_size > 1:
+            # The shared path keeps this rank's top-k entries and runs
+            # `_forward_mqa_kernel` on the DCP-gathered heads.
+            return super().forward_mqa(q, kv_c_and_k_pe_cache, attn_metadata, layer)
 
         num_actual_toks = q.shape[0]
 
@@ -222,16 +237,49 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             None,
         )
 
+    def _forward_mqa_kernel(
+        self,
+        q: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+        kv_cache: torch.Tensor,
+        topk_indices: torch.Tensor,
+        valid_counts: torch.Tensor,
+        *,
+        layer: AttentionLayer,
+        block_size: int,
+        is_decode: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """DCP partials of `q` [T, H, 576] over this rank's leading
+        `valid_counts` physical rows of `topk_indices`."""
+        if isinstance(q, tuple):
+            q = torch.cat(q, dim=-1)
+        kv_rows, _ = flat_kv_row_view(kv_cache, block_size)
+        lse = (
+            q.new_empty((q.shape[0], q.shape[1]), dtype=torch.float32)
+            if self.need_to_return_lse_for_decode
+            else None
+        )
+        out = self._run_mqa_kernel(
+            q,
+            kv_rows.view(-1, 64, kv_rows.shape[-1]),
+            topk_indices,
+            topk_lens=valid_counts,
+            lse=lse,
+        )
+        return out, lse
+
     def _run_mqa_kernel(
         self,
         q: torch.Tensor,
         kv_cache: torch.Tensor,
         topk_indices_physical: torch.Tensor,
+        topk_lens: torch.Tensor | None = None,
+        lse: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        num_actual_toks = q.shape[0]
+        """Sparse MLA of `q` [T, H, D]; with `lse` [T, H], also its base-2 LSE."""
+        num_actual_toks, num_heads = q.shape[:2]
 
         output = q.new_empty(
-            (num_actual_toks, self.num_heads, self.kv_lora_rank),
+            (num_actual_toks, num_heads, self.kv_lora_rank),
             dtype=q.dtype,
         )
 
@@ -243,7 +291,8 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
         )
 
         sparse_capacity = topk_indices_physical.shape[1]
-        out = flashinfer_trtllm_batch_decode_with_kv_cache_mla(
+        lse_kwargs = {} if lse is None else {"lse": lse, "return_lse": True}
+        flashinfer_trtllm_batch_decode_with_kv_cache_mla(
             query=q.unsqueeze(1),
             kv_cache=kv_cache.view(torch.uint8).unsqueeze(1),
             workspace_buffer=self._workspace_buffer,
@@ -251,12 +300,14 @@ class FlashInferMLASparseSM120Impl(SparseMLACommonImpl[FlashInferMLASparseMetada
             kv_lora_rank=self.kv_lora_rank,
             qk_rope_head_dim=self.qk_rope_head_dim,
             block_tables=topk_indices_physical.unsqueeze(1),
-            seq_lens=None,
+            # Per-token active lengths; None bounds each row by its -1 entries.
+            seq_lens=topk_lens,
             max_seq_len=sparse_capacity,
             out=output.unsqueeze(1),
             bmm1_scale=self.scale,
             bmm2_scale=1.0,
             sparse_mla_top_k=sparse_capacity,
             kv_scale_format=self.kv_scale_format,
+            **lse_kwargs,
         )
-        return out.squeeze(1)
+        return output

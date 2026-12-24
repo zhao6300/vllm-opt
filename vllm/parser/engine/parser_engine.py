@@ -305,7 +305,7 @@ class ParserEngine(Parser):
         return
 
     def finish_streaming(self) -> DeltaMessage | None:
-        events = self._engine.finish()
+        events = self._engine.finish(drop_partial=not self._reasoning_ended)
         if events or self._deferred_content:
             return self._events_to_delta(events, finished=True)
         return None
@@ -641,7 +641,7 @@ class ParserEngine(Parser):
     ) -> tuple[str | None, str | None]:
         self._reset()
         events = self._feed(model_output, [])
-        events.extend(self._engine.finish())
+        events.extend(self._engine.finish(drop_partial=False))
 
         reasoning_parts: list[str] = []
         content_parts: list[str] = []

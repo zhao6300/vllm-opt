@@ -147,6 +147,7 @@ mod tests {
             parameters,
             strict,
             defer_loading: None,
+            definition: None,
         }
     }
 

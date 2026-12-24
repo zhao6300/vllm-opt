@@ -305,6 +305,7 @@ fn to_chat_tools(tools: &[FixtureTool]) -> Vec<ChatTool> {
             parameters: tool.function.parameters.clone(),
             strict: tool.function.strict,
             defer_loading: None,
+            definition: None,
         })
         .collect()
 }
@@ -322,6 +323,7 @@ pub(crate) fn tool(
         parameters,
         strict: None,
         defer_loading: defer_loading.then_some(true),
+        definition: None,
     }
 }
 

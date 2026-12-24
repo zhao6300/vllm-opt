@@ -291,13 +291,28 @@ pub struct OperatorText {
 ///
 /// Original Python API reference:
 /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/entrypoints/chat_utils.py#L309-L333>
+///
+/// `task` and `response_format` are message fields some chat formats define
+/// (DeepSeek V4.1); other renderers ignore them.
+// TODO: hand them to Jinja chat templates, which Python passes every message
+// field to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "snake_case")]
 pub enum ChatMessage {
     /// System message content.
-    System { content: ChatContent },
+    System {
+        content: ChatContent,
+        /// The JSON schema the reply must follow, stated in this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
+    },
     /// Developer message content.
-    Developer { content: ChatContent },
+    Developer {
+        content: ChatContent,
+        /// The JSON schema the reply must follow, stated in this message.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
+    },
     /// Tools the client declares from this position on, with the operator
     /// text that came in the same message, if any. A renderer whose format
     /// can declare tools mid-conversation writes them here; any other lists
@@ -307,11 +322,27 @@ pub enum ChatMessage {
         tools: Vec<ChatTool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<OperatorText>,
+        /// The JSON schema the reply must follow, stated in the operator
+        /// message that declared the tools.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        response_format: Option<Value>,
     },
     /// User message content.
-    User { content: ChatContent },
+    User {
+        content: ChatContent,
+        /// A task the model performs after this turn instead of replying,
+        /// such as classifying it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
     /// Assistant history content assembled from structured assistant blocks.
-    Assistant { content: Vec<AssistantContentBlock> },
+    Assistant {
+        content: Vec<AssistantContentBlock>,
+        /// A task the model performs after this turn, such as titling the
+        /// conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task: Option<String>,
+    },
     /// Tool response content associated with one prior assistant tool call.
     ToolResponse {
         content: ChatContent,
@@ -352,6 +383,7 @@ impl ChatMessage {
     pub fn system(content: impl Into<ChatContent>) -> Self {
         Self::System {
             content: content.into(),
+            response_format: None,
         }
     }
 
@@ -359,12 +391,17 @@ impl ChatMessage {
     pub fn developer(content: impl Into<ChatContent>) -> Self {
         Self::Developer {
             content: content.into(),
+            response_format: None,
         }
     }
 
     /// Construct one message that only declares `tools`.
     pub fn tool_declaration(tools: Vec<ChatTool>) -> Self {
-        Self::ToolDeclaration { tools, text: None }
+        Self::ToolDeclaration {
+            tools,
+            text: None,
+            response_format: None,
+        }
     }
 
     /// Construct one message that declares `tools`, from an operator message
@@ -377,7 +414,29 @@ impl ChatMessage {
     ) -> Self {
         let content = content.into();
         let text = (!content.is_empty()).then_some(OperatorText { role, content });
-        Self::ToolDeclaration { tools, text }
+        Self::ToolDeclaration {
+            tools,
+            text,
+            response_format: None,
+        }
+    }
+
+    /// Set the reply schema an operator message (system, developer, or tool
+    /// declaration) states. Any other message has none and stays unchanged.
+    pub fn with_response_format(mut self, schema: Option<Value>) -> Self {
+        if let Self::System {
+            response_format, ..
+        }
+        | Self::Developer {
+            response_format, ..
+        }
+        | Self::ToolDeclaration {
+            response_format, ..
+        } = &mut self
+        {
+            *response_format = schema;
+        }
+        self
     }
 
     /// Return message-scoped tool declarations carried by this message.
@@ -399,9 +458,13 @@ impl ChatMessage {
     /// other message is itself.
     pub fn without_declared_tools(&self) -> Option<Cow<'_, Self>> {
         match self {
-            Self::ToolDeclaration { text, .. } => {
-                text.clone().map(|text| Cow::Owned(Self::from(text)))
-            }
+            Self::ToolDeclaration {
+                text,
+                response_format,
+                ..
+            } => text.clone().map(|text| {
+                Cow::Owned(Self::from(text).with_response_format(response_format.clone()))
+            }),
             message => Some(Cow::Borrowed(message)),
         }
     }
@@ -410,6 +473,7 @@ impl ChatMessage {
     pub fn user(content: impl Into<ChatContent>) -> Self {
         Self::User {
             content: content.into(),
+            task: None,
         }
     }
 
@@ -420,13 +484,17 @@ impl ChatMessage {
                 text: text.into(),
                 phase: None,
             }],
+            task: None,
         }
     }
 
     /// Construct one chat message with assistant role and structured content
     /// blocks.
     pub fn assistant_blocks(content: Vec<AssistantContentBlock>) -> Self {
-        Self::Assistant { content }
+        Self::Assistant {
+            content,
+            task: None,
+        }
     }
 
     /// Construct one tool-role message.
@@ -476,7 +544,7 @@ impl ChatMessage {
     /// Concatenate the visible text carried by this message.
     pub fn text_content(&self) -> Result<String> {
         match self {
-            Self::Assistant { content } => Ok(content.text()),
+            Self::Assistant { content, .. } => Ok(content.text()),
             _ => self
                 .content()
                 .map_or_else(|| Ok(String::new()), ChatContent::try_flatten_to_text),
@@ -486,7 +554,7 @@ impl ChatMessage {
     /// Concatenate assistant reasoning text when present.
     pub fn reasoning_content(&self) -> Option<String> {
         match self {
-            Self::Assistant { content } => content.reasoning(),
+            Self::Assistant { content, .. } => content.reasoning(),
             Self::System { .. }
             | Self::Developer { .. }
             | Self::ToolDeclaration { .. }
@@ -500,13 +568,13 @@ impl ChatMessage {
     /// instead, and a tool declaration has content only with text.
     pub fn content(&self) -> Option<&ChatContent> {
         match self {
-            Self::System { content }
-            | Self::Developer { content }
+            Self::System { content, .. }
+            | Self::Developer { content, .. }
             | Self::ToolDeclaration {
                 text: Some(OperatorText { content, .. }),
                 ..
             }
-            | Self::User { content }
+            | Self::User { content, .. }
             | Self::ToolResponse { content, .. }
             | Self::Custom { content, .. } => Some(content),
             Self::Assistant { .. } | Self::ToolDeclaration { text: None, .. } => None,
@@ -538,6 +606,7 @@ impl From<AssistantMessage> for ChatMessage {
     fn from(value: AssistantMessage) -> Self {
         Self::Assistant {
             content: value.content,
+            task: None,
         }
     }
 }
@@ -1197,10 +1266,12 @@ mod tests {
                 }),
                 strict: Some(true),
                 defer_loading: None,
+                definition: None,
             }],
             OperatorRole::Developer,
             "hello",
-        );
+        )
+        .with_response_format(Some(json!({"type": "object"})));
 
         let value = to_value(&message).unwrap();
         let decoded: ChatMessage = serde_json::from_value(value).unwrap();
@@ -1214,6 +1285,7 @@ mod tests {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }
     }
 

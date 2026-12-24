@@ -756,7 +756,11 @@ def _cadenced_dp_engine_core(
     core.step_counter = 0
     core.pending_pause = False
     core.ignore_start_dp_wave = False
-    core.scheduler = MagicMock(**{"collect_dp_state.return_value": None})
+    core.scheduler = MagicMock(
+        **{"collect_dp_state.return_value": None},
+        cost_fit=None,
+        prefill_cost_model=None,
+    )
     synced: list[int] = []
 
     def scripted_sync(dp_group, has_unfinished, pending_pause, scheduler_state=None):
@@ -799,8 +803,9 @@ def test_dp_sync_interval_idle_pause_consensus_on_first_step(monkeypatch):
 
 
 def test_scheduler_dp_state_syncs_every_step(monkeypatch):
-    """A scheduler that provides DP state forces the all-reduce every step and
-    receives the synced DP state back each time."""
+    """A scheduler that provides DP state forces the all-reduce every step,
+    receives the synced DP state back each time, and the separate prefill cap
+    all-reduce is skipped (the hold carries the cap on its rows)."""
     core, _ = _cadenced_dp_engine_core(monkeypatch, [], dp_sync_interval=32)
     core.scheduler.collect_dp_state.return_value = [1.0, 2.0, 3.0]
     states = [[4.0] * 3, [1.0, 2.0, 3.0]]
@@ -812,6 +817,8 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
         return results.pop(0), False, states
 
     monkeypatch.setattr(ParallelConfig, "sync_dp_state", staticmethod(scripted_sync))
+    align = MagicMock()
+    monkeypatch.setattr(DPEngineCoreProc, "_align_prefill_cap_over_dp", align)
     for expected in (True, True, False):
         assert DPEngineCoreProc._has_global_unfinished_reqs(core, True) is expected
     assert core.scheduler.update_dp_state.call_args_list == [
@@ -819,6 +826,7 @@ def test_scheduler_dp_state_syncs_every_step(monkeypatch):
         call(states, all_idle=False),
         call(states, all_idle=True),
     ]
+    align.assert_not_called()
 
 
 @pytest.mark.parametrize(

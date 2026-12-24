@@ -1452,3 +1452,62 @@ def test_engram_head_collectives_survive_graph_breaks():
     if torch.accelerator.device_count() < 2:
         pytest.skip("Requires two GPUs")
     torch.multiprocessing.spawn(_engram_tp_worker, args=(2, get_open_port()), nprocs=2)
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA required")
+@pytest.mark.parametrize("capture", [False, True])
+def test_engram_early_kv_matches_inline(monkeypatch, capture):
+    """`start_kv` runs the wkv GEMM on a side stream ahead of `forward`
+    (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD); the update must equal the inline one, and
+    under a FULL graph capture the side stream must join in `forward`."""
+    num_tokens, hc_mult, dim = 6, 4, 256
+    config = SimpleNamespace(hidden_size=dim, hc_mult=hc_mult, rms_norm_eps=1e-6)
+    layout = SimpleNamespace(max_ngram_size=3, n_heads=2, head_dim=64)
+    n_hash_cols = (layout.max_ngram_size - 1) * layout.n_heads
+
+    torch.manual_seed(0)
+    hidden_states = torch.randn(
+        num_tokens, hc_mult, dim, dtype=torch.bfloat16, device="cuda"
+    )
+    rows = torch.randn(
+        num_tokens, n_hash_cols, layout.head_dim, dtype=torch.bfloat16, device="cuda"
+    )
+    hash_ids = torch.zeros(num_tokens, n_hash_cols, dtype=torch.int32, device="cuda")
+    token_mask = torch.arange(num_tokens, device="cuda") % 3 != 1
+
+    monkeypatch.setattr(Engram, "_create_embedding", lambda *args: None)
+    monkeypatch.setattr(Engram, "_init_staging", lambda *args: None)
+    monkeypatch.setattr(Engram, "embed", lambda self, hash_ids: rows)
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(world_size=1, rank_in_group=0)
+    )
+    with (
+        set_current_vllm_config(VllmConfig()),
+        set_default_torch_dtype(torch.bfloat16),
+        torch.device("cuda"),
+    ):
+        engram = Engram(config, None, layout, 0, False, "engram")
+    for param in engram.wkv.parameters():
+        param.data.copy_(_checkpoint_tensor(param).cuda())
+    engram.q_weight.data.normal_()
+    engram.k_weight.data.normal_()
+
+    expected = engram(hidden_states, hash_ids, token_mask)
+    stream, done = torch.cuda.Stream(), torch.cuda.Event()
+
+    def early() -> torch.Tensor:
+        engram.start_kv(hash_ids, stream, done)
+        return engram(hidden_states, hash_ids, token_mask)
+
+    if capture:
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            out = early()
+        graph.replay()
+        torch.cuda.synchronize()
+    else:
+        out = early()
+    assert engram._early_kv is None
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+    assert engram.wkv.gather_output

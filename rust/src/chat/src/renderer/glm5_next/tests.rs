@@ -95,6 +95,7 @@ fn tool_request(count: usize) -> ChatRequest {
         parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
         strict: Some(true),
         defer_loading: None,
+        definition: None,
     }];
     let tool_context = ResolvedToolContext::new(&messages, tools, None, true).unwrap();
     ChatRequest {
@@ -533,6 +534,7 @@ fn later_empty_developer_messages_match_existing_hf_renderer() {
         parameters: json!({"type": "object"}),
         strict: None,
         defer_loading: None,
+        definition: None,
     }];
     declaring.messages.insert(4, ChatMessage::tool_declaration(tools));
     declaring.tool_context = ResolvedToolContext::new(

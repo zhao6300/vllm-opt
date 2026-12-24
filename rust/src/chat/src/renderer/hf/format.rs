@@ -281,11 +281,11 @@ impl ContentCapabilities {
         match message {
             // Media parts were probed in a user message, where a media-only
             // template may drop the text parts beside them.
-            ChatMessage::User { content } => match self.renders_media(content) {
+            ChatMessage::User { content, .. } => match self.renders_media(content) {
                 Some(renders_media) => renders_media,
                 None => self.typed_user,
             },
-            ChatMessage::System { content }
+            ChatMessage::System { content, .. }
             | ChatMessage::ToolDeclaration {
                 text:
                     Some(OperatorText {
@@ -300,7 +300,7 @@ impl ContentCapabilities {
             }
             // Lowered to another role before this, unless the template names
             // it.
-            ChatMessage::Developer { content }
+            ChatMessage::Developer { content, .. }
             | ChatMessage::ToolDeclaration {
                 text:
                     Some(OperatorText {

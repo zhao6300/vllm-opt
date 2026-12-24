@@ -115,6 +115,7 @@ mod tests {
                 }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             Tool {
                 name: "get_current_date".to_string(),
@@ -122,6 +123,7 @@ mod tests {
                 parameters: json!({ "type": "object", "properties": {} }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
         ]
     }

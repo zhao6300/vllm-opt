@@ -41,6 +41,9 @@ tests/kernels/test_shuffle_rows.py  # explicitly --ignore'd in kernels.yaml with
 tests/lora/test_deepseekv2_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 tests/lora/test_qwen3moe_tp.py  # --ignore'd from sharded LoRA run; no dedicated *_tp job
 
+# tests/v1/ - the v1 subtree is otherwise covered by many `pytest v1/...` jobs.
+tests/v1/distributed/test_dsv41_pp2_dp4_ep4_dspark.py  # needs 8 SM120 GPUs and a local DeepSeek V4.1 checkpoint (DSV41_MODEL); skips otherwise; no Buildkite pool has that hardware
+
 # tests/platforms/
 tests/platforms/test_cpu.py  # CPU-only unit test; no job targets tests/platforms/
 

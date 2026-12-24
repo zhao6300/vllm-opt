@@ -179,6 +179,7 @@ fn tools_join_the_first_system_turn() {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         },
         ChatTool {
             name: "now".to_string(),
@@ -186,6 +187,7 @@ fn tools_join_the_first_system_turn() {
             parameters: Value::Null,
             strict: None,
             defer_loading: None,
+            definition: None,
         },
     ];
     request.tool_context = ResolvedToolContext::new(&request.messages, tools, None, true).unwrap();
@@ -219,6 +221,7 @@ fn tool_declaration_without_text_writes_no_turn() {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }]
     };
     let conversation = |declaration: Option<ChatMessage>| {
@@ -265,6 +268,7 @@ fn tool_payload(parameters: Value) -> crate::error::Result<String> {
         parameters,
         strict: Some(true),
         defer_loading: None,
+        definition: None,
     }];
     req.tool_context = ResolvedToolContext::new(&req.messages, tools, None, true).unwrap();
     let renderer = ErgoChatRenderer::new(tokenizer(), HashMap::new()).unwrap();
@@ -521,6 +525,7 @@ async fn rendered_prompt_drives_the_ergo_output_parser() {
         parameters: json!({"type": "object", "properties": {"x": {"type": "string"}}}),
         strict: None,
         defer_loading: None,
+        definition: None,
     }];
     let encode = |text: &str| tokenizer.encode(text, false).unwrap();
     let output = [

@@ -494,7 +494,7 @@ fn queued_rows_per_update(text: &str) -> Vec<usize> {
                 )],
             }],
         };
-        state.process_update(decoded, Some(&logprobs), false).unwrap();
+        state.process_update(decoded, Some(&logprobs), None).unwrap();
         queued.push(state.pending_logprobs.as_ref().unwrap().len());
     }
     queued

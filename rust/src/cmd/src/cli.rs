@@ -45,12 +45,13 @@ use vllm_managed_engine::cli::{
 use vllm_managed_engine::data_parallel::{DataParallelLbArgs, DataParallelTopology};
 use vllm_mm_cache::MmCacheConfig;
 use vllm_server::{
-    AccessLogConfig, AdmissionLimits, ApiServerOptions, ChatTemplateContentFormatOption,
-    CoordinatorMode, CorsConfig, CustomHistogramBuckets, DEFAULT_KEEP_ALIVE_TIMEOUT,
-    DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS, DEFAULT_MAX_N_SEQUENCES,
-    DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy, DefaultMmLoras, EngineCoreConfig,
-    FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath, OutputLogConfig, OutputLogging,
-    ParserSelection, ReasoningEffort, RenderConfig, RendererSelection, Server, ServerConfig,
+    AccessLogConfig, AdmissionLimits, AnthropicDisabledThinkingEffort, ApiServerOptions,
+    ChatTemplateContentFormatOption, CoordinatorMode, CorsConfig, CustomHistogramBuckets,
+    DEFAULT_KEEP_ALIVE_TIMEOUT, DEFAULT_LOG_STATS_INTERVAL, DEFAULT_MAX_COMPLETION_PROMPTS,
+    DEFAULT_MAX_N_SEQUENCES, DEFAULT_REQUEST_BODY_LIMIT_BYTES, DecisionsReadStrategy,
+    DefaultMmLoras, EngineCoreConfig, FingerprintMode, HttpListenerMode, LlmSource, LoraModulePath,
+    OutputLogConfig, OutputLogging, ParserSelection, ReasoningEffort, RenderConfig,
+    RendererSelection, Server, ServerConfig,
 };
 use vllm_text::backend::hf::{HfOverrides, ModelFileSources};
 use vllm_tracing::{LogFormatter, LogLevel};
@@ -225,9 +226,6 @@ pub struct RenderArgs {
     /// knows low, high and max.
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     reasoning_effort_map: Option<ReasoningEffortMap>,
-    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
-    #[arg(long, hide = true)]
-    anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. Only the HF
     /// chat-template renderer honors request templates; native renderers ignore
     /// them.
@@ -277,6 +275,14 @@ pub struct RenderArgs {
     /// checkpoint configuration before its processor is constructed.
     #[arg(long, value_parser = parse_json::<HashMap<String, Value>>, value_name = "JSON", default_value = "{}")]
     mm_processor_kwargs: HashMap<String, Value>,
+    /// The `reasoning_effort` used for Anthropic Messages, token counting,
+    /// and render requests with `thinking: {"type": "disabled"}` or
+    /// `thinking: {"type": "between_tools"}`. `none` turns thinking off for
+    /// models that support it; `low` suits models that always think or reject
+    /// `none`. `auto` uses `low` when the renderer rejects `none` or renders it
+    /// the same as a thinking effort, and `none` otherwise.
+    #[arg(long, default_value = "auto")]
+    anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
     /// Python's media access, fetching and decoding settings; the render
     /// server fetches media too.
     #[command(flatten)]
@@ -315,10 +321,7 @@ impl RenderArgs {
             renderer: self.renderer.clone(),
             chat_template: self.chat_template,
             default_chat_template_kwargs: self.default_chat_template_kwargs.unwrap_or_default(),
-            reasoning_effort_map: ReasoningEffortMap::lower(
-                self.reasoning_effort_map.as_ref(),
-                self.anthropic_disabled_thinking_effort.as_deref(),
-            ),
+            reasoning_effort_map: ReasoningEffortMap::lower(self.reasoning_effort_map.as_ref()),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             chat_template_content_format: self.chat_template_content_format,
@@ -331,6 +334,7 @@ impl RenderArgs {
             mm_processor_kwargs: self.mm_processor_kwargs,
             media_access: self.media.media_access(),
             media_concurrency: self.media.media_concurrency(),
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             tls,
         }
     }
@@ -555,10 +559,6 @@ pub struct SharedRuntimeArgs {
     #[arg(long, value_parser = parse_json::<ReasoningEffortMap>, value_name = "JSON")]
     #[serde(default)]
     pub reasoning_effort_map: Option<ReasoningEffortMap>,
-    /// Legacy alias for the `none` entry of `--reasoning-effort-map`; an explicit entry wins.
-    #[arg(long, hide = true)]
-    #[serde(default)]
-    pub anthropic_disabled_thinking_effort: Option<String>,
     /// Whether to trust the chat template provided in the request. If False,
     /// the server will always use the chat template specified by
     /// `--chat-template` or the ones from tokenizer. Only the HF chat-template
@@ -572,6 +572,16 @@ pub struct SharedRuntimeArgs {
     #[arg(long, default_missing_value = "true", num_args = 0..=1)]
     #[serde(default)]
     pub exclude_tools_when_tool_choice_none: bool,
+
+    /// The `reasoning_effort` used for Anthropic Messages, token counting,
+    /// and render requests with `thinking: {"type": "disabled"}` or
+    /// `thinking: {"type": "between_tools"}`. `none` turns thinking off for
+    /// models that support it; `low` suits models that always think or reject
+    /// `none`. `auto` uses `low` when the renderer rejects `none` or renders it
+    /// the same as a thinking effort, and `none` otherwise.
+    #[arg(long, default_value = "auto")]
+    #[serde(default)]
+    pub anthropic_disabled_thinking_effort: AnthropicDisabledThinkingEffort,
 
     /// The maximum number of input items allowed per prompt for each
     /// modality, as a JSON object (e.g. `{"image": 16, "video": 2}`).
@@ -886,6 +896,35 @@ pub struct SharedRuntimeArgs {
     #[serde(default)]
     pub server_dev_mode: bool,
 
+    /// Expose deployment details: the versions on `/version`,
+    /// `system_fingerprint`, `/server_info`, `vllm:cache_config_info` and the
+    /// KV connector metrics. Like Python, it is set only through
+    /// `VLLM_EXPOSE_DEPLOYMENT_INFO`, which must be an integer.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_EXPOSE_DEPLOYMENT_INFO",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub expose_deployment_info: bool,
+
+    /// Keep Responses API responses in memory for retrieval, `background`,
+    /// and `previous_response_id`. Like Python, it is set only through
+    /// `VLLM_ENABLE_RESPONSES_API_STORE`, which must be an integer.
+    #[arg(
+        long,
+        hide = true,
+        env = "VLLM_ENABLE_RESPONSES_API_STORE",
+        action = ArgAction::Set,
+        value_parser = parse_int_flag,
+        default_value = "0"
+    )]
+    #[serde(default)]
+    pub enable_responses_api_store: bool,
+
     /// Register the routes that load and unload LoRA adapters at runtime. Like
     /// Python, it is set only through `VLLM_ALLOW_RUNTIME_LORA_UPDATING`.
     #[arg(
@@ -910,19 +949,6 @@ pub struct SharedRuntimeArgs {
     )]
     #[serde(default)]
     pub enable_cohere_api: Option<Fixed<false>>,
-
-    /// Keep Responses API responses in memory for retrieval, `background`, and
-    /// `previous_response_id`. Like Python, it is set only through
-    /// `VLLM_ENABLE_RESPONSES_API_STORE`. The Rust frontend has no response
-    /// store, so only off is accepted.
-    #[arg(
-        long,
-        hide = true,
-        env = "VLLM_ENABLE_RESPONSES_API_STORE",
-        value_parser = parse_int_flag.try_map(Fixed::<false>::try_from)
-    )]
-    #[serde(default)]
-    pub enable_responses_api_store: Option<Fixed<false>>,
 
     /// Upper bound on a request's `n` (default 16384). Like Python, it is set
     /// only through `VLLM_MAX_N_SEQUENCES`.
@@ -1218,10 +1244,7 @@ impl SharedRuntimeArgs {
             chat_template: self.chat_template.clone(),
             decisions_read_strategy: self.decisions_read_strategy.map(Into::into),
             default_chat_template_kwargs: self.default_chat_template_kwargs.clone(),
-            reasoning_effort_map: ReasoningEffortMap::lower(
-                self.reasoning_effort_map.as_ref(),
-                self.anthropic_disabled_thinking_effort.as_deref(),
-            ),
+            reasoning_effort_map: ReasoningEffortMap::lower(self.reasoning_effort_map.as_ref()),
             trust_request_chat_template: self.trust_request_chat_template,
             exclude_tools_when_tool_choice_none: self.exclude_tools_when_tool_choice_none,
             limit_mm_per_prompt: self.limit_mm_per_prompt.clone(),
@@ -1296,6 +1319,9 @@ impl SharedRuntimeArgs {
                 || self.enable_scale_out.unwrap_or(self.server_dev_mode),
             skip_model_name_validation: self.skip_model_name_validation,
             server_dev_mode: self.server_dev_mode,
+            expose_deployment_info: self.expose_deployment_info,
+            enable_responses_api_store: self.enable_responses_api_store,
+            anthropic_disabled_thinking_effort: self.anthropic_disabled_thinking_effort,
             allow_runtime_lora_updating: self.allow_runtime_lora_updating,
             sse_keep_alive_interval: (self.sse_keep_alive_interval > 0)
                 .then(|| Duration::from_secs(self.sse_keep_alive_interval)),
@@ -1482,17 +1508,9 @@ impl TryFrom<HashMap<ReasoningEffort, String>> for ReasoningEffortMap {
 }
 
 impl ReasoningEffortMap {
-    /// The map, with `disabled_thinking_effort` as its `none` entry unless it
-    /// has one or is `auto`.
-    fn lower(
-        map: Option<&Self>,
-        disabled_thinking_effort: Option<&str>,
-    ) -> HashMap<ReasoningEffort, String> {
-        let mut map = map.map(|map| map.0.clone()).unwrap_or_default();
-        if let Some(effort) = disabled_thinking_effort.filter(|effort| *effort != "auto") {
-            map.entry(ReasoningEffort::None).or_insert_with(|| effort.to_owned());
-        }
-        map
+    /// The map, empty when unset.
+    fn lower(map: Option<&Self>) -> HashMap<ReasoningEffort, String> {
+        map.map(|map| map.0.clone()).unwrap_or_default()
     }
 }
 

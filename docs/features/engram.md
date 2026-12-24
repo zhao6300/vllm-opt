@@ -198,6 +198,46 @@ freed after the replicas exit, until reboot
 ([ROCm/rocm-systems#13573](https://github.com/ROCm/rocm-systems/issues/13573)).
 Any HIP VMM failure falls back to `/dev/shm` on every replica.
 
+## Sharing host tables across engines (Qwen4Exp)
+
+`dp_shared_memory` shares tables only within one engine, whose DP replicas of
+an MoE model step in lockstep. To share Qwen4Exp PLE tables between engines
+that run independently on one node, such as several TP1 engines behind a load
+balancer, give each of them the same `host_share_dir` on a tmpfs:
+
+```bash
+# Every engine of the node:
+vllm serve <qwen4exp-checkpoint> --engram-config.host_share_dir /dev/shm/vllm-ple
+```
+
+Each table becomes one file in the directory, keyed by the checkpoint and the
+table's rows. An engine holds the directory's lock from building its first PLE
+layer until all its ranks have published their tables after loading: it maps
+the tables whose file exists and fills the others. Engines that start
+meanwhile wait for the lock at model construction, then map the files and
+skip loading those tables, so a cold start of several engines loads one after
+the other. Lookups then run as with `cpu_offload`, with no collective between
+the engines. Host memory drops from one table copy per engine to one per node
+(per TP shard: engines with the same TP size share each rank's shard).
+
+- The files stay after the engines exit, so a restart maps them again instead
+  of loading. Delete the directory to free the memory.
+- The key covers the checkpoint path, `--revision`, the sizes and modification
+  times of a local checkpoint's safetensors files, and the table's shape and
+  rows. For a Hub model without a pinned `--revision`, empty the directory
+  when its weights change.
+- A writer that crashes releases the lock and leaves no published file; the
+  next engine fills the table again.
+- In containers, the engines need a shared IPC namespace (`--ipc=host`) or a
+  shared tmpfs mount, and `/dev/shm` must hold the tables.
+- Requires an engine on a single node, CUDA with UVA, `cpu_offload`, and
+  `--load-format` `auto`,
+  `safetensors` or `pt`. It replaces `dp_shared_memory` and cannot be
+  combined with `disk_offload`, `use_thp` or `peer_group_size`. Weight reload
+  is unsupported.
+- If the directory cannot hold a table, or registering it fails, the engine
+  logs a warning and keeps a private table.
+
 ## Splitting tables across engines (DeepSeek V4.1)
 
 Engines that can reach each other's GPUs, such as the prefill and decode

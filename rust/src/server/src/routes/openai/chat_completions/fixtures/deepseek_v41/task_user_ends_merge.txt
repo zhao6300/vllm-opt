@@ -1,0 +1,1 @@
+<｜begin▁of▁sentence｜><｜System｜>You are an assistant.<｜latest_reminder｜>2026-12-07,Monday<｜User｜>is this a news question?<｜User｜>What happened today?<｜System｜>Answer briefly.<｜Assistant｜></think>

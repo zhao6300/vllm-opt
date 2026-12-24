@@ -77,13 +77,12 @@ impl ToolParser for DeepSeekV32ToolParser {
 mod tests {
     use expect_test::expect;
     use serde_json::{Value, json};
-    use thiserror_ext::AsReport;
 
     use super::super::test_utils::{DsmlParserTestExt as _, collect_stream, tokenizer};
     use super::DeepSeekV32ToolParser;
+    use crate::tool::ToolParserOutput;
     use crate::tool::test_utils::{split_by_chars, test_tools};
     use crate::tool::tests::assert_tool_framing_preserves_body_whitespace_with;
-    use crate::tool::{ToolParser, ToolParserOutput};
 
     fn build_tool_call(function_name: &str, params: &[(&str, &str)]) -> String {
         let params = params
@@ -439,19 +438,25 @@ mod tests {
         );
     }
 
+    /// A stream cut inside a string value keeps the call with the arguments
+    /// written so far, as the OpenAI API returns a call cut by `max_tokens`.
     #[test]
-    fn deepseek_v32_streaming_truncated_parameter_does_not_leak_eos() {
+    fn deepseek_v32_streaming_truncated_parameter_keeps_written_arguments() {
         let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());
-        parser.parse_chunk("<｜DSML｜function_calls>\n").unwrap();
-        parser.parse_chunk("<｜DSML｜invoke name=\"get_weather\">\n").unwrap();
-        parser
-            .parse_chunk("<｜DSML｜parameter name=\"location\" string=\"true\">Tokyo")
-            .unwrap();
-        parser.parse_chunk("<｜end▁of▁sentence｜>").unwrap();
+        let output = collect_stream(
+            &mut parser,
+            &[
+                "<｜DSML｜function_calls>\n",
+                "<｜DSML｜invoke name=\"get_weather\">\n",
+                "<｜DSML｜parameter name=\"location\" string=\"true\">Tokyo",
+            ],
+        );
 
-        let error = parser.finish().unwrap_err();
-        assert!(error.to_report_string().contains("incomplete DeepSeek DSML tool call"));
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].name.as_deref(), Some("get_weather"));
+        assert_eq!(output.calls()[0].arguments, r#"{"location": "Tokyo"#);
     }
+
     #[test]
     fn deepseek_v32_streaming_drops_eos_after_complete_tool_calls() {
         let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());
@@ -491,19 +496,21 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_v32_streaming_does_not_emit_incomplete_invoke() {
+    fn deepseek_v32_streaming_cut_invoke_keeps_the_open_call() {
         let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());
-        parser.parse_chunk("<｜DSML｜function_calls>\n").unwrap();
-        parser.parse_chunk("<｜DSML｜invoke name=\"get_weather\">\n").unwrap();
-        parser
-            .parse_chunk(
+        let output = collect_stream(
+            &mut parser,
+            &[
+                "<｜DSML｜function_calls>\n",
+                "<｜DSML｜invoke name=\"get_weather\">\n",
                 "<｜DSML｜parameter name=\"location\" string=\"true\">SF</｜DSML｜parameter>\n",
-            )
-            .unwrap();
+            ],
+        );
 
-        let error = parser.finish().unwrap_err();
-        assert!(error.to_report_string().contains("incomplete DeepSeek DSML tool call"));
+        assert_eq!(output.calls().len(), 1);
+        assert_eq!(output.calls()[0].arguments, r#"{"location": "SF""#);
     }
+
     #[test]
     fn deepseek_v32_parser_state_resets_after_finish() {
         let mut parser = DeepSeekV32ToolParser::new(&test_tools(), &tokenizer());

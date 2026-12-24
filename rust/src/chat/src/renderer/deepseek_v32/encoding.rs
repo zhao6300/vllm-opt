@@ -129,12 +129,12 @@ fn render_message(
     // V3.2 has no form of a tool reference: it is written as the tool's
     // schema line.
     match message {
-        ChatMessage::System { content } => render_system_message(
+        ChatMessage::System { content, .. } => render_system_message(
             out,
             Some(&content.tool_references_as_schema_lines(tool_context)),
             &[],
         ),
-        ChatMessage::Developer { content } => render_developer_message(
+        ChatMessage::Developer { content, .. } => render_developer_message(
             out,
             &content.tool_references_as_schema_lines(tool_context),
             &[],
@@ -150,12 +150,13 @@ fn render_message(
                     role: OperatorRole::System,
                     content,
                 }),
+            ..
         } => render_system_message(
             out,
             Some(&content.tool_references_as_schema_lines(tool_context)),
             tools,
         ),
-        ChatMessage::ToolDeclaration { tools, text } => {
+        ChatMessage::ToolDeclaration { tools, text, .. } => {
             let empty = ChatContent::Text(String::new());
             let content = text.as_ref().map_or(&empty, |text| &text.content);
             render_developer_message(
@@ -166,13 +167,13 @@ fn render_message(
                 add_generation_prompt,
             )
         }
-        ChatMessage::User { content } => render_user_message(
+        ChatMessage::User { content, .. } => render_user_message(
             out,
             &content.tool_references_as_schema_lines(tool_context),
             thinking_mode == ThinkingMode::Thinking && opens_thinking,
             add_generation_prompt,
         ),
-        ChatMessage::Assistant { content } => render_assistant_message(
+        ChatMessage::Assistant { content, .. } => render_assistant_message(
             out,
             thinking_mode == ThinkingMode::Thinking && after_last_user_turn,
             content,
@@ -308,6 +309,7 @@ fn render_tool_message(
 
     let ChatMessage::Assistant {
         content: assistant_content,
+        ..
     } = &messages[prev_assistant_idx]
     else {
         bail_invalid_messages!(

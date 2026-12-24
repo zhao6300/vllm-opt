@@ -228,7 +228,7 @@ This server can be queried in the same format as OpenAI API. For example, to lis
 curl http://localhost:8000/v1/models
 ```
 
-You can pass in the argument `--api-key` or environment variable `VLLM_API_KEY` to enable the server to check for API key in the header.
+You can pass in the argument `--api-key` or environment variable `VLLM_API_KEY` to enable the server to check for API key in the header. Clients send the key as `Authorization: Bearer <key>`, or as `x-api-key: <key>` like Anthropic clients do.
 You can pass multiple keys after `--api-key`, and the server will accept any of the keys passed, this can be useful for key rotation.
 
 ### OpenAI Completions API with vLLM

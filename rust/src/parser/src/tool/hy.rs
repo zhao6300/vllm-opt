@@ -573,6 +573,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let output = HyToolParser::new(&tools, "", HyDialect::V4)
             .parse_complete(
@@ -826,6 +827,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let cases = [
             (

@@ -75,6 +75,7 @@ async fn main() -> Result<()> {
         model_name: args.model.clone(),
         client_index: CLIENT_INDEX,
         engine_stats_enabled: true,
+        expose_deployment_info: false,
         assign_kv_event_addresses: false,
     })
     .await

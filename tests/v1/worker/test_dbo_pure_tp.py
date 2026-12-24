@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """DBO under tensor parallelism on one DP rank (with or without EP), without GPUs."""
 
+import dataclasses
 import threading
 from types import SimpleNamespace
 
@@ -64,15 +65,24 @@ def test_adjacent_rows_is_a_view_only_for_consecutive_rows():
     assert torch.equal(split, torch.cat([buf[:2], buf[3:]]))
 
 
-def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None):
+def _parallel_config(tp=4, dp=1, ep=False, dbo=True, schedule=None, sp_moe=False, pp=1):
     # An explicit backend skips the GPU count check: CI may run this on one GPU.
     return ParallelConfig(
         tensor_parallel_size=tp,
         data_parallel_size=dp,
+        pipeline_parallel_size=pp,
         enable_expert_parallel=ep,
         enable_dbo=dbo,
         dbo_schedule=schedule,
         distributed_executor_backend="mp",
+        **(
+            dict(
+                all2all_backend="allgather_reducescatter",
+                enable_sequence_parallel_moe=True,
+            )
+            if sp_moe
+            else {}
+        ),
     )
 
 
@@ -90,7 +100,10 @@ def test_default_dbo_schedule(tp, dp, ep, schedule):
     assert _parallel_config(tp, dp, ep).dbo_schedule == schedule
 
 
-@pytest.mark.parametrize("kwargs", [dict(dp=2), dict(dp=2, ep=True), dict(tp=1)])
+@pytest.mark.parametrize(
+    "kwargs",
+    [dict(dp=2), dict(dp=2, ep=True), dict(ep=True, sp_moe=True), dict(tp=1)],
+)
 def test_all_reduce_overlap_rejected_outside_single_dp_rank_tp(kwargs):
     with pytest.raises(ValueError, match="all-reduce-overlap"):
         _parallel_config(schedule="all-reduce-overlap", **kwargs)
@@ -116,6 +129,7 @@ def _config(
     mm=False,
     enc_dec=False,
     schedule=None,
+    pp=1,
 ):
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -126,7 +140,7 @@ def _config(
             hf_text_config=SimpleNamespace(enable_ihc=False),
         ),
         kernel_config=SimpleNamespace(moe_backend="auto"),
-        parallel_config=_parallel_config(tp, dp, ep, schedule=schedule),
+        parallel_config=_parallel_config(tp, dp, ep, schedule=schedule, pp=pp),
         lora_config=None,
         speculative_config=object() if spec else None,
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
@@ -143,11 +157,16 @@ def _config(
         # text-only TP+EP on one DP rank opting into all-reduce-overlap
         (dict(ep=True, schedule="all-reduce-overlap"), None),
         (dict(ep=True, spec=True, schedule="all-reduce-overlap"), None),
+        # each pipeline stage splits on its own under all-reduce-overlap
+        (dict(pp=2), None),
+        (dict(pp=2, ep=True, schedule="all-reduce-overlap"), None),
         # multimodal + EP, DP>1, or TP=1 stay rejected
         (dict(mm=True, dp=2), "multimodal"),
         (dict(mm=True, ep=True), "multimodal"),
         (dict(mm=True, ep=True, schedule="all-reduce-overlap"), "multimodal"),
         (dict(mm=True, dp=2, ep=True), "multimodal"),
+        (dict(pp=2, dp=2), "pipeline parallelism"),
+        (dict(pp=2, ep=True), "pipeline parallelism"),
         (dict(mm=True, tp=1), "multimodal"),
         # encoder-decoder models stay out under pure TP too
         (dict(enc_dec=True), "multimodal"),
@@ -232,8 +251,8 @@ def _parallel(threshold_prefill=8192, threshold_decode=32768):
         (16384, True, True, True, CUDAGraphMode.NONE, 1),
         # the caller did not allow a split
         (16384, False, False, True, CUDAGraphMode.NONE, 1),
-        # decode at/above threshold with FULL graph candidate: split eagerly
-        (32768, True, True, False, CUDAGraphMode.NONE, 2),
+        # decode at/above threshold with a FULL graph: its microbatched twin
+        (32768, True, True, False, CUDAGraphMode.FULL, 2),
         # decode below threshold with FULL graph candidate: keep FULL graph
         (16384, True, True, False, CUDAGraphMode.FULL, 1),
     ],
@@ -254,7 +273,11 @@ def test_single_dp_rank_splits_on_its_own(
             num_reqs=num_tokens,
             uniform_token_count=1,
         )
-        cg_manager = SimpleNamespace(dispatch=lambda *args, **kwargs: full_desc)
+        cg_manager = SimpleNamespace(
+            dispatch=lambda *args, num_ubatches=1, **kwargs: dataclasses.replace(
+                full_desc, num_ubatches=num_ubatches
+            )
+        )
     desc, sync = dispatch_cg_and_sync_dp(
         cg_manager,  # type: ignore[arg-type]
         num_reqs=2 if need_eager else num_tokens,
@@ -272,18 +295,43 @@ def test_single_dp_rank_splits_on_its_own(
     assert desc.cg_mode == expected_mode
 
 
-@pytest.mark.parametrize(
-    ("schedule", "dp_size", "expect_twin"),
-    [
-        ("all-reduce-overlap", 1, False),
-        ("all-reduce-overlap", 2, True),
-        ("dispatch-combine-overlap", 1, True),
-        ("dispatch-combine-overlap", 2, True),
-    ],
-)
-def test_all_reduce_overlap_skips_ubatch_twin_only_on_single_dp_rank(
-    schedule, dp_size, expect_twin
-):
+def test_single_dp_rank_full_decode_stays_whole_without_a_twin():
+    full_desc = BatchExecutionDescriptor(
+        cg_mode=CUDAGraphMode.FULL,
+        num_tokens=32768,
+        num_reqs=32768,
+        uniform_token_count=1,
+    )
+
+    def dispatch(num_reqs, num_tokens, *args, num_ubatches=1, **kwargs):
+        if num_ubatches == 1:
+            return full_desc
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.NONE,
+            num_tokens=num_tokens,
+            num_reqs=num_reqs,
+            num_ubatches=num_ubatches,
+        )
+
+    desc, _ = dispatch_cg_and_sync_dp(
+        SimpleNamespace(dispatch=dispatch),  # type: ignore[arg-type]
+        num_reqs=32768,
+        num_tokens=32768,
+        uniform_token_count=1,
+        dp_size=1,
+        dp_rank=0,
+        need_eager=False,
+        parallel_config=_parallel(),
+        allow_ubatching=True,
+        uniform_decode=True,
+    )
+    assert desc == full_desc
+
+
+@pytest.mark.parametrize("schedule", ["all-reduce-overlap", "dispatch-combine-overlap"])
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_ubatch_twin_is_captured_under_every_schedule(schedule, dp_size):
+    # On one DP rank, all-reduce-overlap dispatches FULL decode batches to it.
     full_desc = BatchExecutionDescriptor(
         cg_mode=CUDAGraphMode.FULL,
         num_tokens=32,
@@ -303,10 +351,7 @@ def test_all_reduce_overlap_skips_ubatch_twin_only_on_single_dp_rank(
         )
     )
     twin = mgr._maybe_ubatch_twin(full_desc)
-    if expect_twin:
-        assert twin is not None and twin.num_ubatches == 2
-    else:
-        assert twin is None
+    assert twin is not None and twin.num_ubatches == 2
 
 
 @pytest.mark.parametrize(("num_ubatches", "expected"), [(1, 0), (2, 1)])
@@ -362,3 +407,42 @@ def test_all_reduce_uses_device_communicator_outside_a_microbatch(
     monkeypatch.setattr(parallel_state, "_TP", group if is_tp_group else None)
     x = torch.ones(2)
     assert torch.equal(group._all_reduce_out_place(x), x + 1)
+
+
+def test_failing_microbatch_stops_its_sibling(monkeypatch):
+    # A microbatch that raises must not leave its sibling parked on a hand-off
+    # (the step would hang); the sibling fails at its next hand-off instead.
+    stream = object()
+    monkeypatch.setattr(ubatching, "current_stream", lambda: stream)
+    monkeypatch.setattr(ubatching.forward_context, "_forward_context", None)
+    barrier = threading.Barrier(3)
+    ctxs = ubatching.make_ubatch_contexts(
+        num_micro_batches=2,
+        compute_stream=stream,
+        comm_stream=stream,
+        forward_contexts=[object(), object()],  # type: ignore[list-item]  # stand-ins
+        ready_barrier=barrier,
+        schedule="all-reduce-overlap",
+    )
+    errors: dict[int, BaseException] = {}
+
+    def run(ctx):
+        try:
+            with ctx:
+                if ctx.id == 1:
+                    raise ValueError("out of memory")
+                ctx.yield_()
+        except BaseException as e:  # noqa: BLE001
+            errors[ctx.id] = e
+
+    threads = [threading.Thread(target=run, args=(ctx,)) for ctx in ctxs]
+    for thread in threads:
+        thread.start()
+    barrier.wait()
+    ctxs[0].cpu_wait_event.set()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert isinstance(errors[1], ValueError)
+    assert isinstance(errors[0], RuntimeError)
+    assert not ubatching.dbo_enabled()

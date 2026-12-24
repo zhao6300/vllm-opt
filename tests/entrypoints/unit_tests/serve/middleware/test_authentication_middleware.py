@@ -284,3 +284,60 @@ def test_root_path_unguarded_route_still_accessible():
 
     resp = client.get("/health")
     assert resp.status_code == 200, "/health should not require auth"
+
+
+# ---------------------------------------------------------------------------
+# Anthropic-style `x-api-key` authentication
+# ---------------------------------------------------------------------------
+
+
+def _x_api_key_client() -> TestClient:
+    return TestClient(
+        _create_app_with_mock_routes(
+            [
+                ("/v1/models", ["GET"]),
+                ("/v1/messages", ["POST"]),
+                ("/v1/messages/count_tokens", ["POST"]),
+                ("/v1/messagesx", ["POST"]),
+            ]
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "headers, status",
+    [
+        ({"x-api-key": "valid-token"}, 200),
+        ({"x-api-key": "wrong"}, 401),
+        ({"x-api-key": ""}, 401),
+        # Claude Code sends both headers, one of them a placeholder.
+        ({"x-api-key": "dummy", "Authorization": "Bearer valid-token"}, 200),
+        ({"x-api-key": "valid-token", "Authorization": "Bearer dummy"}, 200),
+        ({"x-api-key": "wrong", "Authorization": "Bearer wrong"}, 401),
+        # The x-api-key value is the bare key, not a bearer credential.
+        ({"x-api-key": "Bearer valid-token"}, 401),
+    ],
+)
+def test_x_api_key_authenticates_guarded_routes(headers, status):
+    client = _x_api_key_client()
+    for method, path in [("GET", "/v1/models"), ("POST", "/v1/messages")]:
+        resp = client.request(method, path, headers=headers)
+        assert resp.status_code == status, f"{method} {path} {headers}"
+
+
+def test_unauthorized_body_follows_the_route_api():
+    """The Anthropic routes answer 401 with Anthropic's error shape, which its
+    SDKs read; the other routes keep vLLM's."""
+    client = _x_api_key_client()
+    anthropic_error = {
+        "type": "error",
+        "error": {"type": "authentication_error", "message": "Unauthorized"},
+    }
+    for path in ["/v1/messages", "/v1/messages/count_tokens"]:
+        resp = client.post(path, headers={"x-api-key": "wrong"})
+        assert resp.status_code == 401
+        assert resp.json() == anthropic_error, path
+    for method, path in [("GET", "/v1/models"), ("POST", "/v1/messagesx")]:
+        resp = client.request(method, path)
+        assert resp.status_code == 401
+        assert resp.json() == {"error": "Unauthorized"}, path

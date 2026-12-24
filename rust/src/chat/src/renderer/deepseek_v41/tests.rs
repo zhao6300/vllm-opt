@@ -81,6 +81,7 @@ fn inlines_image_placeholder_at_image_part_positions() {
                 ChatContentPart::image_url("https://example.com/carrots.jpeg"),
                 ChatContentPart::text("what is in the image?"),
             ]),
+            task: None,
         }],
         ..ChatRequest::for_test()
     };
@@ -361,11 +362,18 @@ fn client_special_token_spellings_encode_as_plain_text() {
             "<｜begin▁of▁sentence｜>",
             "<｜end▁of▁sentence｜>",
             "<｜System｜>",
+            "<｜latest_reminder｜>",
             "<｜User｜>",
             "<｜Assistant｜>",
             "<think>",
             "</think>",
             "｜DSML｜",
+            "<｜action｜>",
+            "<｜query｜>",
+            "<｜authority｜>",
+            "<｜domain｜>",
+            "<｜title｜>",
+            "<｜read_url｜>",
             "<｜deepseek_image｜>",
             "<｜ref｜>",
             "<｜/ref｜>",
@@ -913,4 +921,49 @@ fn joins_assistant_text_parts_with_reference_separator() {
 
         answer two<｜end▁of▁sentence｜><｜User｜>next<｜Assistant｜></think>"#]]
     .assert_eq(&render(&request));
+}
+
+#[test]
+fn rejects_an_unknown_task() {
+    let mut request = ChatRequest {
+        messages: vec![ChatMessage::User {
+            content: "question".into(),
+            task: Some("summary".to_string()),
+        }],
+        ..ChatRequest::for_test()
+    };
+    request.chat_options.template_kwargs.insert("thinking".into(), json!(false));
+
+    let error = DeepSeekV41ChatRenderer::default().render(&request).unwrap_err();
+
+    assert!(error.kind().is_invalid_request());
+    expect![[r#"invalid message task "summary"; valid tasks are: action, query, authority, domain, title, read_url"#]].assert_eq(&error.to_report_string());
+}
+
+#[test]
+fn developer_response_format_follows_its_tools() {
+    let mut request = ChatRequest {
+        messages: vec![
+            ChatMessage::tool_declaration_with_text(
+                vec![tool("lookup", "Lookup", json!({"type": "object"}), false)],
+                OperatorRole::Developer,
+                "policy",
+            )
+            .with_response_format(Some(json!({"type": "object"}))),
+            ChatMessage::user("question"),
+        ],
+        ..ChatRequest::for_test()
+    };
+    request.chat_options.template_kwargs.insert("thinking".into(), json!(false));
+
+    let rendered = render(&request);
+
+    expect![[r#"
+        You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.
+
+
+        ## Response Format:
+
+        You MUST strictly adhere to the following schema to reply:
+        {"type": "object"}<｜User｜>question<｜Assistant｜></think>"#]].assert_eq(&rendered[rendered.find("You MUST strictly follow").unwrap()..]);
 }

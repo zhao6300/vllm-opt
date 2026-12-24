@@ -208,6 +208,10 @@ class FlashInferMLASparseSM120Backend(_FlashInferMLASparseBackendBase):
     def supports_hisparse(cls) -> bool:
         return False
 
+    @classmethod
+    def supports_dcp(cls) -> bool:
+        return envs.VLLM_FLASHINFER_SM120_SPARSE_MLA_DCP
+
     @staticmethod
     def get_supported_kernel_block_sizes(kv_cache_spec=None) -> list[int | MultipleOf]:
         return [MultipleOf(64)]
