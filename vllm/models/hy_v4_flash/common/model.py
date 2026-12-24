@@ -369,6 +369,7 @@ class HYV4FlashForCausalLMMixin(nn.Module):
                                 "norm.",
                                 "embed_tokens.",
                                 "confidence_head.",
+                                "logit_correction.",
                             )
                         )
                     if not declared:
