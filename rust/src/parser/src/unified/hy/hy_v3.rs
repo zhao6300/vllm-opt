@@ -133,6 +133,7 @@ mod tests {
             "<arg_value:opensource>Beijing</arg_value:opensource>",
             "</tool_call:opensource></tool_calls:opensource>",
         ];
+        // The name streams once it ends, then the string value as it arrives.
         let mut output = UnifiedParserOutput::default();
         for chunk in decode_chunks(tokenizer.as_ref(), &chunks) {
             parser.parse_into(chunk, &mut output).unwrap();
@@ -151,7 +152,27 @@ mod tests {
                 UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
                     tool_index: 0,
                     name: Some("get_weather".to_string()),
-                    arguments: r#"{"city": "Beijing"}"#.to_string(),
+                    arguments: r#""#.to_string(),
+                }),
+                UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
+                    tool_index: 0,
+                    name: None,
+                    arguments: r#"{"city": ""#.to_string(),
+                }),
+                UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
+                    tool_index: 0,
+                    name: None,
+                    arguments: r#"Beijing"#.to_string(),
+                }),
+                UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
+                    tool_index: 0,
+                    name: None,
+                    arguments: r#"""#.to_string(),
+                }),
+                UnifiedParserEvent::ToolCall(crate::tool::ToolCallDelta {
+                    tool_index: 0,
+                    name: None,
+                    arguments: r#"}"#.to_string(),
                 }),
             ]
         );
