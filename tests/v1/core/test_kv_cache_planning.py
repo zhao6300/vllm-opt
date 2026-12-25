@@ -64,6 +64,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroup,
     KVCacheLayerConfig,
     KVCacheTensor,
+    KVQuantMode,
     MambaSpec,
     MLAAttentionSpec,
     SparseCacheRole,
@@ -2235,8 +2236,8 @@ def test_unify_kv_cache_spec_page_size_mamba():
         (262144, 256, None),
         # Only padded (18 KiB) divides 36 KiB: scale block_size and padding.
         (36864, 32, 36864),
-        # Neither divides 50 KiB: keep block_size and pad directly.
-        (51200, 16, 51200),
+        # Neither divides 50 KiB: double block_size (32 KiB fits) and pad.
+        (51200, 32, 51200),
     ],
 )
 def test_unify_kv_cache_spec_page_size_padded_attention(
@@ -2244,7 +2245,7 @@ def test_unify_kv_cache_spec_page_size_padded_attention(
 ):
     """Unifying a padded non-MLA AttentionSpec (16 KiB unpadded, 18 KiB padded)
     against a larger page prefers unpadded integer scaling, then padded integer
-    scaling, then direct padding."""
+    scaling, then padding after the largest power-of-two scaling that fits."""
     target_swa = sliding_window_layer(
         AttentionSpec(
             block_size=16,
@@ -2273,6 +2274,35 @@ def test_unify_kv_cache_spec_page_size_padded_attention(
     assert sw_spec.block_size == expected_block
     assert sw_spec.page_size_padded == expected_padded
     assert sw_spec.page_size_bytes == draft_page
+
+
+def test_unify_kv_cache_spec_page_size_scales_non_divisible_nvfp4_page():
+    """An NVFP4 full-attention page (288 B/token) does not divide a BF16 DFlash
+    draft page (4 KiB/token). Padding each 128-token page to the draft page
+    would charge every context token 14x its KV; scaling the block by 8 first
+    keeps the padding under 2x."""
+    nvfp4 = AttentionSpec(
+        block_size=128,
+        num_kv_heads=2,
+        head_size=128,
+        dtype=torch.uint8,
+        kv_quant_mode=KVQuantMode.NVFP4,
+        num_head_slots=4,
+        state_content_bytes=72,
+    )
+    draft = AttentionSpec(
+        block_size=128, num_kv_heads=8, head_size=128, dtype=torch.bfloat16
+    )
+    unified = kv_cache_planning.unify_kv_cache_spec_page_size(
+        {
+            "target.full": full_layer(nvfp4),
+            "draft.sw": sliding_window_layer(draft, 2048),
+        }
+    )
+    spec = unified["target.full"].spec
+    assert spec.block_size == 1024
+    assert spec.page_size_padded == draft.page_size_bytes
+    assert spec.unpadded_page_size_bytes == 8 * nvfp4.page_size_bytes
 
 
 def test_unify_kv_cache_spec_page_size_aligned_mla_not_padded():

@@ -278,7 +278,18 @@ def unify_kv_cache_spec_page_size(
                     page_size_padded=max_page_size,
                 )
             else:
-                new_spec = replace(layer_spec, page_size_padded=max_page_size)
+                # Pad as little as possible: scale the block by the largest power
+                # of two whose pages still fit (e.g. a 288 B/token NVFP4 page
+                # next to a 4 KiB/token draft page), keeping the padded page
+                # divisible into equal pages for every block size dividing it.
+                ratio = 1 << ((max_page_size // unpadded_page_size).bit_length() - 1)
+                while ratio > 1 and max_page_size % (layer_spec.block_size * ratio):
+                    ratio //= 2
+                new_spec = replace(
+                    layer_spec,
+                    block_size=layer_spec.block_size * ratio,
+                    page_size_padded=max_page_size,
+                )
         else:
             layer_page_size = layer_spec.page_size_bytes
             if max_page_size % layer_page_size == 0:
