@@ -762,9 +762,11 @@ def _compute_global_topk_indices_and_lens_kernel(
         offset = i + tl.arange(0, TRITON_BLOCK_SIZE)
         mask = offset < topk
 
+        # A padding token's top-k row and request index may be stale: read
+        # neither, so it cannot address outside the block table.
         local_idx = tl.load(
             topk_indices_ptr + token_idx * topk_indices_stride + offset,
-            mask=mask,
+            mask=mask & is_valid_token,
             other=-1,
         )
         is_valid = local_idx >= 0
