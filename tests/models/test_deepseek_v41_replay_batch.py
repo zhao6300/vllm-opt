@@ -204,15 +204,15 @@ def test_replay_batch_keeps_each_request_window(state):
 
 def test_replay_layers_read_no_window_below_a_stored_hit(state):
     """A prefix store restored request 2's window up to its hit at 60 for the
-    layers before the replay layers only: the replay layers read nothing below
-    it, while the first one, which wrote every row, reads the restored window."""
-    state._rebuilt_swa_prefixes = frozenset({"swa"})
+    layers before the replay layers only: the replay layers, the first one
+    included, read nothing below it."""
+    state._rebuilt_swa_prefixes = frozenset({"swa", "swa_first"})
     state._rebuilt_start_np[2] = 60
     batch = _input_batch(QUERY_LENS, SEQ_LENS, PREFILLING)
     replay, build = _prepare(state, batch, CUDAGraphMode.NONE)
     assert replay is not None
     assert build.replay_start.tolist() == [0, 300 - WINDOW, 60]
-    assert state.builds[-1].replay_start.tolist() == [0, 0, 0]
+    assert state.builds[-1].replay_start.tolist() == [0, 0, 60]
 
 
 def test_replay_context_restores_tp_routing_rows(state):

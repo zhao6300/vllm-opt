@@ -16,7 +16,7 @@ from tests.v1.kv_connector.unit.utils import (
     MockKVConnector,
     create_model_runner_output,
 )
-from vllm.config import set_current_vllm_config
+from vllm.config import KVTransferConfig, set_current_vllm_config
 from vllm.models.deepseek_v41.decoder_replay_layers import DecoderReplayLayers
 from vllm.models.deepseek_v41.nvidia.model_state import (
     DeepseekV41AttnMetadata,
@@ -594,13 +594,24 @@ def test_replay_window_is_visible_on_the_spec():
     assert reblocked.prefix_replay_tokens == WINDOW
 
 
-def test_decoder_replay_layers_after_the_first_get_rebuilt_groups():
-    """DeepSeek-V4.1's replay layers after the first compute window KV only for
-    the rows they run on, so they leave the bounded-replay group: no prefix
-    store restores them (DeepInfer stores the earlier layers' windows only)."""
-    vllm_config = create_test_vllm_config()
+@pytest.mark.parametrize("with_connector", [True, False])
+def test_decoder_replay_layers_get_rebuilt_groups(with_connector):
+    """DeepSeek-V4.1's replay layers compute window KV only for the rows they
+    run on, so with a KV connector, the only way to restore a window, they
+    leave the bounded-replay group: no prefix store restores them (DeepInfer
+    stores the earlier layers' windows only). Without one nothing changes,
+    the KV cache groups included."""
+    vllm_config = create_test_vllm_config(
+        kv_transfer_config=(
+            KVTransferConfig(kv_connector="ExampleConnector", kv_role="kv_both")
+            if with_connector
+            else None
+        )
+    )
     vllm_config.cache_config.kv_cache_layout = "LBNHC"
-    names = [f"layers.{i}.attn.swa_cache" for i in (19, 20, 21, 39)]
+    # As with LMCache, which supports hybrid models (ExampleConnector does not).
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    names = [f"layers.{i}.attn.swa_cache" for i in (18, 19, 20, 39)]
     with set_current_vllm_config(vllm_config):
         caches = {
             name: DeepseekV4SWACache(
@@ -613,27 +624,29 @@ def test_decoder_replay_layers_after_the_first_get_rebuilt_groups():
             )
             for name in names
         }
-    first, *rest = names[1:]
+    encoder, replay = names[:2], names[2:]
     layers = DecoderReplayLayers(
-        WINDOW, lambda *a: (), lambda *a: None, {*names[1:], "layers.21.indexer"}, first
+        WINDOW,
+        lambda *a: (),
+        lambda *a: None,
+        {*replay, "layers.20.indexer"},
+        replay[0],
     )
 
-    assert _mark_rebuilt_swa_caches(vllm_config, layers) == frozenset(rest)
+    rebuilt = _mark_rebuilt_swa_caches(vllm_config, layers)
 
-    groups = get_kv_cache_groups(
-        vllm_config,
-        {
-            name: cache.get_kv_cache_config(vllm_config)
-            for name, cache in caches.items()
-        },
-    )
+    assert rebuilt == (frozenset(replay) if with_connector else frozenset())
+    layer_configs = {
+        name: cache.get_kv_cache_config(vllm_config) for name, cache in caches.items()
+    }
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
     by_layer = {name: group for group in groups for name in group.layer_names}
-    for name in names[:2]:
-        assert by_layer[name].prefix_replay_tokens == WINDOW
-    for name in rest:
-        assert by_layer[name].prefix_replay_tokens == 0
-        assert not by_layer[name].prefix_cacheable
-        assert by_layer[name].manager_config.params.rebuilt_by_replay
+    for name in names:
+        group = by_layer[name]
+        replayed = name in encoder or not with_connector
+        assert group.prefix_replay_tokens == (WINDOW if replayed else 0)
+        assert group.manager_config.params.rebuilt_by_replay == (not replayed)
+        assert not group.prefix_cacheable
 
 
 def test_rebuilt_groups_get_their_own_window_starts():

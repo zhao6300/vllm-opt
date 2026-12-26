@@ -258,17 +258,22 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
 def _mark_rebuilt_swa_caches(
     vllm_config: VllmConfig, layers: DecoderReplayLayers
 ) -> frozenset[str]:
-    """Give the replay layers after the first sliding-window groups of their
-    own, which the replay rebuilds and no prefix store restores; return them.
+    """Give the replay layers sliding-window groups of their own, which the
+    replay rebuilds and no prefix store restores; return them.
 
-    They write window KV only for the rows they run on, so a window ending
+    They run on only the trailing rows of each prefill step, so a window ending
     inside a prompt holds none of theirs: as in DeepInfer, a stored window
-    holds the layers before them only. The first replay layer writes every
-    row's KV and stays a bounded-replay group.
+    holds the layers before them only. Only a KV connector can restore a
+    window, so without one the groups stay as they are. Splitting at the first
+    replay layer keeps both halves of the model's sliding-window layers equal,
+    so the packed KV cache groups keep their size.
     """
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None or not kv_transfer_config.is_kv_transfer_instance:
+        return frozenset()
     context = vllm_config.compilation_config.static_forward_context
     rebuilt = set()
-    for prefix in layers.metadata_prefixes - {layers.first_swa_prefix}:
+    for prefix in layers.metadata_prefixes:
         cache = context.get(prefix)
         if isinstance(cache, DeepseekV4SWACache) and cache.bounded_replay:
             cache.rebuilt_by_replay = True
@@ -570,7 +575,7 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         if self.decoder_replay_layers is not None:
-            assert replay_start is not None and rebuilt_start is not None
+            assert rebuilt_start is not None
             self._prepare_replay_batch(
                 input_batch,
                 cudagraph_mode,
@@ -578,7 +583,6 @@ class DeepseekV41ModelState(DefaultModelState):
                 slot_mappings,
                 attn_groups,
                 kv_cache_config,
-                replay_start,
                 rebuilt_start,
             )
         return attn_metadata
@@ -645,7 +649,6 @@ class DeepseekV41ModelState(DefaultModelState):
         slot_mappings: torch.Tensor,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        replay_start: torch.Tensor,
         rebuilt_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
     ) -> None:
@@ -780,7 +783,7 @@ class DeepseekV41ModelState(DefaultModelState):
             kept_slot_mappings,
             first_swa_groups,
             kv_cache_config,
-            model_specific_attn_metadata=DeepseekV41AttnMetadata(replay_start),
+            model_specific_attn_metadata=DeepseekV41AttnMetadata(rebuilt_start),
         )[first_swa]
         if self.pcp_size > 1:
             is_padding = kept_batch.is_padding
@@ -820,7 +823,6 @@ class DeepseekV41ModelState(DefaultModelState):
             # Capture reuses the runtime path on a dummy batch, so the graph reads
             # the buffers a real step fills.
             num_reqs = min(desc.num_tokens, self.max_num_reqs)
-            no_replay_start = self._replay_start[:num_reqs].zero_()
             self._prepare_replay_batch(
                 InputBatch.make_dummy(num_reqs, desc.num_tokens, input_buffers),
                 CUDAGraphMode.NONE,
@@ -828,8 +830,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 block_tables.get_dummy_slot_mappings(desc.num_tokens),
                 attn_groups,
                 kv_cache_config,
-                no_replay_start,
-                no_replay_start,
+                self._replay_start[:num_reqs].zero_(),
                 capture_desc=desc,
             )
 
