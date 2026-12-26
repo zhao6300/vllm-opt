@@ -393,6 +393,12 @@ class Scheduler(SchedulerInterface):
             f"Prefix replay windows should agree: {sorted(replay_windows)}"
         )
         self.prefix_replay_tokens = replay_windows.pop() if replay_windows else 0
+        # Groups the replay rebuilds without a window of their own.
+        self.rebuilt_group_ids = tuple(
+            group_id
+            for group_id, group in enumerate(kv_cache_config.kv_cache_groups)
+            if getattr(group.manager_config.params, "rebuilt_by_replay", False)
+        )
         self.num_prefill_lookahead = vllm_config.num_prefill_lookahead_tokens
         # The model runner skips drafting in steps where no scheduled request
         # can use the drafts. Only drafters with their own forward pass reserve
@@ -4725,16 +4731,29 @@ class Scheduler(SchedulerInterface):
         self._parked_reserved_blocks -= self._parked_reservations.pop(request, 0)
 
     def _load_restores_replay_window(self, request: Request, end_token: int) -> bool:
-        """Whether the KV connector's load for `request` restores every DSV41
-        SWA bounded-replay group, as a P/D transfer of the request's own blocks
-        does; a prefix-cache store holds no window."""
-        assert self.connector is not None
-        loaded_groups = self.connector.get_loaded_kv_cache_group_ids_for_prefix(
-            request, end_token
+        """Whether the KV connector's load for `request` restores the window of
+        every DSV41 SWA bounded-replay group, so its hit needs no replay.
+
+        A P/D transfer of the request's own blocks restores every group. A
+        prefix store's window holds none of the groups the replay rebuilds:
+        they rebuild their window from the request's own uncached tokens, so at
+        least a window of them must be left.
+        """
+        if not self.prefix_replay_group_ids:
+            return False
+        loaded = self._loaded_group_ids(request, end_token)
+        if not loaded.issuperset(self.prefix_replay_group_ids):
+            return False
+        return (
+            loaded.issuperset(self.rebuilt_group_ids)
+            or request.num_tokens - end_token >= self.prefix_replay_tokens
         )
-        return bool(self.prefix_replay_group_ids) and set(
-            self.prefix_replay_group_ids
-        ).issubset(loaded_groups)
+
+    def _loaded_group_ids(self, request: Request, end_token: int) -> set[int]:
+        assert self.connector is not None
+        return set(
+            self.connector.get_loaded_kv_cache_group_ids_for_prefix(request, end_token)
+        )
 
     def _mark_prefix_replay(
         self, request: Request, num_hit_tokens: int, window_loaded: bool
@@ -4751,9 +4770,14 @@ class Scheduler(SchedulerInterface):
             return 0
         if window_loaded:
             request.replay_start = 0
+            restores_rebuilt = self._loaded_group_ids(
+                request, num_hit_tokens
+            ).issuperset(self.rebuilt_group_ids)
+            request.rebuilt_start = 0 if restores_rebuilt else num_hit_tokens
             return 0
         num_replay_tokens = min(self.prefix_replay_tokens, num_hit_tokens)
         request.replay_start = num_hit_tokens - num_replay_tokens
+        request.rebuilt_start = request.replay_start
         return num_replay_tokens
 
     def _update_waiting_for_remote_kv(self, request: Request) -> None:

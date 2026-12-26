@@ -585,6 +585,11 @@ DeepInfer 把 grammar 编译放到专用 SO 机器、与 decode 解耦。
   跨引擎 161 / 318 ms，冷 128 token 151 ms。残余只在"不配 LMCache"或"窗口没存住"
   的部署；agent 场景剩下的杠杆是会话亲和（P1-8，跨引擎命中 16k +77 ms、64k
   +215 ms）和小 chunk 的 ~50 ms 固定开销
+  - 2026-12-26 更新：按 DeepInfer 的做法，layer 21-39 的 SWA 不再存入 LMCache
+    （它们在 prompt 内的行没有算过），只存 layer 0-20 的窗口；只有命中之后
+    还剩至少 128 个未命中 token 时才使用窗口，layer 21-39 不读命中之前的窗口。
+    上面"满命中 computed = 2"的结果不再成立：满命中会退回最后一个 LMCache
+    chunk 重算，剩余不足 128 时再加 128 token replay。需要重新测量
 - P1-5（decode 每步 CPU，2026-11-22）：两层证据（`TIMING.md` §7.6）。/proc：
   主线程 user CPU/步 15.6 / 11.4 / 9.3 ms（1 / 4 / 16 请求），不随请求数增长 ⇒
   忙轮询主导。每步 span：`step − execute − sample` = 0.20 / 0.01 / 0.01 ms

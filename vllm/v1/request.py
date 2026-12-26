@@ -224,6 +224,9 @@ class Request:
         # DeepSeek-V4.1 only: SWA bounded replay. The request holds no
         # sliding-window KV below this position; 0 when nothing replays.
         self.replay_start = 0
+        # The same for the groups the replay rebuilds: a prefix store's window
+        # holds none of them, so they hold nothing below its hit.
+        self.rebuilt_start = 0
 
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted

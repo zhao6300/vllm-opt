@@ -90,6 +90,15 @@ chunks beyond the CUDA graph sizes. The replay CUDA graphs that let PIECEWISE
 steps trim are built on the first PP rank only, because their static inputs
 need token ids. Smaller mixed steps on stage 1 run the full batch.
 
+Layers 21-39 therefore hold window KV only for the rows they run on, so their
+SWA caches get KV cache groups of their own, rebuilt by the replay. As in
+DeepInfer, a prefix store (LMCache `store_replay_windows`) restores the
+windows of layers 0-20 only, and the scheduler takes such a window only when
+at least 128 uncached tokens remain; layers 21-39 then read no window KV below
+the hit (`Request.rebuilt_start`). A full-prompt hit thus recomputes the
+prompt's last LMCache chunk, plus a 128-token replay when fewer than 128
+tokens remain past that chunk's start.
+
 ## Memory (rough, per GPU; measure on the real host)
 
 | Stage | Routed experts (MXFP4, /4 by EP) + scales | Attention/dense (replicated per DP rank) | Embedding / head | DSpark |
