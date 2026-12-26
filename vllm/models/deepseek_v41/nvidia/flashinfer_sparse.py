@@ -1580,6 +1580,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                 attn_metadata.block_table[:num_decodes],
                 compressed_block_size,
                 is_valid,
+                swa_metadata.seq_lens,
+                self.compress_ratio,
             )
             extra_sparse_indices = global_indices.view(num_decode_tokens, 1, -1)
 
@@ -1708,6 +1710,8 @@ class DeepseekV4FlashInferSM120Attention(DeepseekV4Attention):
                     attn_metadata.block_table,
                     compressed_block_size,
                     swa_metadata.is_valid_token[prefill_token_slice],
+                    swa_metadata.seq_lens,
+                    self.compress_ratio,
                 )
             )
 

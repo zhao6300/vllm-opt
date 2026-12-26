@@ -710,6 +710,8 @@ def compute_global_topk_indices_and_lens(
     block_table: torch.Tensor,
     block_size: int,
     is_valid_token: torch.Tensor,
+    seq_lens: torch.Tensor | None = None,
+    compress_ratio: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Map local topk indices to global KV cache slots and count valid entries.
 
@@ -717,6 +719,12 @@ def compute_global_topk_indices_and_lens(
     1. Block-table lookup (local index → global slot id)
     2. Valid-entry counting (topk_lens per token)
     3. Masking padding tokens to length 0
+
+    With `seq_lens` ([num_reqs]), an index outside its request's
+    `seq_lens // compress_ratio` states is clamped into them, so it addresses
+    the request's own blocks. Such indices can only come from a top-k over
+    non-finite logits, which the KV cache sizing warmup can produce: it reads
+    keys that no step has written.
     """
     num_tokens = topk_indices.shape[0]
     global_topk_indices = torch.empty_like(topk_indices)
@@ -733,6 +741,8 @@ def compute_global_topk_indices_and_lens(
         block_table.stride(0),
         block_size,
         is_valid_token,
+        seq_lens,
+        compress_ratio,
         TRITON_BLOCK_SIZE=1024,
     )
     return global_topk_indices, topk_lens
@@ -751,11 +761,16 @@ def _compute_global_topk_indices_and_lens_kernel(
     block_table_stride: tl.constexpr,
     block_size: tl.constexpr,
     is_valid_token_ptr,
+    seq_lens_ptr,
+    compress_ratio: tl.constexpr,
     TRITON_BLOCK_SIZE: tl.constexpr,
 ):
     token_idx = tl.program_id(0)
     is_valid_token = tl.load(is_valid_token_ptr + token_idx)
     req_idx = tl.load(token_to_req_indices_ptr + token_idx)
+    if seq_lens_ptr is not None:
+        seq_len = tl.load(seq_lens_ptr + req_idx, mask=is_valid_token, other=0)
+        num_states = seq_len // compress_ratio
 
     count = tl.zeros((), dtype=tl.int32)
     for i in range(0, topk, TRITON_BLOCK_SIZE):
@@ -769,6 +784,11 @@ def _compute_global_topk_indices_and_lens_kernel(
             mask=mask & is_valid_token,
             other=-1,
         )
+        if seq_lens_ptr is not None:
+            # Clamp rather than drop: the entries counted below are read as a
+            # prefix of the row, which must not gain holes.
+            clamped = tl.minimum(tl.maximum(local_idx, 0), num_states - 1)
+            local_idx = tl.where(local_idx == -1, -1, clamped)
         is_valid = local_idx >= 0
 
         block_indices = local_idx // block_size
