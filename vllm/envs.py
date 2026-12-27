@@ -98,6 +98,17 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP_MAX_TOKENS: int = 1024
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS: int = 8192
+    VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MIN_TOKENS: int = 0
+    VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MAX_TOKENS: int = 8192
+    VLLM_FLASHINFER_DSV41_SM120_MOE_EP_KERNEL: str = "cutedsl"
+    VLLM_FLASHINFER_DSV41_SM120_MOE_EP_TRANSPORT_TABLE: str = "all_gin"
+    VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS: int = 224
+    VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS_PER_EXPERT: int = 128
+    VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_ACTIVATION: str = "mxfp8"
+    VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE: str = ""
+    VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP: bool = False
+    VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP_MAX_TOKENS: int = 1024
     VLLM_DSV4_INDEXER_FAST_PATH_WITH_DECODE: bool = True
     VLLM_ADAPTIVE_VERIFICATION_PROFILE_CONTEXT_LEN: int = 8192
     VLLM_ADAPTIVE_VERIFICATION_ONLINE_INTERVAL: int = 0
@@ -1562,6 +1573,60 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 1..8, power-of-two buckets up to it); larger batches run in chunks.
     "VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS": lambda: int(
         os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE_MAX_TOKENS", "8192")
+    ),
+    # Opt-in SM120 fused mHC: run the DeepSeek-V4.1 shifted post+pre and
+    # BF16 RMSNorm on FlashInfer's SM120a `prepare_mega_mhc` persistent kernel
+    # instead of b12x/TileLang. Calls outside its contract (hidden size not in
+    # {4096, 5120, 7168}, hc_mult != 4, capture_aux, token count outside the
+    # range below) keep the existing path.
+    "VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC", "0"))
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MIN_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MIN_TOKENS", "0")
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MAX_TOKENS", "8192")
+    ),
+    # Kernel variant of the opt-in SM120 MoE-EP megakernel (under
+    # VLLM_FLASHINFER_MOE_EP_SM120=1): "cutedsl" (existing, needs nvshmem4py),
+    # "cake" (hybrid LSA/GIN transport, no nvshmem4py) or "nosync" (cake base
+    # plus the small-batch nosync kernel, no nvshmem4py).
+    "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_KERNEL": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_KERNEL", "cutedsl"
+    ),
+    # Per-pair transport table of the SM120 cake megakernel: "all_gin",
+    # "all_lsa", "lsa_where_reachable", "auto", "tuned" or an explicit table.
+    "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_TRANSPORT_TABLE": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_TRANSPORT_TABLE", "all_gin"
+    ),
+    # Small-batch nosync kernel limits and activation format ("mxfp8" W4A8 or
+    # "mxfp4" W4A4).
+    "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS", "224")
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS_PER_EXPERT": lambda: int(
+        os.getenv(
+            "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_MAX_TOKENS_PER_EXPERT", "128"
+        )
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_ACTIVATION": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_MOE_EP_NOSYNC_ACTIVATION", "mxfp8"
+    ),
+    # Opt-in SM120 local-expert MXFP4 x MXFP8 MoE backend from FlashInfer's
+    # unified MoE API under moe_backend=auto: "sm12x_cutedsl" or "cutile".
+    # Empty keeps the usual auto list. Non-EP only (the unified runners reject
+    # expert-parallel shards).
+    "VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE": lambda: os.getenv(
+        "VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE", ""
+    ),
+    # Opt-in SM12x sequence-parallel collectives on FlashInfer's PCIe IPC
+    # all-gather / reduce-scatter workspaces instead of b12x/NCCL.
+    "VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP": lambda: bool(
+        int(os.getenv("VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP", "0"))
+    ),
+    "VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP_MAX_TOKENS": lambda: int(
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP_MAX_TOKENS", "1024")
     ),
     # DeepSeek-V4/V4.1 indexer: under FULL_DECODE_ONLY, also take the
     # short-context top-k fast path in steps that carry decode rows (default

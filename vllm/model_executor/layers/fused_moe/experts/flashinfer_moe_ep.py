@@ -255,8 +255,9 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
             weight_format=weight_format,
         )
         adapter.warmup()
-        for name, tensor in zip(names, adapter.kernel_weights()):
-            getattr(layer, name).data = tensor
+        if adapter.supports_weight_aliasing:
+            for name, tensor in zip(names, adapter.kernel_weights()):
+                getattr(layer, name).data = tensor
         self._adapter = adapter
 
     def apply(
@@ -279,7 +280,14 @@ class FlashInferMoeEpExperts(mk.FusedMoEExpertsModular):
     ) -> None:
         if self._adapter is None:
             raise RuntimeError("FlashInfer MoE-EP weights have not been processed")
-        output.copy_(self._adapter(hidden_states, topk_ids, topk_weights))
+        result = self._adapter(
+            hidden_states,
+            topk_ids,
+            topk_weights,
+            output=output if self._adapter.supports_direct_output else None,
+        )
+        if result.data_ptr() != output.data_ptr():
+            output.copy_(result)
 
 
 def epilogue_from_quant_config(

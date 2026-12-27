@@ -2100,6 +2100,14 @@ class DeepseekV41LLMForCausalLM(
 
         config = vllm_config.model_config.hf_config
         self.config = config
+        if vllm_config.kernel_config.enable_jit_warmup:
+            from .ops.flashinfer_mega_mhc import warmup_sm120_mega_mhc
+
+            warmup_sm120_mega_mhc(
+                config.hidden_size,
+                config.hc_mult,
+                vllm_config.scheduler_config.max_num_batched_tokens,
+            )
         # decode_backend=latency_specialized: a decode executor over self.model, built
         # by the model state once the weights are loaded.
         self.specialized_decode_config = specialized_decode_config(vllm_config)
@@ -2201,8 +2209,10 @@ class DeepseekV41LLMForCausalLM(
         capture.
         """
         from ..attention import autotune_indexer_wq_b
+        from .ops.flashinfer_mega_mhc import warmup_sm120_mega_mhc
 
         autotune_indexer_wq_b(self.model, num_tokens)
+        warmup_sm120_mega_mhc(self.config.hidden_size, self.config.hc_mult, num_tokens)
 
     def get_model_state_cls(self):
         if self.specialized_decode_config is not None:

@@ -24,6 +24,10 @@ from vllm.utils.deep_gemm import is_deep_gemm_supported
 from vllm.utils.import_utils import has_cutedsl
 
 from .b12x_mhc import b12x_mhc_shifted_post_pre
+from .flashinfer_mega_mhc import (
+    mhc_shifted_post_pre_flashinfer_sm120,
+    sm120_mega_mhc_supported,
+)
 from .mega_mhc import (
     can_use_mega_mhc,
     mhc_shifted_post_pre_deep_gemm,
@@ -359,6 +363,32 @@ def mhc_shifted_post_pre(
             )
         if outputs is None and mega:
             outputs = mhc_shifted_post_pre_deep_gemm(*args)
+        if outputs is not None:
+            return *outputs, x.new_empty(0, x.shape[1])
+
+    if (
+        not capture_aux
+        and pre_mix is not None
+        and norm_weight is not None
+        and sm120_mega_mhc_supported(residual.shape[-1], residual.shape[1])
+    ):
+        outputs = mhc_shifted_post_pre_flashinfer_sm120(
+            x,
+            residual,
+            pre_mix,
+            post_layer_mix,
+            comb_res_mix,
+            fn,
+            hc_scale,
+            hc_base,
+            rms_eps,
+            hc_pre_eps,
+            hc_post_mult_value,
+            hc_sinkhorn_eps,
+            sinkhorn_repeat,
+            norm_weight,
+            norm_eps,
+        )
         if outputs is not None:
             return *outputs, x.new_empty(0, x.shape[1])
 

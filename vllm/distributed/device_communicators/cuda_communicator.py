@@ -3,7 +3,6 @@
 
 from collections.abc import Generator
 from contextlib import contextmanager
-
 from typing import TYPE_CHECKING
 
 import torch
@@ -33,6 +32,7 @@ from vllm.platforms import current_platform
 from ..utils import StatelessProcessGroup
 from .aiter_custom_all_reduce import AiterCustomAllreduce
 from .base_device_communicator import DeviceCommunicatorBase
+from .flashinfer_pcie_ipc_collectives import FlashInferPcieIpcCollectives
 
 if TYPE_CHECKING:
     from vllm.distributed.device_communicators.b12x_pcie_all_reduce import (
@@ -97,6 +97,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             use_flashinfer_pcie_ipc_allreduce = False
             use_b12x_pcie_allreduce = False
             use_b12x_pcie_dma_allreduce = False
+            use_flashinfer_pcie_ipc_sp = False
             b12x_sp_kind = ""
             use_aiter_allreduce = False
         else:
@@ -118,6 +119,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
             # Sequence parallelism's all-gather / reduce-scatter on b12x.
             b12x_sp_kind = envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP.strip().lower()
+            use_flashinfer_pcie_ipc_sp = (
+                envs.VLLM_FLASHINFER_DSV41_SM120_PCIE_IPC_SP
+                and not envs.VLLM_BATCH_INVARIANT
+            )
             if b12x_sp_kind not in ("bf16", "fp8"):
                 b12x_sp_kind = ""
             # The DMA ring sums in ring order, which differs across ranks.
@@ -174,6 +179,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
         self.fi_pcie_ipc_ar_comm: FlashInferPcieIpcAllReduce | None = None
+        self.fi_pcie_ipc_sp_comm: FlashInferPcieIpcCollectives | None = None
         # Opt-in (VLLM_ALLREDUCE_USE_B12X_PCIE); stays None otherwise.
         self.b12x_pcie_ar_comm: B12xPcieAllReduce | None = None
         # Opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_SP); "" otherwise.
@@ -215,6 +221,15 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 group=self.device_group,
                 tune_group=self.cpu_group,
                 device=self.device,
+            )
+
+        if (
+            use_flashinfer_pcie_ipc_sp
+            and self.world_size > 1
+            and self.device_group is not None
+        ):
+            self.fi_pcie_ipc_sp_comm = FlashInferPcieIpcCollectives(
+                group=self.device_group, device=self.device
             )
 
         if use_b12x_pcie_allreduce and self.world_size > 1:
@@ -585,6 +600,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return out
 
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
+        fi_sp = self.fi_pcie_ipc_sp_comm
+        if fi_sp is not None and not fi_sp.disabled:
+            out = fi_sp.all_gather(input_)
+            if out is not None:
+                return out
         if self.b12x_sp_kind:
             from .b12x_pcie_twoshot import all_gather as b12x_all_gather
 
@@ -603,6 +623,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         return ca_comm.custom_all_gather(input_.contiguous())
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
+        fi_sp = self.fi_pcie_ipc_sp_comm
+        if fi_sp is not None and not fi_sp.disabled:
+            out = fi_sp.reduce_scatter(input_)
+            if out is not None:
+                return out
         if self.b12x_sp_kind:
             from .b12x_pcie_twoshot import reduce_scatter as b12x_reduce_scatter
 
@@ -1060,6 +1085,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
         if self.fi_pcie_ipc_ar_comm is not None:
             self.fi_pcie_ipc_ar_comm.destroy()
             self.fi_pcie_ipc_ar_comm = None
+        if self.fi_pcie_ipc_sp_comm is not None:
+            self.fi_pcie_ipc_sp_comm.destroy()
+            self.fi_pcie_ipc_sp_comm = None
         if self.all2all_manager is not None:
             self.all2all_manager.destroy()
             self.all2all_manager = None  # type: ignore[assignment]

@@ -144,6 +144,8 @@ InTreeMoEBackend = Literal[
     "flashinfer_b12x",
     "b12x",
     "flashinfer_moe_ep_mega_deep_gemm",
+    "flashinfer_sm12x_cutedsl",
+    "flashinfer_cutile",
     "marlin",
     "humming",
     "triton_unfused",
