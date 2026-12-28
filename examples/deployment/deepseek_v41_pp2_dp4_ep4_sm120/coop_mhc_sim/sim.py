@@ -35,7 +35,8 @@ import collections
 import random
 from dataclasses import dataclass, field
 
-STREAMS = ("main", "bcast", "c10d")
+STREAMS = ("main", "bcast", "c10d", "eplb")
+FIXES = ("none", "idle-recv", "idle-recv+wait")
 
 
 @dataclass
@@ -97,7 +98,7 @@ class Sim:
 
     def members(self, comm):
         kind, x = comm
-        if kind == "ep":
+        if kind in ("ep", "eplb"):
             return [(d, x) for d in range(self.dp)]
         return [(x, 0), (x, 1)]
 
@@ -127,6 +128,12 @@ class Sim:
             yield self.enq(g, "main", Op("n", f"{tag} ep-dispatch{i}", comm=("ep", pp)))
             yield self.enq(g, "main", Op("k", f"{tag} moe{i}", g.nsm, self.dur()))
             yield self.enq(g, "main", Op("n", f"{tag} ep-combine{i}", comm=("ep", pp)))
+
+    def eplb(self, g, pp, t):
+        every = self.a.eplb_every
+        if every and t % every == every - 1:
+            yield self.wait_on(g, "eplb", "main")
+            yield self.enq(g, "eplb", Op("n", f"eplb transfer({t})", comm=("eplb", pp)))
 
     def gate(self, d, t):
         need = []
@@ -165,9 +172,12 @@ class Sim:
                 )
             slot = queue.popleft()
             queue.append(None)
-            if not step.real and self.a.idle_recv == "before":
+            if not step.real and self.a.fix == "none":
                 yield from self.post_recvs(g, d, queue)
-            if slot is not None:
+            if slot is not None and (
+                self.a.fix == "idle-recv+wait"
+                or self.rng.random() >= self.a.exclude_prob
+            ):
                 yield self.enq(
                     g,
                     "main",
@@ -182,7 +192,7 @@ class Sim:
             yield from self.forward(
                 g, self.a.layers, 0, f"fwd({t})" if step.real else f"dummy({t})"
             )
-            if not step.real and self.a.idle_recv == "after":
+            if not step.real and self.a.fix != "none":
                 yield from self.post_recvs(g, d, queue)
             if step.real:
                 yield self.enq(g, "main", Op("k", f"send copy({t})", 1, 1))
@@ -193,6 +203,7 @@ class Sim:
                 if step.need_sampled:
                     queue[-1] = ("deferred", t, step.drafts)
                 yield from self.post_recvs(g, d, queue)
+            yield from self.eplb(g, 0, t)
             yield ("set", ("done", (d, 0), t))
         # The steps after the run would post the last receives.
         for _ in range(len(queue)):
@@ -233,6 +244,7 @@ class Sim:
                     yield self.enq(
                         g, "bcast", Op("n", f"send drafts({t})", comm=("bc", d))
                     )
+            yield from self.eplb(g, 1, t)
             yield ("set", ("done", (d, 1), t))
 
     def flag_ok(self, f):
@@ -471,11 +483,26 @@ def main():
     p.add_argument("--idle-prob", type=float, default=0.15)
     p.add_argument("--seeds", type=int, default=300)
     p.add_argument(
-        "--idle-recv",
-        choices=("before", "after"),
-        default="before",
-        help="where an idle step posts the deferred receive: before the dummy "
-        "forward (the code today) or after it, as a real step does",
+        "--fix",
+        choices=FIXES,
+        default=None,
+        help="none: the code today; idle-recv: an idle step posts the deferred "
+        "receive after the dummy forward, as a real step does; idle-recv+wait: "
+        "also wait for the receive when every row of its step was freed. "
+        "Default: all three.",
+    )
+    p.add_argument(
+        "--exclude-prob",
+        type=float,
+        default=0.1,
+        help="chance that every row of a consumed slot was freed, so "
+        "get_prev_sampled_outputs returns before its token_wait",
+    )
+    p.add_argument(
+        "--eplb-every",
+        type=int,
+        default=5,
+        help="async EPLB transfer at the end of every N-th step (0: off)",
     )
     p.add_argument("--trace", type=int, default=None, metavar="SEED")
     args = p.parse_args()
@@ -483,6 +510,7 @@ def main():
     if args.trace is not None:
         for seed in range(args.trace, args.trace + 10000):
             args.coop, args.policy, args.spec = True, "free", True
+            args.fix = args.fix or "none"
             ok, sim, plan = trial(args, seed)
             if not ok:
                 print(f"seed {seed}: deadlock at tick {sim.tick}")
@@ -496,25 +524,34 @@ def main():
         print("no deadlock found")
         return
 
+    fixes = (args.fix,) if args.fix else FIXES
     print(
         f"dp={args.dp} sms={args.sms} layers={args.layers}+{args.draft_layers} "
-        f"steps={args.steps} seeds={args.seeds}"
+        f"steps={args.steps} seeds={args.seeds} exclude={args.exclude_prob} "
+        f"eplb_every={args.eplb_every}"
     )
-    print(f"{'mHC':6s} {'policy':8s} {'DSpark':7s} {'idle steps':11s} deadlocks")
+    print(
+        f"{'mHC':6s} {'policy':8s} {'DSpark':7s} {'idle':5s} "
+        + " ".join(f"{f:>15s}" for f in fixes)
+    )
+    idle_prob = args.idle_prob
     for coop in (False, True):
         for policy in ("free", "reserve") if coop else ("free",):
             for spec in (True, False):
-                for idle in (0.0, args.idle_prob):
+                for idle in (0.0, idle_prob):
                     args.coop, args.policy, args.spec = coop, policy, spec
-                    args_idle = args.idle_prob
                     args.idle_prob = idle
-                    bad = sum(not trial(args, s)[0] for s in range(args.seeds))
-                    args.idle_prob = args_idle
+                    cells = []
+                    for fix in fixes:
+                        args.fix = fix
+                        bad = sum(not trial(args, s)[0] for s in range(args.seeds))
+                        cells.append(f"{bad}/{args.seeds}")
                     print(
                         f"{'coop' if coop else 'normal':6s} {policy:8s} "
-                        f"{'on' if spec else 'off':7s} {idle:<11.2f} "
-                        f"{bad}/{args.seeds}"
+                        f"{'on' if spec else 'off':7s} {idle:<5.2f} "
+                        + " ".join(f"{c:>15s}" for c in cells)
                     )
+    args.idle_prob = idle_prob
 
 
 if __name__ == "__main__":

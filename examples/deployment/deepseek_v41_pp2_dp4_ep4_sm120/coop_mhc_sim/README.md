@@ -19,17 +19,24 @@
   `execute_dummy_batch`；LMCache 的 `WAITING_FOR_REMOTE_KVS` 请求正是空 step 的来源。
   dummy run 也会跑 drafter 的 `propose`，保持 EP 同步。
 
-## 结果（`python sim.py --seeds 200`）
+## 结果（`python sim.py --seeds 200`，DP=2，EPLB 每 5 步一次，10% 的 slot 整行被释放）
 
-| mHC | DSpark | 空 step | 死锁 |
-| --- | --- | --- | --- |
-| 普通 kernel | 开/关 | 有/无 | 0/200 |
-| 协作 | 开 | 无 | 0/200 |
-| 协作 | 开 | 有 | 197/200（`--policy reserve` 时 190/200） |
-| 协作 | 关 | 有 | 0/200（`--policy reserve` 时 10/200） |
+三列是三种代码：`none` 是现在的代码；`idle-recv` 让空 step 在 dummy forward 之后才投递
+deferred receive，和真实 step 一致；`idle-recv+wait` 在此基础上，slot 的行全部被释放时
+（`get_prev_sampled_outputs` 提前返回）主 stream 仍然等这个 receive。
 
-`--dp 1`（空 step 被跳过）全部 0。`--idle-recv after`（空 step 也在 dummy forward 之后投递
-receive）全部 0。
+| mHC | 调度策略 | DSpark | 空 step | none | idle-recv | idle-recv+wait |
+| --- | --- | --- | --- | --- | --- | --- |
+| 普通 kernel | - | 开/关 | 有/无 | 0 | 0 | 0 |
+| 协作 | free | 开 | 有 | 197 | 0 | 0 |
+| 协作 | free | 其余组合 | | 0 | 0 | 0 |
+| 协作 | reserve | 开 | 无 | 6 | 6 | 0 |
+| 协作 | reserve | 开 | 有 | 190 | 7 | 0 |
+| 协作 | reserve | 关 | 有 | 12 | 0 | 0 |
+
+`--dp 4`、`--sms 8 --layers 4 --draft-layers 2`、关掉 EPLB 和行释放时结论相同。`--dp 1`
+（空 step 被跳过）全部 0。`idle-recv` 在 reserve 下剩下的死锁都来自行释放：去掉它
+（`--exclude-prob 0`）就是 0。
 
 ## 等待环（`python sim.py --trace 0`：step 3 两个 DP 都真实，step 4 DP1 空闲、DP0 真实）
 
@@ -44,6 +51,10 @@ receive）全部 0。
 
 ## 参数
 
+`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
 `--sms`、`--layers`、`--draft-layers`、`--steps`、`--idle-prob`、`--queue-depth`（每卡未完成
-op 上限，模拟 CUDA 队列满）、`--policy free|reserve`（协作 grid 等待时，其他 stream 能否继续
-派发；硬件行为未公开，两种都跑）。
+op 上限，模拟 CUDA 队列满）。调度策略 `free`/`reserve` 指协作 grid 等待时其他 stream 能否
+继续派发，硬件行为未公开，两种都跑。
+
+没有建模：adaptive verification（receive 立即投递、confidences 转发）、PP>2 和多 microbatch、
+TP 内的 all-reduce（含 chunked AR 的 side stream，它在 mHC 之前 join）、其他协作 kernel。
