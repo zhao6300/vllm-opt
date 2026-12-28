@@ -819,7 +819,8 @@ def test_draft_logits_stay_replicated_under_pcp(pcp_size: int):
 
     speculator = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size)
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            pp_num_microbatches=1,
         ),
         max_num_reqs=8,
         num_speculative_steps=2,
