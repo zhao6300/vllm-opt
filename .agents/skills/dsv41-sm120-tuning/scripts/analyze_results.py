@@ -94,15 +94,19 @@ def _parse_preflight(log: str) -> dict[str, str]:
     return result
 
 
-def _mhc_recommendation(log: str) -> tuple[bool, list[str], list[str]]:
+def _mhc_recommendation(
+    log: str, pipeline: str
+) -> tuple[bool, int, list[str], list[str]]:
+    """`(enable, min_tokens, notes, evidence)` for SM120 mega mHC."""
     text = _case_text(log, "mhc")
     headers, rows = _find_table(_tables(text), "mega/TileLang")
     if not headers:
-        return False, ["mHC benchmark table not found."], []
+        return False, 0, ["mHC benchmark table not found."], []
     t_col = _col(headers, "T")
     ratio_col = _col(headers, "mega/TileLang")
     diff_col = _col(headers, "maxdiff mega")
     ratios: list[float] = []
+    by_tokens: list[tuple[float, float]] = []
     diffs: list[float] = []
     evidence: list[str] = []
     for row in rows:
@@ -110,8 +114,11 @@ def _mhc_recommendation(log: str) -> tuple[bool, list[str], list[str]]:
             continue
         ratio = _num(row[ratio_col])
         diff = _num(row[diff_col]) if diff_col is not None else None
+        tokens = _num(row[t_col]) if t_col is not None and len(row) > t_col else None
         if ratio is not None:
             ratios.append(ratio)
+            if tokens is not None:
+                by_tokens.append((tokens, ratio))
         if diff is not None:
             diffs.append(diff)
         if t_col is not None and len(row) > t_col:
@@ -121,19 +128,49 @@ def _mhc_recommendation(log: str) -> tuple[bool, list[str], list[str]]:
             )
     median = _median(ratios)
     max_diff = max(diffs) if diffs else float("nan")
-    enable = median >= 1.1 and max_diff <= 0.05
+    # Smallest tested T from which mega mHC wins at every larger tested T.
+    min_tokens = 0
+    for tokens, ratio in sorted(by_tokens, reverse=True):
+        if ratio < 1.0:
+            break
+        min_tokens = int(tokens)
+    measured = median >= 1.1 and max_diff <= 0.05 and min_tokens > 0
+    enable = measured and pipeline in ("none", "copy-engine")
     notes: list[str] = []
-    if enable:
+    if pipeline == "nccl":
         notes.append(
-            "Enable mega mHC; keep B12X_MHC=1 for capture_aux and stage-entry "
-            "delayed-pre calls."
+            "Keep mega mHC off: its cooperative grid needs every SM, so it waits "
+            "for NCCL kernels the PP broadcasts and sends leave resident on side "
+            "streams. PP over NCCL deadlocked with DP + EP + DSpark (see "
+            "examples/deployment/deepseek_v41_pp2_dp4_ep4_sm120/coop_mhc_sim)."
+        )
+    elif pipeline == "unknown":
+        notes.append(
+            "Not enabling mega mHC: pass --pipeline. It is only safe without PP "
+            "or with copy-engine PP broadcasts."
+        )
+    elif enable:
+        notes.append(
+            f"Enable mega mHC from {min_tokens} tokens; keep B12X_MHC=1 for "
+            "capture_aux and stage-entry delayed-pre calls."
+        )
+        if pipeline == "copy-engine":
+            notes.append(
+                "Only while the copy engines carry the PP broadcasts ('broadcasts: "
+                "sampled, drafts') and adaptive verification is off: its "
+                "confidences relay stays on NCCL."
+            )
+        notes.append(
+            "With --enable-eplb, validate under load: EPLB's NCCL transfers also "
+            "hold SMs on a side stream."
         )
     else:
         notes.append("Keep mega mHC off; speedup or numerical tolerance is weak.")
     notes.append(
-        f"median mega/TileLang={_fmt(median)}x, max maxdiff={_fmt(max_diff, 4)}"
+        f"median mega/TileLang={_fmt(median)}x, max maxdiff={_fmt(max_diff, 4)}, "
+        f"wins at every tested T >= {min_tokens or 'n/a'}"
     )
-    return enable, notes, evidence
+    return enable, min_tokens, notes, evidence
 
 
 def _moe_local_recommendation(
@@ -324,20 +361,23 @@ def _moe_ep_cake_recommendation(log: str) -> tuple[bool, list[str], list[str]]:
     return enable, notes, evidence
 
 
-def analyze(log: str, deployment: str) -> str:
+def analyze(log: str, deployment: str, pipeline: str = "unknown") -> str:
     preflight = _parse_preflight(log)
     sections: list[str] = []
     env_lines: list[str] = []
 
-    enable_mhc, notes, evidence = _mhc_recommendation(log)
+    enable_mhc, min_tokens, notes, evidence = _mhc_recommendation(log, pipeline)
     sections.append("## mHC\n\n" + "\n".join(f"- {n}" for n in notes))
     if evidence:
         sections.append("```text\n" + "\n".join(evidence) + "\n```")
     if enable_mhc:
         env_lines += [
             "export VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC=1",
+            f"export VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MIN_TOKENS={min_tokens}",
             "export VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC_MAX_TOKENS=8192",
         ]
+    else:
+        env_lines.append("export VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC=0")
 
     enable_local, notes, evidence = _moe_local_recommendation(log, deployment)
     sections.append("## Local MoE\n\n" + "\n".join(f"- {n}" for n in notes))
@@ -430,10 +470,18 @@ def main() -> None:
         default="unknown",
         help="Current MoE deployment topology.",
     )
+    parser.add_argument(
+        "--pipeline",
+        choices=("none", "copy-engine", "nccl", "unknown"),
+        default="unknown",
+        help="PP transport of the deployment: none (PP=1), or the one the "
+        "server log's 'PP transport:' line names (copy-engine only when it "
+        "carries the broadcasts).",
+    )
     parser.add_argument("--output", help="Write the report to this file.")
     args = parser.parse_args()
     log = Path(args.log).read_text()
-    report = analyze(log, args.deployment)
+    report = analyze(log, args.deployment, args.pipeline)
     if args.output:
         Path(args.output).write_text(report)
     print(report)

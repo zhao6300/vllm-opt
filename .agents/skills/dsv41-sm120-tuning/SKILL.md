@@ -26,7 +26,11 @@ data supports it. Never change defaults in code as part of a tuning run.
 
 1. **Inspect the deployment before running anything.**
    - Check the running service command (`pgrep -af "vllm serve"`) and record
-     PP/TP/DP/EP, `--moe-backend`, `--enable-eplb`, and current env switches.
+     PP/TP/DP/EP, `--moe-backend`, `--enable-eplb`, speculative decoding,
+     adaptive verification, and current env switches.
+   - With PP>1, record the server log's `PP transport:` line and pass it to
+     the analyzer as `--pipeline nccl` or `--pipeline copy-engine`
+     (`--pipeline none` for PP=1). PCIe-only boxes use NCCL.
    - Check GPU state with `nvidia-smi`. The runner refuses to start when any
      GPU has less than `MIN_FREE_MIB` (default 30000) free; do not stop a live
      service without explicit user approval. Use `FORCE=1` only for a
@@ -67,7 +71,7 @@ data supports it. Never change defaults in code as part of a tuning run.
    ```bash
    python .agents/skills/dsv41-sm120-tuning/scripts/analyze_results.py \
      benchmarks/kernels/results/latest.log \
-     --deployment ep \
+     --deployment ep --pipeline nccl \
      --output benchmarks/kernels/results/tuning_report.md
    ```
    Present the recommended env block, the evidence table, and the caveats.
@@ -108,11 +112,29 @@ data supports it. Never change defaults in code as part of a tuning run.
 
 ## Decision rules
 
-- **Mega mHC**: enable `VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC=1` when median
-  `mega/TileLang >= 1.1x` and max `maxdiff` is within BF16 rounding tolerance
-  (<= 0.05). Keep `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` for
-  `capture_aux` layers and the stage-entry delayed pre, which mega mHC does not
-  cover. Set `..._MEGA_MHC_MAX_TOKENS` to at least the largest tested T.
+- **Mega mHC**: the SM120 kernel is one cooperative launch over every SM, so
+  it cannot start while any kernel on another stream holds an SM.
+  - Keep `VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC=0` whenever PP>1 uses NCCL for
+    the PP broadcasts: with the NCCL transport, with a copy-engine transport
+    whose log says `broadcasts: none`, or with adaptive verification on (its
+    confidences relay stays on NCCL). These broadcasts hold SMs on a side
+    stream. With DP + EP + DSpark and LMCache's zero-token steps this
+    deadlocked PP2 x DP2 serving, and turning the switch off fixed it; see
+    `examples/deployment/deepseek_v41_pp2_dp4_ep4_sm120/coop_mhc_sim/`.
+    Without a deadlock it still holds the last stage's drafter until stage 0
+    posts its receive. Upstream vLLM runs mega mHC only on SM100 (DeepGEMM),
+    validated at TP4 without PP or DP; FlashInfer's SM120 backend is still
+    experimental.
+  - Otherwise (PP=1, or copy-engine broadcasts): enable it when median
+    `mega/TileLang >= 1.1x` and max `maxdiff` is within BF16 rounding tolerance
+    (<= 0.05). Set `..._MEGA_MHC_MIN_TOKENS` to the smallest tested T from
+    which it wins at every larger T (FlashInfer measured it behind b12x at T=1
+    on RTX PRO 6000; upstream GLM-5.3 gates FlashInfer mega mHC by a per-GPU
+    token count the same way), and `..._MAX_TOKENS` to at least the largest
+    tested T. With `--enable-eplb`, validate under load: EPLB's NCCL transfers
+    also hold SMs on a side stream.
+  - Keep `VLLM_FLASHINFER_DSV41_SM120_B12X_MHC=1` for `capture_aux` layers and
+    the stage-entry delayed pre, which mega mHC does not cover.
 - **SM12x local MoE**: only for non-EP deployments. Enable
   `VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE=sm12x_cutedsl` (or
   `--moe-backend flashinfer_sm12x_cutedsl`) when median CUTLASS/SM12x >= 1.05x
