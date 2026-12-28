@@ -698,6 +698,11 @@ class DFlashSpeculator(DraftModelSpeculator):
             self._time_context_kv(False)
             return self.draft_tokens[:num_reqs]
 
+        # Dummy batches reuse live request slots: idle sampling rows keep them from
+        # overwriting draft logits that still await verification.
+        if dummy_run:
+            self.sample_idx_mapping.fill_(-1)
+
         batch_sync, num_batch_tokens = (
             self._build_uniform_batch_dp_sync(
                 dp_sync_state,
