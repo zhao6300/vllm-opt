@@ -38,6 +38,12 @@ deferred receive，和真实 step 一致；`idle-recv+wait` 在此基础上，sl
 （空 step 被跳过）全部 0。`idle-recv` 在 reserve 下剩下的死锁都来自行释放：去掉它
 （`--exclude-prob 0`）就是 0。
 
+NCCL 多 channel（`--nccl-ctas 2|4`，每个 channel 和对端同号 channel 单独配对）时，
+`idle-recv+wait` 在 DP=2/3/4、两种策略下仍是 0，前提是 side stream 上同时驻留的 NCCL CTA
+占不满整卡：`--dp 4 --sms 8 --nccl-ctas 4` 时 isend + EPLB 就占满 8 个 SM，会死锁；
+`--sms 16`/`32` 时为 0。另一条路是 mHC 留余量（`--coop-headroom H`，grid = SM 数 - H）：
+H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
+
 ## 等待环（`python sim.py --trace 0`：step 3 两个 DP 都真实，step 4 DP1 空闲、DP0 真实）
 
 1. DP1 PP0 的 dummy forward(4) 的 mHC 等全部 SM，而 `recv drafts(3)` 驻留，等 DP1 PP1 发 drafts；
@@ -52,6 +58,7 @@ deferred receive，和真实 step 一致；`idle-recv+wait` 在此基础上，sl
 ## 参数
 
 `--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
+`--nccl-ctas`、`--coop-headroom`、
 `--sms`、`--layers`、`--draft-layers`、`--steps`、`--idle-prob`、`--queue-depth`（每卡未完成
 op 上限，模拟 CUDA 队列满）。调度策略 `free`/`reserve` 指协作 grid 等待时其他 stream 能否
 继续派发，硬件行为未公开，两种都跑。

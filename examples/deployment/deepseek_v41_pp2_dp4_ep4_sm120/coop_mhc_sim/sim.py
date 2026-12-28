@@ -52,7 +52,7 @@ class Op:
     dispatched: int = 0
     finished: int = 0
     ends: list = field(default_factory=list)
-    matched: bool = False
+    chan_end: dict = field(default_factory=dict)
 
 
 class Gpu:
@@ -104,6 +104,7 @@ class Sim:
 
     def enq(self, g, stream, op):
         if op.kind == "n":
+            op.ctas = self.a.nccl_ctas
             op.seq = g.comm_seq[op.comm]
             g.comm_seq[op.comm] += 1
         return ("enq", g, stream, op)
@@ -122,7 +123,8 @@ class Sim:
         for i in range(layers):
             yield self.enq(g, "main", Op("k", f"{tag} attn{i}", g.nsm, self.dur()))
             if self.a.coop:
-                yield self.enq(g, "main", Op("c", f"{tag} mhc{i}", g.nsm, self.dur()))
+                ctas = g.nsm - self.a.coop_headroom
+                yield self.enq(g, "main", Op("c", f"{tag} mhc{i}", ctas, self.dur()))
             else:
                 yield self.enq(g, "main", Op("k", f"{tag} mhc{i}", g.nsm, self.dur()))
             yield self.enq(g, "main", Op("n", f"{tag} ep-dispatch{i}", comm=("ep", pp)))
@@ -309,6 +311,17 @@ class Sim:
         progressed = False
         for stream in STREAMS:
             op = g.head(stream)
+            if op is not None and op.kind == "n":
+                for ch, e in list(op.chan_end.items()):
+                    if e is not None and e <= self.tick:
+                        del op.chan_end[ch]
+                        op.finished += 1
+                        g.free += 1
+                        progressed = True
+                if op.finished == op.ctas:
+                    g.done[stream] += 1
+                    progressed = True
+                continue
             if op is None or not op.ends:
                 continue
             keep = [e for e in op.ends if e is None or e > self.tick]
@@ -335,7 +348,7 @@ class Sim:
                     progressed = True
                 continue
             if op.kind == "c":
-                if not op.dispatched and g.free == g.nsm:
+                if not op.dispatched and g.free >= op.ctas:
                     op.dispatched = op.ctas
                     g.free -= op.ctas
                     op.ends = [self.tick + op.dur] * op.ctas
@@ -353,14 +366,15 @@ class Sim:
                 # CTAs finish at different times: a kernel's tail frees SMs early.
                 op.ends += [self.tick + self.rng.randint(1, op.dur) for _ in range(n)]
             else:
-                op.ends += [None] * n
-                if op.dispatched == op.ctas:
-                    self.resident[(op.comm, op.seq)].add(g.key)
+                # Each channel pairs with the same channel on every peer.
+                for ch in range(op.dispatched - n, op.dispatched):
+                    op.chan_end[ch] = None
+                    self.resident[(op.comm, op.seq, ch)].add(g.key)
         return progressed
 
     def match_comms(self):
         progressed = False
-        for (comm, seq), keys in list(self.resident.items()):
+        for (comm, seq, ch), keys in list(self.resident.items()):
             if len(keys) < len(self.members(comm)):
                 continue
             for key in keys:
@@ -373,9 +387,8 @@ class Sim:
                         and op.comm == comm
                         and op.seq == seq
                     ):
-                        op.ends = [self.tick + 1] * op.ctas
-                        op.matched = True
-            del self.resident[(comm, seq)]
+                        op.chan_end[ch] = self.tick + 1
+            del self.resident[(comm, seq, ch)]
             progressed = True
         return progressed
 
@@ -503,6 +516,19 @@ def main():
         type=int,
         default=5,
         help="async EPLB transfer at the end of every N-th step (0: off)",
+    )
+    p.add_argument(
+        "--nccl-ctas",
+        type=int,
+        default=1,
+        help="CTAs (channels) per NCCL op; an op completes once all are resident "
+        "on every peer",
+    )
+    p.add_argument(
+        "--coop-headroom",
+        type=int,
+        default=0,
+        help="SMs the cooperative mHC leaves free (grid = sms - headroom)",
     )
     p.add_argument("--trace", type=int, default=None, metavar="SEED")
     args = p.parse_args()
