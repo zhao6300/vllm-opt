@@ -187,6 +187,18 @@ attention, KV and DSpark settings and adds PP=2 and EP.
      prompt and in a ~20k-token prompt that spans several prefill chunks.
 5. **Phase 2, measure:** `MODEL=... bash bench_matrix.sh` (see below).
 
+## Capturing a hang
+
+Serve with `VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=1800` so the workers outlive the
+capture. Once the log shows `No available shared memory broadcast block`, run as
+root `LOG=vllm-dsv41-<date>.log bash capture_hang.sh` (add `LMCACHE_LOG=...`,
+and `CUDA_GDB=1` to list each worker's running kernels; attaching pauses the
+process). It writes `hang-<date>.tar.gz` and prints, per process, what the main
+thread waits for and whether its stack moved across `INTERVAL` (30) seconds. A
+worker that stays in a kernel launch is blocked on a full CUDA queue, so its GPU
+is stuck on an earlier kernel; cuda-gdb names it. `coop_mhc_sim/` simulates the
+mega mHC deadlock this pattern matched.
+
 ## Phase 2: measurement
 
 `bench_matrix.sh` runs these configurations, the plan's C, D and E:
