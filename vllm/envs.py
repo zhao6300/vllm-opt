@@ -146,6 +146,7 @@ if TYPE_CHECKING:
     VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS: int | None = None
     VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS: int | None = None
     VLLM_PP_SEND_BUFFERS: int = 0
+    VLLM_PP_RECV_SIDE_STREAM: bool = False
     VLLM_PP_STEP_PROFILE_INTERVAL: int = 0
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1155,6 +1156,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # only for the send that last used that buffer, so a stage can run up to
     # N steps ahead of its successor's receives.
     "VLLM_PP_SEND_BUFFERS": lambda: int(os.getenv("VLLM_PP_SEND_BUFFERS", "0")),
+    # NCCL PP transport: receive the previous stage's tensors, and all-gather
+    # their TP slices, on a side stream, so both overlap this stage's previous
+    # step. Do not combine with cooperative kernels (FlashInfer SM120 mega mHC,
+    # cooperative MoE), which cannot launch while the receive holds SMs.
+    "VLLM_PP_RECV_SIDE_STREAM": lambda: bool(
+        int(os.getenv("VLLM_PP_RECV_SIDE_STREAM", "0"))
+    ),
     # Log per-rank PP step timings (GPU time from CUDA events: step cadence,
     # execute, receive and send waits, sampling, drafting) averaged over this
     # many steps. With data parallelism it also reports the per-step DP
@@ -3502,6 +3510,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_PACK_DECODE_STEP_PREFILL_TOKENS",
         "VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS",
         "VLLM_PP_SEND_BUFFERS",
+        "VLLM_PP_RECV_SIDE_STREAM",
         "VLLM_PP_STEP_PROFILE_INTERVAL",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating

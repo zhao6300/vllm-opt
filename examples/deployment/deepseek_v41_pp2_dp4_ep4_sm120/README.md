@@ -302,6 +302,13 @@ Stage 0 can then run up to N steps ahead of stage 1's receives. The waits are
 `handle.wait()` on the NCCL work, which holds the GPU stream and never the CPU.
 The ring is skipped when experimental pipeline-sharing payloads are on.
 
+On the receiving side, `VLLM_PP_RECV_SIDE_STREAM=1` (NCCL transport only) posts
+the receive and the TP all-gather on a side stream, so both overlap stage 1's
+previous sampling and drafting instead of following them. It is ignored with
+cooperative kernels (e.g. SM120 mega mHC), which cannot launch while the receive
+holds SMs. A/B it with `VLLM_PP_STEP_PROFILE_INTERVAL=100`: stage 1's receive
+wait should drop.
+
 ## Phase 4: multi-microbatch PP overlap
 
 The step-level pipeline was already in place, and this deployment uses it as

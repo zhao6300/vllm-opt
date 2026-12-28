@@ -22,6 +22,7 @@ instead of `multi_gpu_test`, which starts a new process per test.
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import ray
@@ -110,6 +111,7 @@ class PPTransportWorker:
         tp_size: int = 1,
         fabric: bool = False,
         transport: str = "copy_engine",
+        recv_side_stream: bool = False,
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
@@ -118,7 +120,8 @@ class PPTransportWorker:
         values, so crossed chains would show. The residual is whole and the same
         on every TP rank (NCCL splits it across them when its size allows).
         `fabric` makes the chain look multi-node, so it shares buffers through
-        FABRIC handles."""
+        FABRIC handles. `recv_side_stream` receives NCCL tensors on a side
+        stream."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -150,7 +153,12 @@ class PPTransportWorker:
             specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
             chain: PPTransport
             if transport == "nccl":
-                chain = NcclTransport(pp_group, specs)
+                with patch.dict(
+                    os.environ,
+                    {"VLLM_PP_RECV_SIDE_STREAM": str(int(recv_side_stream))},
+                ):
+                    chain = NcclTransport(pp_group, specs)
+                assert (chain.recv_stream is None) == (first or not recv_side_stream)
                 broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
             elif transport == "mori_io":
                 # MoRI-IO carries no broadcasts; they stay on the PP broadcast
@@ -499,6 +507,21 @@ def test_copy_engine_tp2_pp2():
 @_multi_gpu(num_gpus=4)
 def test_nccl_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2, copy_engines=False, transport="nccl")
+
+
+@pytest.mark.parametrize(("pp_size", "tp_size"), [(2, 2), (4, 1)])
+@_multi_gpu(num_gpus=4)
+def test_nccl_recv_side_stream(pp_size: int, tp_size: int):
+    """Receiving (and, with TP, all-gathering) on a side stream delivers every
+    step's values, also to a middle stage that sends them on."""
+    _run_scenario(
+        "run_chain",
+        pp_size,
+        tp_size=tp_size,
+        copy_engines=False,
+        transport="nccl",
+        recv_side_stream=True,
+    )
 
 
 @_multi_gpu(num_gpus=4)

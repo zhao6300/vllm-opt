@@ -149,6 +149,33 @@ class NcclTransport(PPTransport):
         # metadata handle.
         self.send_work: list[Handle] = []
         self.send_ring: PPSendRing | None = None
+        self.recv_stream: torch.cuda.Stream | None = None
+        if envs.VLLM_PP_RECV_SIDE_STREAM and not pp_group.is_first_rank:
+            self._init_recv_stream()
+
+    def _init_recv_stream(self) -> None:
+        """Collective over the TP group (the side stream's communicator)."""
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            return
+        if (
+            current_platform.is_device_capability_family(100)  # DeepGEMM mega mHC
+            or envs.VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC
+            or envs.VLLM_FLASHINFER_MOE_EP_SM120
+            or envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
+        ):
+            logger.warning_once(
+                "VLLM_PP_RECV_SIDE_STREAM is ignored: a cooperative kernel (SM100 "
+                "DeepGEMM mega mHC, or SM120 mega mHC, MoE-EP or b12x EP MoE) "
+                "cannot launch while the receive holds SMs."
+            )
+            return
+        self.recv_stream = torch.cuda.Stream()
+        comm = get_tp_group().device_communicator
+        if (pynccl_comm := getattr(comm, "pynccl_comm", None)) is not None:
+            pynccl_comm.bind_stream(self.recv_stream)
 
     def wait_sends(self) -> None:
         for handle in self.send_work:
@@ -175,6 +202,24 @@ class NcclTransport(PPTransport):
             self.send_work = send(tensors)[1:]
 
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
+        if (stream := self.recv_stream) is None:
+            return self._irecv(pp_group)
+        main = torch.cuda.current_stream()
+        # c10d and PyNccl order their kernels after the current stream, so the
+        # receive and all-gather start without waiting for the main stream.
+        with torch.cuda.stream(stream):
+            received = self._irecv(pp_group)
+            tensors = received.tensors
+            for tensor in tensors.values():
+                if tensor.is_cuda:
+                    tensor.record_stream(main)
+        done = stream.record_event()
+        return AsyncIntermediateTensors(
+            tensors,
+            comm_postprocess=[lambda: torch.cuda.current_stream().wait_event(done)],
+        )
+
+    def _irecv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         from vllm.distributed.parallel_state import get_tp_group
 
         tensors, handles, postprocess = pp_group.irecv_tensor_dict(
