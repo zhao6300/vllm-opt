@@ -387,6 +387,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 and self.draft_watermarker is None
                 and self.supports_batch_sharded_draft_logits()
             ),
+            num_banks=self.vllm_config.pp_num_microbatches,
         )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:

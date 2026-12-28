@@ -684,7 +684,9 @@ def test_finish_requests_frees_slots_in_sorted_order():
     assert set(removed) == {"req-a", "req-b", "req-c", "req-d", "req-e"}
 
 
-def _make_sharded_draft_logits(tp_size: int, max_num_reqs: int) -> list:
+def _make_sharded_draft_logits(
+    tp_size: int, max_num_reqs: int, num_banks: int = 1
+) -> list:
     """One sharded DraftLogitsCache per simulated TP rank."""
     caches = []
     for rank in range(tp_size):
@@ -701,6 +703,7 @@ def _make_sharded_draft_logits(tp_size: int, max_num_reqs: int) -> list:
                     fill=0.0,
                     device=torch.device(DEVICE),
                     sharded=True,
+                    num_banks=num_banks,
                 )
             )
     return caches
@@ -723,6 +726,38 @@ def _draft_batch(slots: list[int], num_logits_per_req: int) -> SimpleNamespace:
 
 def _stale_drafts(cache, batch: SimpleNamespace) -> torch.Tensor:
     return cache.stale_drafts(batch.expanded_idx_mapping, batch.expanded_local_pos)
+
+
+@requires_gpu
+def test_sharded_draft_logits_banks_keep_pp_microbatches_apart():
+    """With one bank per PP microbatch, the other microbatch's draft step
+    leaves a request's rows alone; a request skipped past its microbatch's next
+    draft step is stale."""
+    tp_size, num_logits_per_req = 2, 2
+    owners = _make_sharded_draft_logits(tp_size, max_num_reqs=16, num_banks=2)
+    group_a, group_b, group_c = [0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]
+    for group in (group_a, group_b):
+        batch = _draft_batch(group, num_logits_per_req)
+        for o in owners:
+            o.assign(batch.idx_mapping, batch.idx_mapping_np)
+
+    def stale_of(slots):
+        stale = []
+        for o in owners:
+            owned = [s for s in slots if o.shard_mapping_np[s] == o._shard_idx]
+            batch = _draft_batch(owned, num_logits_per_req)
+            stale += _np(_stale_drafts(o, batch)).tolist()
+        return stale
+
+    assert not any(stale_of(group_a))
+    assert not any(stale_of(group_b))
+
+    # Group A is skipped and group C drafts in its bank instead.
+    batch = _draft_batch(group_c, num_logits_per_req)
+    for o in owners:
+        o.assign(batch.idx_mapping, batch.idx_mapping_np)
+    assert stale_of(group_a) == [False, True] * len(group_a)
+    assert not any(stale_of(group_b))
 
 
 @requires_gpu

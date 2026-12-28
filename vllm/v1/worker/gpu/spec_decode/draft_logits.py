@@ -36,6 +36,7 @@ def _assign_rows_kernel(
     row_mapping_ptr,
     inverse_row_mapping_ptr,
     num_reqs,
+    row_offset,
     NUM_SHARDS: tl.constexpr,
     SHARD_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -45,7 +46,7 @@ def _assign_rows_kernel(
     mask = req_block < num_reqs
     req_state_block = tl.load(idx_mapping_ptr + req_block, mask=mask, other=0)
     owners = shard_owner(req_block, NUM_SHARDS)
-    rows = shard_row(req_block, NUM_SHARDS)
+    rows = row_offset + shard_row(req_block, NUM_SHARDS)
     is_local = owners == SHARD_IDX
     tl.store(shard_mapping_ptr + req_state_block, owners, mask=mask)
     tl.store(row_mapping_ptr + req_state_block, tl.where(is_local, rows, -1), mask=mask)
@@ -88,7 +89,9 @@ class DraftLogitsCache:
     position i to rank i % tp, at row i // tp of its cache, so no rank caches
     more than cdiv(num_reqs, tp) requests however the request slots are spread.
 
-    Rows are reused every step. A request that the scheduler skips for a step
+    Each draft step takes the next of `num_banks` banks of rows, one per PP
+    microbatch, so the other microbatches' draft steps leave a request's rows
+    alone until it is verified. A request that the scheduler skips for a step
     keeps its drafts, but its row may since have been given to another
     request. `inverse_row_mapping` detects this, and `stale_drafts` marks those
     drafts invalid, so verification rejects them and samples from the target.
@@ -104,6 +107,7 @@ class DraftLogitsCache:
         fill: float,
         device: torch.device | str,
         sharded: bool = False,
+        num_banks: int = 1,
     ):
         num_rows = max_num_reqs
         # [max_num_reqs] Each request's row in values, -1 if another rank
@@ -113,7 +117,10 @@ class DraftLogitsCache:
             tp_group = get_tp_group()
             self._num_shards = tp_group.world_size
             self._shard_idx = tp_group.rank_in_group
-            num_rows = cdiv(max_num_reqs, self._num_shards)
+            self._bank_rows = cdiv(max_num_reqs, self._num_shards)
+            self._num_banks = num_banks
+            self._num_assigns = 0
+            num_rows = num_banks * self._bank_rows
             # Requests never drafted keep a slot-based owner. They have no
             # drafts, so any owner works as long as every rank agrees.
             slots = np.arange(max_num_reqs, dtype=np.int32)
@@ -142,6 +149,8 @@ class DraftLogitsCache:
         if self.row_mapping is None or num_reqs == 0:
             return
         self.shard_mapping_np[idx_mapping_np] = shard_owners(num_reqs, self._num_shards)
+        row_offset = self._num_assigns % self._num_banks * self._bank_rows
+        self._num_assigns += 1
         block_size = 1024
         _assign_rows_kernel[(triton.cdiv(num_reqs, block_size),)](
             idx_mapping,
@@ -149,6 +158,7 @@ class DraftLogitsCache:
             self.row_mapping,
             self.inverse_row_mapping,
             num_reqs,
+            row_offset,
             NUM_SHARDS=self._num_shards,
             SHARD_IDX=self._shard_idx,
             BLOCK_SIZE=block_size,
