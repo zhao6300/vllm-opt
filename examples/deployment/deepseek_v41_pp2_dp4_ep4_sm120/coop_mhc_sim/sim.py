@@ -86,6 +86,7 @@ class Sim:
         self.results = {}
         self.barriers = collections.defaultdict(set)
         self.resident = collections.defaultdict(set)
+        self.freed_rows = {}
         self.tick = 0
         self.workers = {}
         self.blocked = {}
@@ -155,6 +156,13 @@ class Sim:
                 yield self.enq(g, "bcast", Op("n", f"recv drafts({t})", comm=("bc", d)))
             queue[0] = ("pending", t, len(g.ops["bcast"]))
 
+    def freed(self, d, t):
+        """Whether every row of the slot step `t` consumes was freed."""
+        key = (0 if self.a.tp else d, t)
+        if key not in self.freed_rows:
+            self.freed_rows[key] = self.rng.random() < self.a.exclude_prob
+        return self.freed_rows[key]
+
     def pp0(self, d):
         g = self.gpus[(d, 0)]
         queue = collections.deque([None, None])
@@ -177,8 +185,7 @@ class Sim:
             if not step.real and self.a.fix == "none":
                 yield from self.post_recvs(g, d, queue)
             if slot is not None and (
-                self.a.fix == "idle-recv+wait"
-                or self.rng.random() >= self.a.exclude_prob
+                self.a.fix == "idle-recv+wait" or not self.freed(d, t)
             ):
                 yield self.enq(
                     g,
@@ -190,7 +197,8 @@ class Sim:
                         wait_count=slot[2],
                     ),
                 )
-            yield ("barrier", ("dp", 0, t), self.dp)
+            if not self.a.tp:
+                yield ("barrier", ("dp", 0, t), self.dp)
             yield from self.forward(
                 g, self.a.layers, 0, f"fwd({t})" if step.real else f"dummy({t})"
             )
@@ -223,7 +231,8 @@ class Sim:
                 yield self.wait_on(g, "main", "c10d")
             else:
                 yield ("result", ("result", d, t), None)
-            yield ("barrier", ("dp", 1, t), self.dp)
+            if not self.a.tp:
+                yield ("barrier", ("dp", 1, t), self.dp)
             tag = f"fwd({t})" if step.real else f"dummy({t})"
             yield from self.forward(g, self.a.layers, 1, tag)
             if step.real:
@@ -476,9 +485,12 @@ def make_plan(rng, dp, steps, idle_prob, spec):
 
 def trial(args, seed):
     rng = random.Random(seed)
-    plan = make_plan(
-        rng, args.dp, args.steps, args.idle_prob if args.dp > 1 else 0.0, args.spec
-    )
+    if args.tp:
+        # TP ranks run the same batch: identical steps, and DP=1 skips idle ones.
+        plan = make_plan(rng, 1, args.steps, 0.0, args.spec) * args.dp
+    else:
+        idle_prob = args.idle_prob if args.dp > 1 else 0.0
+        plan = make_plan(rng, args.dp, args.steps, idle_prob, args.spec)
     sim = Sim(args, plan, rng)
     return sim.run(), sim, plan
 
@@ -486,6 +498,12 @@ def trial(args, seed):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--dp", type=int, default=2)
+    p.add_argument(
+        "--tp",
+        action="store_true",
+        help="the --dp ranks are TP ranks of one DP rank: identical steps, "
+        "no idle steps, no DP sync",
+    )
     p.add_argument("--sms", type=int, default=4)
     p.add_argument("--layers", type=int, default=3)
     p.add_argument("--draft-layers", type=int, default=1)

@@ -34,9 +34,13 @@ deferred receive，和真实 step 一致；`idle-recv+wait` 在此基础上，sl
 | 协作 | reserve | 开 | 有 | 190 | 7 | 0 |
 | 协作 | reserve | 关 | 有 | 12 | 0 | 0 |
 
-`--dp 4`、`--sms 8 --layers 4 --draft-layers 2`、关掉 EPLB 和行释放时结论相同。`--dp 1`
-（空 step 被跳过）全部 0。`idle-recv` 在 reserve 下剩下的死锁都来自行释放：去掉它
-（`--exclude-prob 0`）就是 0。
+`--dp 4`、`--sms 8 --layers 4 --draft-layers 2`、关掉 EPLB 和行释放时结论相同。`idle-recv`
+在 reserve 下剩下的死锁都来自行释放：去掉它（`--exclude-prob 0`）就是 0。
+
+DP=1、TP=4（`--tp --dp 4 --eplb-every 0`：4 个 rank 步调一致，没有空 step）时：
+协作 + DSpark 在 reserve 下 16/200，free 下 0；`idle-recv+wait` 两种策略都是 0，
+`--exclude-prob 0` 也是 0。触发条件是 PP0 取回的那批请求全部已释放，
+`get_prev_sampled_outputs` 不等接收就返回。
 
 NCCL 多 channel（`--nccl-ctas 2|4`，每个 channel 和对端同号 channel 单独配对）时，
 `idle-recv+wait` 在 DP=2/3/4、两种策略下仍是 0，前提是 side stream 上同时驻留的 NCCL CTA
@@ -57,7 +61,7 @@ H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 
 ## 参数
 
-`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
+`--tp`（`--dp` 个 rank 当作同一 DP 里的 TP rank）、`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
 `--nccl-ctas`、`--coop-headroom`、
 `--sms`、`--layers`、`--draft-layers`、`--steps`、`--idle-prob`、`--queue-depth`（每卡未完成
 op 上限，模拟 CUDA 队列满）。调度策略 `free`/`reserve` 指协作 grid 等待时其他 stream 能否
