@@ -15,7 +15,12 @@ from vllm.distributed.parallel_state import (
     get_pp_group,
     get_tp_group,
 )
-from vllm.distributed.pp_transport import BroadcastSpec, NcclBroadcast, PPBroadcast
+from vllm.distributed.pp_transport import (
+    BroadcastSpec,
+    NcclBroadcast,
+    PPBroadcast,
+    uses_cooperative_kernels,
+)
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
@@ -114,6 +119,10 @@ class PPHandler:
     where streams share a hardware queue (ROCm) the two can deadlock.
     Copy-engine receives are posted at once: their wait holds no SMs, and the
     last rank's next send waits for them.
+
+    A cooperative kernel cannot launch while an NCCL receive is in flight, so
+    with one, every consumed receive is waited for, and a step before a dummy
+    forward posts its receive after that forward.
     """
 
     def __init__(
@@ -134,6 +143,7 @@ class PPHandler:
         self.device = device
         self.main_stream = current_stream()
         self.broadcast_stream = torch.cuda.Stream(device)
+        self.cooperative = uses_cooperative_kernels()
 
         # On non-last ranks, a FIFO with one entry per in-flight step: the entry
         # pushed by step T's `receive` is consumed pp_size steps later. Pre-seeded
@@ -377,19 +387,22 @@ class PPHandler:
         return hidden_states, aux_hidden_states
 
     def get_prev_sampled_outputs(
-        self, has_forward: bool = True
+        self, has_forward: bool = True, dummy_follows: bool = False
     ) -> dict[str, torch.Tensor | None] | None:
         """Consume the entry from pp_size steps ago and wait for its recv event,
         then filter out entries whose request was freed since `receive`. A step
-        without a forward calls no `receive`, so posts the next receive here.
+        without a forward calls no `receive`, so posts the next receive here,
+        or in `post_idle_recvs` if `dummy_follows` with a cooperative kernel.
         """
         if not self.queue:
             return None
         slot = self.queue.popleft()
         # Reserve this step's slot; `receive` overwrites it if applicable.
         self.queue.append(None)
-        assert not isinstance(slot, DeferredRecv), "posted by the previous step"
-        if not has_forward:
+        if isinstance(slot, DeferredRecv):
+            # The dummy forward that was to post it did not run.
+            slot = self._post_recv(slot)
+        if not has_forward and not (dummy_follows and self.cooperative):
             self._post_recvs(1)
         if slot is None:
             return None
@@ -404,6 +417,8 @@ class PPHandler:
         if exclude_mask.any():
             if exclude_mask.all():
                 # No states require update anymore.
+                if self.cooperative:
+                    self.main_stream.wait_event(slot.event)
                 return None
             # Filter excluded request indices.
             idx_mapping_np = np.where(exclude_mask, -1, slot.idx_mapping_np)
@@ -500,6 +515,12 @@ class PPHandler:
         if adaptive_verification is not None:
             self._relay_confidences(adaptive_verification)
         return bool(need_sampled_mask.all())
+
+    def post_idle_recvs(self) -> None:
+        """Post the receive a step without a forward left for after its dummy
+        forward."""
+        if self.queue:
+            self._post_recvs(1)
 
     def _post_recvs(self, num_slots: int) -> None:
         """Post the deferred receives in the first `num_slots` slots, in step

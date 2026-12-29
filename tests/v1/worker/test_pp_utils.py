@@ -236,7 +236,7 @@ def _decode_batch(num_reqs):
     return batch
 
 
-def _handler(posted, pp_size=2):
+def _handler(posted, pp_size=2, cooperative=False):
     """A non-last rank's PPHandler whose `_post_recv` records the posts, on a
     broadcast whose receives may be deferred."""
     handler = Mock(
@@ -246,6 +246,7 @@ def _handler(posted, pp_size=2):
         },
         queue=deque([None] * pp_size),
         req_idx_gen_np=np.zeros(16, dtype=np.int32),
+        cooperative=cooperative,
     )
     handler._sample_len.return_value = 1
 
@@ -357,3 +358,49 @@ def test_receive_of_freed_requests_is_still_posted():
 
     assert posted == [2]
     assert outputs is None
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_cooperative_kernels_wait_for_a_receive_of_freed_requests(cooperative):
+    posted: list[int] = []
+    handler = _handler(posted, cooperative=cooperative)
+
+    _step(handler, _decode_batch(2))
+    handler.req_idx_gen_np[:2] += 1
+    pp_utils.PPHandler.get_prev_sampled_outputs(handler, has_forward=False)
+    assert pp_utils.PPHandler.get_prev_sampled_outputs(handler) is None
+
+    assert handler.main_stream.wait_event.call_count == int(cooperative)
+
+
+@pytest.mark.parametrize("cooperative", [False, True])
+def test_cooperative_kernels_post_an_idle_receive_after_the_dummy_forward(
+    cooperative,
+):
+    posted: list[int] = []
+    handler = _handler(posted, cooperative=cooperative)
+
+    _step(handler, _decode_batch(2))
+    pp_utils.PPHandler.get_prev_sampled_outputs(
+        handler, has_forward=False, dummy_follows=True
+    )
+    assert posted == ([] if cooperative else [2])
+
+    pp_utils.PPHandler.post_idle_recvs(handler)
+    pp_utils.PPHandler.post_idle_recvs(handler)
+    assert posted == [2]
+
+
+def test_idle_receive_is_posted_by_its_consumer_without_a_dummy_forward():
+    posted: list[int] = []
+    handler = _handler(posted, cooperative=True)
+
+    _step(handler, _decode_batch(2))
+    pp_utils.PPHandler.get_prev_sampled_outputs(
+        handler, has_forward=False, dummy_follows=True
+    )
+    outputs = pp_utils.PPHandler.get_prev_sampled_outputs(handler)
+
+    assert posted == [2]
+    assert outputs is not None
+    handler.main_stream.wait_event.assert_called_once()

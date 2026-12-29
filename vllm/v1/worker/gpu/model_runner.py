@@ -1101,6 +1101,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         # Non-last PP ranks don't produce output for sampling.
         if not self.is_last_pp_rank:
+            if self.pp_handler is not None:
+                self.pp_handler.post_idle_recvs()
             self._end_stage_timing()
             return None, None
 
@@ -1442,7 +1444,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # For non-last PP ranks, update decode requests with sampler output from
         # the prior step in which they were scheduled (pp_size steps ago).
         if self.pp_handler is not None:
-            outputs = self.pp_handler.get_prev_sampled_outputs(has_forward)
+            # DP engines follow a step without tokens with a dummy forward.
+            outputs = self.pp_handler.get_prev_sampled_outputs(
+                has_forward, self.dp_size > 1
+            )
             if outputs is not None:
                 self.postprocess_sampled(**outputs)
 

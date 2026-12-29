@@ -25,6 +25,20 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def uses_cooperative_kernels() -> bool:
+    """Whether the model may run kernels that launch only once every SM is free
+    (SM100 DeepGEMM mega mHC, or SM120 mega mHC, MoE-EP or b12x EP MoE), which
+    an NCCL kernel in flight on another stream would block."""
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(100)
+        or envs.VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC
+        or envs.VLLM_FLASHINFER_MOE_EP_SM120
+        or envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
+    )
+
+
 @dataclass(frozen=True)
 class IntermediateTensorSpec:
     """An intermediate tensor a PP stage receives: its dtype and per-token shape,
@@ -160,12 +174,7 @@ class NcclTransport(PPTransport):
 
         if not current_platform.is_cuda():
             return
-        if (
-            current_platform.is_device_capability_family(100)  # DeepGEMM mega mHC
-            or envs.VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC
-            or envs.VLLM_FLASHINFER_MOE_EP_SM120
-            or envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
-        ):
+        if uses_cooperative_kernels():
             logger.warning_once(
                 "VLLM_PP_RECV_SIDE_STREAM is ignored: a cooperative kernel (SM100 "
                 "DeepGEMM mega mHC, or SM120 mega mHC, MoE-EP or b12x EP MoE) "

@@ -328,6 +328,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner.lora_config = None
     runner.is_first_pp_rank = True
     runner.is_last_pp_rank = False
+    runner.pp_handler = Mock()
     runner.kv_connector = Mock()
     runner.eplb = Mock()
     # A non-last stage closes its step timing in _dummy_run.
@@ -339,6 +340,7 @@ def test_dummy_run_requests_fit_in_budget(
     runner._dummy_run(max_num_tokens)
 
     assert scheduled == [expected]
+    runner.pp_handler.post_idle_recvs.assert_called_once_with()
 
 
 def test_qsa_circular_group_uses_custom_slot_mapping(monkeypatch):
