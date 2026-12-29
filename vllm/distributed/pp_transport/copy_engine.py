@@ -26,7 +26,9 @@ and `empty` is written as across nodes.
 The receiver waits on it as soon as the step's metadata arrives, so the sender
 records it again only once the next stage has received a later step. Such a
 chain carries no broadcasts, and each TP rank sends one of tp equal chunks of
-every whole tensor, which the next stage all-gathers over TP.
+every whole tensor, which the next stage all-gathers over TP. With
+`VLLM_PP_COPY_ENGINE_TP_GATHER=1` that all-gather runs on copy engines too
+(`_TpGather`), so it holds no SM and overlaps the stage's previous step.
 
 With TP or PCP > 1, each (PCP, TP) position's PP chain is its own transport,
 sending to the same position in the next stage: each TP rank sends its own rows
@@ -58,6 +60,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+import vllm.envs as envs
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.distributed.pp_transport import (
     AsyncIntermediateTensors,
@@ -455,6 +458,93 @@ class _ChainSetup:
         return ptr
 
 
+class _TpGather:
+    """All-gathers over TP, on copy engines, the chunks a stage received.
+
+    Each rank copies its chunks into every TP peer's receive region, publishes
+    them by an interprocess event, and waits for the peers' events. The ranks
+    meet on the host in between, so that each waits only on a recorded event.
+    A rank writes into a peer's region again once the peer flagged the previous
+    step as read.
+    """
+
+    def __init__(
+        self,
+        setup: _ChainSetup,
+        tp: "GroupCoordinator | None",
+        handle: Any,
+        nbytes: int,
+    ) -> None:
+        """Part of a `CopyEngineTransport`'s collective setup. `handle` and
+        `nbytes` describe this rank's receive buffer; `tp` is None on the ranks
+        of a stage with nothing to gather."""
+        self.tp = tp
+        flags_nbytes = 0 if tp is None else 8 * tp.world_size + 8
+
+        def share() -> tuple[Any, ...] | None:
+            if tp is None:
+                return None
+            # The last step each peer read, then the staging word to write one.
+            self.flags, flags_handle = setup.allocate(flags_nbytes)
+            self.events = [
+                torch.cuda.Event(interprocess=True) for _ in range(_NUM_EVENTS)
+            ]
+            return handle, flags_handle, [e.ipc_handle() for e in self.events]
+
+        shared = setup.step(share)[setup.pp_group.rank_in_group]
+        if tp is not None:
+            peers: list[Any] = [None] * tp.world_size
+            torch.distributed.all_gather_object(peers, shared, group=tp.cpu_group)
+
+        def connect() -> None:
+            if tp is None:
+                return
+            device = torch.device("cuda", torch.accelerator.current_device_index())
+            # Per peer: its rank, receive region, flags and events.
+            self.peers = [
+                (
+                    r,
+                    setup.open(buf_handle, nbytes) + _DATA_OFFSET,
+                    setup.open(flags_handle, flags_nbytes),
+                    [torch.cuda.Event.from_ipc_handle(device, h) for h in events],
+                )
+                for r, (buf_handle, flags_handle, events) in enumerate(peers)
+                if r != tp.rank_in_group
+            ]
+
+        setup.step(connect)
+
+    def run(
+        self,
+        stream: torch.cuda.Stream,
+        region: int,
+        chunks: list[tuple[int, int]],
+        seq: int,
+    ) -> None:
+        """Queue on `stream` the copy of this rank's `chunks` (offset, bytes) of
+        its receive `region` into every peer's, then the wait for theirs."""
+        from cuda.bindings import runtime as cudart
+
+        kind = cudart.cudaMemcpyKind.cudaMemcpyDefault
+        for r, peer_region, _, _ in self.peers:
+            _CudaCopyEngines.wait_flag(stream, self.flags + 8 * r, seq - 1)
+            for offset, nbytes in chunks:
+                src, dst = region + offset, peer_region + offset
+                _check(
+                    cudart.cudaMemcpyAsync(dst, src, nbytes, kind, stream.cuda_stream)
+                )
+        self.events[seq % _NUM_EVENTS].record(stream)
+        torch.distributed.barrier(group=self.tp.cpu_group)
+        for *_, events in self.peers:
+            stream.wait_event(events[seq % _NUM_EVENTS])
+
+    def release(self, stream: torch.cuda.Stream, seq: int) -> None:
+        """Flag step `seq` as read, after `stream` read it from the region."""
+        rank, staging = self.tp.rank_in_group, self.flags + 8 * self.tp.world_size
+        for _, _, flags, _ in self.peers:
+            _CudaCopyEngines.write_remote_flag(stream, flags + 8 * rank, seq, staging)
+
+
 class CopyEngineTransport(PPTransport):
     def __init__(
         self,
@@ -579,6 +669,7 @@ class CopyEngineTransport(PPTransport):
             )
             self.recv_layout = _flatten(layout, self.recv_chunked)
             self.ready_stream = torch.cuda.Stream() if use_events else None
+            self.recv_ptr = ptr + _DATA_OFFSET
             self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(layout))
             self.full = ptr
             self.peer_empty = prev_ptr + 8
@@ -602,38 +693,69 @@ class CopyEngineTransport(PPTransport):
             # Metadata sends with their step's peer_done and number.
             self.pending: deque[tuple[Any, torch.cuda.Event, int]] = deque()
 
+        # Whether the next stage, and this one, gather on copy engines.
+        gathers = use_events and envs.VLLM_PP_COPY_ENGINE_TP_GATHER and tp_size > 1
+        self.gather_next = (
+            gathers and not pp_group.is_last_rank and bool(self.send_chunked)
+        )
+        self.gather: _TpGather | None = None
+        if gathers:
+            receives = not pp_group.is_first_rank and bool(self.recv_chunked)
+            gather = _TpGather(
+                setup,
+                get_tp_group() if receives else None,
+                ranks[rank][1],
+                _DATA_OFFSET + _nbytes(layout),
+            )
+            if receives:
+                self.gather = gather
+
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         """This step's tensors, as views of the persistent tensors. The wait
         for the previous stage and the copy are queued on the current stream
         when `.tensors` is first read, so GPU work queued before then (input
         preparation) overlaps the transfer, as with NCCL."""
         meta = pp_group.recv_object(src=self.src)
+        seq = meta["seq"]
+        out = {k: self.persistent[k][:n] for k, n in meta["rows"].items()}
+        tp = get_tp_group()
+        # Without `gather`, this rank's region holds only its own chunks.
+        parts = tp.world_size if self.gather is None else 1
+        numel = {k: out[k].numel() // parts for k in self.recv_chunked}
+        src = _views(self.recv_buf, self.recv_layout, meta["rows"] | numel)
         ready = None
         if self.ready_stream is not None:
             # Before the next receive, which lets the sender record it again.
-            self.ready_stream.wait_event(self.peer_events[meta["seq"] % _NUM_EVENTS])
+            self.ready_stream.wait_event(self.peer_events[seq % _NUM_EVENTS])
+            if self.gather is not None:
+                chunks = []
+                for key in self.recv_chunked:
+                    r = self.recv_layout[key]
+                    nbytes = numel[key] // tp.world_size * r.row_bytes
+                    chunks.append((r.offset + tp.rank_in_group * nbytes, nbytes))
+                self.gather.run(self.ready_stream, self.recv_ptr, chunks, seq)
             ready = self.ready_stream.record_event()
-        out = {k: self.persistent[k][:n] for k, n in meta["rows"].items()}
-        tp = get_tp_group()
-        numel = {k: out[k].numel() // tp.world_size for k in self.recv_chunked}
-        src = _views(self.recv_buf, self.recv_layout, meta["rows"] | numel)
 
         def copy_in() -> None:
             stream = torch.cuda.current_stream()
             if ready is None:
-                self.engines.wait_flag(stream, self.full, meta["seq"])
+                self.engines.wait_flag(stream, self.full, seq)
             else:
                 stream.wait_event(ready)
             for key, view in src.items():
                 if key in self.recv_chunked:
-                    view = tp.all_gather(view, 0).view_as(out[key])
+                    if self.gather is None:
+                        view = tp.all_gather(view, 0)
+                    view = view.view_as(out[key])
                 out[key].copy_(view)
             if self.stage_empty is None:
-                self.engines.write_flag(stream, self.peer_empty, meta["seq"])
+                self.engines.write_flag(stream, self.peer_empty, seq)
             else:
                 _CudaCopyEngines.write_remote_flag(
-                    stream, self.peer_empty, meta["seq"], self.stage_empty
+                    stream, self.peer_empty, seq, self.stage_empty
                 )
+            if self.gather is not None:
+                self.gather.release(stream, seq)
 
         return AsyncIntermediateTensors(out, comm_postprocess=[copy_in])
 
@@ -654,12 +776,23 @@ class CopyEngineTransport(PPTransport):
                 for k in self.send_chunked
             }
         sent_rows = {k: t.shape[0] for k, t in tensors.items()}
+        layout = self.send_layout
+        if self.gather_next:
+            # Each rank's chunk lands at its own place in the next stage's region.
+            tp_rank = get_tp_group().rank_in_group
+            layout = layout | {
+                k: layout[k]._replace(
+                    offset=layout[k].offset
+                    + tp_rank * sent_rows[k] * layout[k].row_bytes
+                )
+                for k in self.send_chunked
+            }
 
         # Main stream: pack once the previous peer copy is done.
         main = torch.cuda.current_stream()
         if self.peer_done is not None:
             main.wait_event(self.peer_done)
-        for key, dst in _views(self.send_buf, self.send_layout, sent_rows).items():
+        for key, dst in _views(self.send_buf, layout, sent_rows).items():
             dst.copy_(tensors[key])
         packed = torch.cuda.Event()
         packed.record(main)
@@ -667,7 +800,7 @@ class CopyEngineTransport(PPTransport):
         # Side stream: peer copy once the receive region is empty, then publish.
         self.stream.wait_event(packed)
         self.engines.wait_flag(self.stream, self.empty, self.seq - 1)
-        self.copier.copy(self.stream, self.send_layout, sent_rows, self.seq)
+        self.copier.copy(self.stream, layout, sent_rows, self.seq)
         self.peer_done = torch.cuda.Event()
         self.peer_done.record(self.stream)
 

@@ -374,8 +374,9 @@ def create_pp_transport(
     if pp_handler is not None:
         pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
-        "PP transport: copy engines%s (broadcasts: %s)",
+        "PP transport: copy engines%s%s (broadcasts: %s)",
         " over PCIe with CUDA events" if transport.use_events else "",
+        ", TP gather included" if transport.gather or transport.gather_next else "",
         ", ".join(transport.broadcasts) or "none",
     )
     return transport

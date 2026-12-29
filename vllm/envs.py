@@ -148,6 +148,7 @@ if TYPE_CHECKING:
     VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS: int | None = None
     VLLM_PP_SEND_BUFFERS: int = 0
     VLLM_PP_RECV_SIDE_STREAM: bool = False
+    VLLM_PP_COPY_ENGINE_TP_GATHER: bool = False
     VLLM_PP_STEP_PROFILE_INTERVAL: int = 0
     VLLM_DISTRIBUTED_USE_SPLIT_GROUP: bool = False
     VLLM_XLA_USE_SPMD: bool = False
@@ -1170,6 +1171,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # cooperative MoE), which cannot launch while the receive holds SMs.
     "VLLM_PP_RECV_SIDE_STREAM": lambda: bool(
         int(os.getenv("VLLM_PP_RECV_SIDE_STREAM", "0"))
+    ),
+    # Copy-engine PP transport over PCIe with TP > 1: all-gather the next
+    # stage's TP chunks on copy engines too, instead of NCCL on its main stream,
+    # so the gather holds no SM and overlaps the stage's previous step. Adds a
+    # host barrier across TP ranks to each receive.
+    "VLLM_PP_COPY_ENGINE_TP_GATHER": lambda: bool(
+        int(os.getenv("VLLM_PP_COPY_ENGINE_TP_GATHER", "0"))
     ),
     # Log per-rank PP step timings (GPU time from CUDA events: step cadence,
     # execute, receive and send waits, sampling, drafting) averaged over this
@@ -3522,6 +3530,7 @@ def compile_factors() -> dict[str, object]:
         "VLLM_PP_PACK_FREE_STEP_PREFILL_TOKENS",
         "VLLM_PP_SEND_BUFFERS",
         "VLLM_PP_RECV_SIDE_STREAM",
+        "VLLM_PP_COPY_ENGINE_TP_GATHER",
         "VLLM_PP_STEP_PROFILE_INTERVAL",
         # Location-only derived paths: where a cache/config directory lives
         # cannot affect compiled artifacts, and hashing them means relocating

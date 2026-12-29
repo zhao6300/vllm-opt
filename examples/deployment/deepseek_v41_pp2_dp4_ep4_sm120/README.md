@@ -316,6 +316,13 @@ access between the PP GPUs (`torch.cuda.can_device_access_peer`). Before serving
 with it, check data integrity on the host:
 `pytest tests/distributed/test_pp_transport.py -k pcie`.
 
+With TP > 1, the next stage still all-gathers those 1/TP chunks with NCCL on its
+main stream. `VLLM_PP_COPY_ENGINE_TP_GATHER=1` moves that to copy engines: each
+rank copies its chunk into its TP peers' receive buffers on a side stream, which
+overlaps the stage's previous step and holds no SM, at the cost of a host barrier
+across TP ranks per receive. Stage 0 to stage 1 traffic is unchanged. The startup
+log then says `TP gather included`.
+
 On the receiving side, `VLLM_PP_RECV_SIDE_STREAM=1` (NCCL transport only) posts
 the receive and the TP all-gather on a side stream, so both overlap stage 1's
 previous sampling and drafting instead of following them. It is ignored with

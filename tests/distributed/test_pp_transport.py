@@ -114,6 +114,7 @@ class PPTransportWorker:
         transport: str = "copy_engine",
         recv_side_stream: bool = False,
         pcie: bool = False,
+        tp_gather: bool = False,
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
@@ -123,7 +124,8 @@ class PPTransportWorker:
         on every TP rank (NCCL splits it across them when its size allows).
         `fabric` makes the chain look multi-node, so it shares buffers through
         FABRIC handles. `recv_side_stream` receives NCCL tensors on a side
-        stream. `pcie` makes the copy engines take the path without NVLink."""
+        stream. `pcie` makes the copy engines take the path without NVLink,
+        and `tp_gather` also all-gathers the TP chunks on them."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -171,15 +173,20 @@ class PPTransportWorker:
                 chain = MoriIOTransport(pp_group, persistent, specs)
                 broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
             else:
-                engines = CopyEngineTransport(
-                    _config(tp_size),
-                    pp_group,
-                    persistent,
-                    specs,
-                    BROADCASTS,
-                    allow_events=pcie,
-                )
+                with patch.dict(
+                    os.environ,
+                    {"VLLM_PP_COPY_ENGINE_TP_GATHER": str(int(tp_gather))},
+                ):
+                    engines = CopyEngineTransport(
+                        _config(tp_size),
+                        pp_group,
+                        persistent,
+                        specs,
+                        BROADCASTS,
+                        allow_events=pcie,
+                    )
                 assert engines.use_events == pcie
+                assert (engines.gather is not None) == (tp_gather and not first)
                 # Neither SDMA nor events carry broadcasts.
                 broadcast = engines.broadcasts.get("tokens")
                 chain = engines
@@ -516,12 +523,22 @@ def test_copy_engine_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2)
 
 
-@pytest.mark.parametrize(("pp_size", "tp_size"), [(2, 1), (2, 2), (4, 1)])
+@pytest.mark.parametrize(
+    ("pp_size", "tp_size", "tp_gather"),
+    [(2, 1, False), (2, 2, False), (4, 1, False), (2, 2, True)],
+)
 @_multi_gpu(num_gpus=4)
-def test_copy_engine_pcie(pp_size: int, tp_size: int):
+def test_copy_engine_pcie(pp_size: int, tp_size: int, tp_gather: bool):
     if not current_platform.is_cuda():
         pytest.skip("the PCIe path needs CUDA")
-    _run_scenario("run_chain", pp_size, tp_size=tp_size, copy_engines=False, pcie=True)
+    _run_scenario(
+        "run_chain",
+        pp_size,
+        tp_size=tp_size,
+        copy_engines=False,
+        pcie=True,
+        tp_gather=tp_gather,
+    )
 
 
 @_multi_gpu(num_gpus=4)
