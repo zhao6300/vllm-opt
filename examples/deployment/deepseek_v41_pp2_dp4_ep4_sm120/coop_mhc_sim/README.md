@@ -55,10 +55,15 @@ H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 `--tp --dp 4`。前提和上面一样：EPLB 的 NCCL CTA 占不满整卡。`--sms 8 --nccl-ctas 8
 --eplb-every 5` 让它占满时仍会死锁；`--sms 16 --nccl-ctas 2|4` 时为 0。
 
-PCIe 上的 copy engine（`VLLM_PP_TRANSPORT=copy_engine`，见上级 README）只传激活，
-广播仍走 NCCL，对应 `--pp-transport ce-act`。这时 DP=2/4 在 `--fix none` 下仍然死锁
-（广播引起），在 `--fix idle-recv+wait`（现在 PPHandler 的行为）下 DP=2/4 和
-`--tp --dp 4` 都是 0。
+PCIe 上的 copy engine（`VLLM_PP_TRANSPORT=copy_engine`，见上级 README）在 DP>1 时
+激活和广播都走 copy engine。广播靠 interprocess event 加一条主机消息，接收端 CPU 要等
+发送端投递后才能投递接收，对应 `--pp-transport ce-event`。`--dp 2/4`、`--tp --dp 4`、
+关 EPLB、`--queue-depth 6`、`--sms 8 --layers 4 --draft-layers 2`、`--exclude-prob 0`
+下三种 `--fix` 都是 0。
+
+DP=1 时广播仍走 NCCL，对应 `--pp-transport ce-act`。`--pp-transport ce-act --dp 2`
+在 `--fix none` 下仍然死锁（广播引起），在 `--fix idle-recv+wait`（现在 PPHandler 的
+行为）下是 0。
 
 ## 等待环（`python sim.py --trace 0`：step 3 两个 DP 都真实，step 4 DP1 空闲、DP0 真实）
 

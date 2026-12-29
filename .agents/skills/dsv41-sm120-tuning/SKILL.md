@@ -115,9 +115,9 @@ data supports it. Never change defaults in code as part of a tuning run.
 - **Mega mHC**: the SM120 kernel is one cooperative launch over every SM, so
   it cannot start while any kernel on another stream holds an SM.
   - Keep `VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC=0` whenever PP>1 uses NCCL for
-    the PP broadcasts: with the NCCL transport, with a copy-engine transport
-    whose log says `broadcasts: none`, or with adaptive verification on (its
-    confidences relay stays on NCCL). These broadcasts hold SMs on a side
+    the PP broadcasts: with the NCCL transport, or with a copy-engine transport
+    whose log says `broadcasts: none` (over PCIe at DP 1). These broadcasts,
+    adaptive verification's confidences included, hold SMs on a side
     stream. With DP + EP + DSpark and LMCache's zero-token steps this
     deadlocked PP2 x DP2 serving, and turning the switch off fixed it; see
     `examples/deployment/deepseek_v41_pp2_dp4_ep4_sm120/coop_mhc_sim/`.

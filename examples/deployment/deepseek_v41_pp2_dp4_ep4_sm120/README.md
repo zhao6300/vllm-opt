@@ -309,8 +309,11 @@ launching.
 
 `VLLM_PP_TRANSPORT=copy_engine` moves the activations off NCCL on PCIe GPUs: copy
 engines hold no SM, so the transfer overlaps stage 1's compute even with mega
-mHC on. A CUDA event marks each step's copy ready, the sampled tokens and drafts
-stay on NCCL, and each TP rank sends 1/TP of the whole tensors. `auto` never
+mHC on. A CUDA event marks each step's copy ready, and each TP rank sends 1/TP of
+the whole tensors. With DP > 1 the sampled tokens, drafts and adaptive
+verification confidences move to copy engines too; stage 0 then waits on the
+host until stage 1 has queued them, and the startup log lists them after
+`broadcasts:`. At DP 1 they stay on NCCL (`broadcasts: none`). `auto` never
 picks this path, and `VLLM_PP_SEND_BUFFERS` is ignored under it. It needs P2P
 access between the PP GPUs (`torch.cuda.can_device_access_peer`). Before serving
 with it, check data integrity on the host:

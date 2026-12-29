@@ -25,8 +25,9 @@ interprocess CUDA event publishes each step's copy instead of the `full` flag,
 and `empty` is written as across nodes.
 The receiver waits on it as soon as the step's metadata arrives, so the sender
 records it again only once the next stage has received a later step. Such a
-chain carries no broadcasts, and each TP rank sends one of tp equal chunks of
-every whole tensor, which the next stage all-gathers over TP. With
+chain carries the broadcasts only under DP > 1, by events too
+(`CopyEngineBroadcast`), and each TP rank sends one of tp equal chunks of every
+whole tensor, which the next stage all-gathers over TP. With
 `VLLM_PP_COPY_ENGINE_TP_GATHER=1` that all-gather runs on copy engines too
 (`_TpGather`), so it holds no SM and overlaps the stage's previous step, for
 steps of `VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS` or more; smaller steps keep
@@ -661,11 +662,15 @@ class CopyEngineTransport(PPTransport):
         prev_ptr, send_ptr, self.copier = setup.step(connect)[rank]
         if use_events and self.copier is not None:
             self.copier.events = self.events
-        # With SDMA engines (ROCm) or events the broadcasts stay on NCCL.
+        # With SDMA engines (ROCm) the broadcasts stay on NCCL. With events
+        # they move to copy engines only under DP > 1, where an NCCL broadcast
+        # holding SMs can deadlock a cooperative kernel.
         self.broadcasts: dict[str, PPBroadcast] = {}
-        if engines is _CudaCopyEngines and not use_events:
+        if engines is _CudaCopyEngines and (
+            not use_events or vllm_config.parallel_config.data_parallel_size > 1
+        ):
             self.broadcasts = {
-                name: CopyEngineBroadcast(setup, specs)
+                name: CopyEngineBroadcast(setup, specs, use_events)
                 for name, specs in broadcast_specs.items()
             }
 
@@ -845,25 +850,59 @@ class CopyEngineBroadcast(PPBroadcast):
     Receivers enqueue the wait at step N, well before the last rank samples
     that step; as a stream memory op it occupies no SM, unlike an NCCL receive
     kernel.
+
+    Without NVLink (`use_events`), an interprocess event per receiver publishes
+    step N instead of `full`: the last rank records it after the copy and then
+    sends N over the CPU group, which the receiver awaits before it enqueues
+    the wait. So `recv` blocks the host until the last rank has queued step N.
+    All broadcasts of a chain share these messages, so every rank must call
+    them in one order.
     """
 
-    def __init__(self, setup: _ChainSetup, specs: dict[str, BroadcastSpec]) -> None:
+    def __init__(
+        self,
+        setup: _ChainSetup,
+        specs: dict[str, BroadcastSpec],
+        use_events: bool = False,
+    ) -> None:
         """Part of a `CopyEngineTransport`'s collective setup."""
         rank, last = setup.pp_group.rank_in_group, setup.pp_group.world_size - 1
         is_last = rank == last
+        self.pp_group, self.use_events = setup.pp_group, use_events
+        # The last rank's event ring per receiver; a receiver's own, opened.
+        self.events: list[list[torch.cuda.Event]] = []
+        self.peer_events: list[torch.cuda.Event] = []
+        # The last rank's messages that a receiver may not have taken yet.
+        self.pending: deque[Any] = deque()
         self.layout = _layout(
             {k: torch.empty(n, dtype=d, device="meta") for k, (d, n) in specs.items()}
         )
         recv_nbytes = _DATA_OFFSET + _nbytes(self.layout)
         last_nbytes = _DATA_OFFSET + 8 * last
 
-        ranks = setup.step(
-            lambda: setup.allocate(last_nbytes if is_last else recv_nbytes)
-        )
+        def allocate() -> tuple[Any, ...]:
+            ptr, handle = setup.allocate(last_nbytes if is_last else recv_nbytes)
+            if use_events and is_last:
+                self.events = [
+                    [torch.cuda.Event(interprocess=True) for _ in range(_NUM_EVENTS)]
+                    for _ in range(last)
+                ]
+            handles = [[e.ipc_handle() for e in ring] for ring in self.events]
+            return ptr, handle, handles
+
+        ranks = setup.step(allocate)
         ptr = ranks[rank][0]
 
         def connect() -> tuple[Any, ...]:
             if not is_last:
+                if use_events:
+                    device = torch.device(
+                        "cuda", torch.accelerator.current_device_index()
+                    )
+                    self.peer_events = [
+                        torch.cuda.Event.from_ipc_handle(device, handle)
+                        for handle in ranks[last][2][rank]
+                    ]
                 return setup.open(ranks[last][1], last_nbytes), None, []
             send_ptr = setup.allocate_local(_nbytes(self.layout))
             copiers = []
@@ -879,6 +918,8 @@ class CopyEngineBroadcast(PPBroadcast):
                         not setup.one_node,
                     )
                 )
+                if use_events:
+                    copiers[r].events = self.events[r]
             return None, send_ptr, copiers
 
         last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
@@ -890,8 +931,10 @@ class CopyEngineBroadcast(PPBroadcast):
             self.recv_buf = _device_bytes(ptr + _DATA_OFFSET, _nbytes(self.layout))
             self.full = ptr
             self.peer_empty = last_ptr + _DATA_OFFSET + 8 * rank
-            # Local staging for the empty flag written to another node.
-            self.stage_empty = None if setup.one_node else ptr + 16
+            # Local staging for the empty flag written to another node, or over
+            # PCIe.
+            direct = setup.one_node and not use_events
+            self.stage_empty = None if direct else ptr + 16
 
     def send(self, tensors: dict[str, torch.Tensor]) -> None:
         stream = torch.cuda.current_stream()
@@ -901,14 +944,31 @@ class CopyEngineBroadcast(PPBroadcast):
         # Packing is stream-ordered after the previous step's peer copies.
         for key, dst in _views(self.send_buf, self.layout, numel).items():
             dst.copy_(tensors[key].reshape(-1))
+        # A receiver enqueues its wait on a step's event before it takes the
+        # next message, so this bound keeps events from being recorded under it.
+        while len(self.pending) > (_NUM_EVENTS - 2) * len(self.copiers):
+            self.pending.popleft().wait()
         for empty, copier in zip(self.empty, self.copiers):
             _CudaCopyEngines.wait_flag(stream, empty, self.seq - 1)
             copier.copy(stream, self.layout, numel, self.seq)
+        if self.use_events:
+            message = (*self.layout, self.seq)
+            for r in range(len(self.copiers)):
+                self.pending.append(self.pp_group.isend_object(message, dst=r))
+
+    def can_defer_recv(self) -> bool:
+        # Posted later, a receive blocks the host for less long.
+        return self.use_events
 
     def recv(self, shapes: dict[str, tuple[int, ...]]) -> dict[str, torch.Tensor]:
         stream = torch.cuda.current_stream()
         self.seq += 1
-        _CudaCopyEngines.wait_flag(stream, self.full, self.seq)
+        if self.use_events:
+            message = self.pp_group.recv_object(src=self.pp_group.world_size - 1)
+            assert message == (*self.layout, self.seq), message
+            stream.wait_event(self.peer_events[self.seq % _NUM_EVENTS])
+        else:
+            _CudaCopyEngines.wait_flag(stream, self.full, self.seq)
         numel = {k: math.prod(shape) for k, shape in shapes.items()}
         out = {
             k: view.clone().view(shapes[k])

@@ -10,11 +10,7 @@ import numpy as np
 import torch
 
 import vllm.envs as envs
-from vllm.distributed.parallel_state import (
-    get_pp_broadcast_group,
-    get_pp_group,
-    get_tp_group,
-)
+from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.distributed.pp_transport import (
     BroadcastSpec,
     NcclBroadcast,
@@ -118,7 +114,9 @@ class PPHandler:
     activation receive: the broadcast is relayed between non-last ranks, so
     where streams share a hardware queue (ROCm) the two can deadlock.
     Copy-engine receives are posted at once: their wait holds no SMs, and the
-    last rank's next send waits for them.
+    last rank's next send waits for them. Without NVLink they are posted as
+    NCCL ones are, since posting blocks the host until the last rank has queued
+    its send.
 
     A cooperative kernel cannot launch while an NCCL receive is in flight, so
     with one, every consumed receive is waited for, and a step before a dummy
@@ -173,6 +171,9 @@ class PPHandler:
         if num_speculative_steps > 0:
             self.broadcast_specs["drafts"] = {
                 "drafts": (torch.int64, n * num_speculative_steps)
+            }
+            self.broadcast_specs["confidences"] = {
+                "confidences": (torch.float32, n * num_speculative_steps)
             }
         self.broadcasts: dict[str, PPBroadcast] = {
             name: NcclBroadcast(specs, device)
@@ -453,8 +454,7 @@ class PPHandler:
         assert self.is_last_rank
         with torch.cuda.stream(self.broadcast_stream):
             self.broadcast_stream.wait_stream(self.main_stream)
-            group = get_pp_broadcast_group()
-            group.broadcast(confidences, src=group.world_size - 1)
+            self.broadcasts["confidences"].send({"confidences": confidences})
             confidences.record_stream(self.broadcast_stream)
 
     def _relay_confidences(
@@ -466,8 +466,10 @@ class PPHandler:
             # `accept_remote_confidences` overwrites the buffer the main stream
             # read the previous step, so the relay must not overtake that read.
             self.broadcast_stream.wait_stream(self.main_stream)
-            group = get_pp_broadcast_group()
-            group.broadcast(confidences, src=group.world_size - 1)
+            received = self.broadcasts["confidences"].recv(
+                {"confidences": confidences.shape}
+            )
+            confidences.copy_(received["confidences"])
             confidences.record_stream(self.main_stream)
             adaptive_verification.accept_remote_confidences()
 

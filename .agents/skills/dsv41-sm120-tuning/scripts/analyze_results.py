@@ -156,9 +156,8 @@ def _mhc_recommendation(
         )
         if pipeline == "copy-engine":
             notes.append(
-                "Only while the copy engines carry the PP broadcasts ('broadcasts: "
-                "sampled, drafts') and adaptive verification is off: its "
-                "confidences relay stays on NCCL."
+                "Only while the copy engines carry the PP broadcasts: the startup "
+                "log lists them after 'broadcasts:', not 'none'."
             )
         notes.append(
             "With --enable-eplb, validate under load: EPLB's NCCL transfers also "

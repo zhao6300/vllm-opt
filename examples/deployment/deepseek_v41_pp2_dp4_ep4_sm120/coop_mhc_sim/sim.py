@@ -107,7 +107,12 @@ class Sim:
     def enq(self, g, stream, op):
         if op.kind == "n":
             op.ctas = self.a.nccl_ctas
-            sm_free = {"nccl": (), "ce": ("pp", "bc"), "ce-act": ("pp",)}
+            sm_free = {
+                "nccl": (),
+                "ce": ("pp", "bc"),
+                "ce-act": ("pp",),
+                "ce-event": ("pp", "bc"),
+            }
             if op.comm[0] in sm_free[self.a.pp_transport]:
                 op.ctas, op.sms = 1, 0
             op.seq = g.comm_seq[op.comm]
@@ -154,9 +159,15 @@ class Sim:
         slot = queue[0]
         if isinstance(slot, tuple) and slot[0] == "deferred":
             _, t, drafts = slot
+            # Over PCIe events, the host waits for the sender to queue its send.
+            hosted = self.a.pp_transport == "ce-event"
+            if hosted:
+                yield ("flags", [("sent", d, "sampled", t)])
             yield self.wait_on(g, "bcast", "main")
             yield self.enq(g, "bcast", Op("n", f"recv sampled({t})", comm=("bc", d)))
             if drafts:
+                if hosted:
+                    yield ("flags", [("sent", d, "drafts", t)])
                 yield self.enq(g, "bcast", Op("n", f"recv drafts({t})", comm=("bc", d)))
             queue[0] = ("pending", t, len(g.ops["bcast"]))
 
@@ -247,6 +258,7 @@ class Sim:
                     yield self.enq(
                         g, "bcast", Op("n", f"send sampled({t})", comm=("bc", d))
                     )
+                    yield ("set", ("sent", d, "sampled", t))
             if self.a.spec:
                 yield from self.forward(
                     g,
@@ -259,6 +271,7 @@ class Sim:
                     yield self.enq(
                         g, "bcast", Op("n", f"send drafts({t})", comm=("bc", d))
                     )
+                    yield ("set", ("sent", d, "drafts", t))
             yield from self.eplb(g, 1, t)
             yield ("set", ("done", (d, 1), t))
 
@@ -563,10 +576,12 @@ def main():
     )
     p.add_argument(
         "--pp-transport",
-        choices=("nccl", "ce", "ce-act"),
+        choices=("nccl", "ce", "ce-act", "ce-event"),
         default="nccl",
         help="ce: PP activations and broadcasts run on copy engines and stream "
-        "memory ops or events, which hold no SM; ce-act: activations only",
+        "memory ops or events, which hold no SM; ce-act: activations only; "
+        "ce-event: as ce, and the receiving host waits for the sender to queue "
+        "each broadcast",
     )
     p.add_argument("--trace", type=int, default=None, metavar="SEED")
     args = p.parse_args()
