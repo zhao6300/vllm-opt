@@ -343,10 +343,11 @@ Startup logs `Vocabulary-sharded sampling enabled.`, or why it stayed off.
 - Sampled tokens follow the same distribution. The noise is the same, but the
   logsumexp and the Markov bias are computed per shard, so a run is not
   bit-identical to one without the switch.
-- A step with any request that uses top-k, top-p, min-p, penalties, logit bias,
-  bad words, a thinking budget, logprobs or structured output verifies on
-  full-vocabulary logits on every rank, which is slower than batch-sharded
-  sampling. Check what your clients send.
+- `min_tokens` is applied on the shards. A step with any request that uses
+  top-k, top-p, min-p, penalties, logit bias, allowed token ids, bad words, a
+  thinking budget, logprobs or structured output verifies on full-vocabulary
+  logits on every rank, which is slower than batch-sharded sampling. Check what
+  your clients send.
 - It needs standard rejection sampling, probabilistic DSpark drafting and no
   watermarking.
 

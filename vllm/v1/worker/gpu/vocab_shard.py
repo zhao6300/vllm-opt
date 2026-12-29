@@ -279,6 +279,42 @@ def shard_gumbel_sample(
     return sampled
 
 
+@triton.jit(do_not_specialize=["width", "vocab_start"])
+def _ban_stop_tokens_kernel(
+    # [num_rows, width]
+    logits_ptr,
+    logits_stride,
+    # [num_rows]
+    expanded_idx_mapping_ptr,
+    pos_ptr,
+    # [max_num_reqs]
+    min_lens_ptr,
+    num_stop_token_ids_ptr,
+    # [max_num_reqs, BLOCK_SIZE]
+    stop_token_ids_ptr,
+    stop_token_ids_stride,
+    width,
+    vocab_start,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """The min_tokens ban of `_bias_kernel`, on this rank's columns."""
+    row = tl.program_id(0).to(tl.int64)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
+    num_ids = tl.load(num_stop_token_ids_ptr + req_state_idx)
+    min_len = tl.load(min_lens_ptr + req_state_idx)
+    if num_ids > 0 and tl.load(pos_ptr + row) + 1 < min_len:
+        ids = tl.arange(0, BLOCK_SIZE)
+        mask = ids < num_ids
+        column = tl.load(
+            stop_token_ids_ptr + req_state_idx * stop_token_ids_stride + ids,
+            mask=mask,
+            other=0,
+        )
+        column -= vocab_start
+        mask &= (column >= 0) & (column < width)
+        tl.store(logits_ptr + row * logits_stride + column, float("-inf"), mask=mask)
+
+
 @triton.jit(do_not_specialize=["num_logits", "width", "vocab_start"])
 def _token_logits_kernel(
     # [num_logits, 2]
@@ -703,10 +739,10 @@ def target_vocab_shard(
 class VocabShardedSampler:
     """Target sampling and verification on this rank's vocabulary shard.
 
-    Every TP rank handles every request, so no output needs gathering. Steps
-    with top-k, top-p, min-p, penalties, logit bias, bad words, a thinking
-    budget, logprobs or a grammar need the whole distribution and run on
-    full-vocabulary logits.
+    Every TP rank handles every request, so no output needs gathering. The
+    min_tokens ban on stop tokens is applied to the shard. Steps with top-k,
+    top-p, min-p, penalties, logit bias, allowed token ids, bad words, a
+    thinking budget, logprobs or a grammar run on full-vocabulary logits.
     """
 
     def __init__(
@@ -752,9 +788,11 @@ class VocabShardedSampler:
         """Sample the step on vocabulary shards, or return None if it needs
         full-vocabulary logits. Decides from state that every TP rank shares."""
         idx_mapping_np = input_batch.idx_mapping_np
+        may_mask = self.sampler.may_mask_logits[idx_mapping_np]
+        only_stop_tokens = self.sampler.masks_only_stop_tokens[idx_mapping_np]
         if (
             grammar_output is not None
-            or np.any(self.sampler.may_mask_logits[idx_mapping_np])
+            or np.any(may_mask & ~only_stop_tokens)
             or self.sampler.get_logprobs_dims(idx_mapping_np) is not None
         ):
             return None
@@ -763,6 +801,8 @@ class VocabShardedSampler:
         )
         if self.masked_token_ids is not None:
             logits.index_fill_(-1, self.masked_token_ids, float("-inf"))
+        if np.any(may_mask):
+            self._ban_stop_tokens(logits, input_batch)
         if input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
             return self._sample(logits, input_batch)
         return self._verify(logits, input_batch)
@@ -775,6 +815,23 @@ class VocabShardedSampler:
         gathered = all_gather_dim0(local).view(-1, *local.shape)
         self.full_cache.values[rows] = gathered.permute(1, 2, 0, 3).flatten(2)
         return self.full_cache
+
+    def _ban_stop_tokens(self, logits: torch.Tensor, input_batch: InputBatch) -> None:
+        state = self.sampler.logit_bias_state
+        stop_token_ids = state.stop_token_ids.gpu
+        _ban_stop_tokens_kernel[(logits.shape[0],)](
+            logits,
+            logits.stride(0),
+            input_batch.expanded_idx_mapping,
+            input_batch.positions[input_batch.logits_indices],
+            state.min_lens.gpu,
+            state.num_stop_token_ids.gpu,
+            stop_token_ids,
+            stop_token_ids.stride(0),
+            logits.shape[1],
+            self.shard.start,
+            BLOCK_SIZE=triton.next_power_of_2(stop_token_ids.shape[1]),
+        )
 
     def _sample(self, logits: torch.Tensor, input_batch: InputBatch) -> SamplerOutput:
         sampler = self.sampler
