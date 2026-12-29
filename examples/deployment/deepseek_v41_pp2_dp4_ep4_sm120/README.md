@@ -332,6 +332,24 @@ cooperative kernels (e.g. SM120 mega mHC), which cannot launch while the receive
 holds SMs. A/B it with `VLLM_PP_STEP_PROFILE_INTERVAL=100`: stage 1's receive
 wait should drop.
 
+## Vocabulary-sharded sampling
+
+`VLLM_VOCAB_SHARDED_SAMPLING=1` keeps sampling and verification on each TP
+rank's own quarter of the vocabulary. The ranks all-gather per-row statistics
+(tens to a few hundred KB a step) instead of exchanging the target and draft
+logits. It replaces `--enable-batch-sharded-sampling` when both are set.
+Startup logs `Vocabulary-sharded sampling enabled.`, or why it stayed off.
+
+- Sampled tokens follow the same distribution. The noise is the same, but the
+  logsumexp and the Markov bias are computed per shard, so a run is not
+  bit-identical to one without the switch.
+- A step with any request that uses top-k, top-p, min-p, penalties, logit bias,
+  bad words, a thinking budget, logprobs or structured output verifies on
+  full-vocabulary logits on every rank, which is slower than batch-sharded
+  sampling. Check what your clients send.
+- It needs standard rejection sampling, probabilistic DSpark drafting and no
+  watermarking.
+
 ## Phase 4: multi-microbatch PP overlap
 
 The step-level pipeline was already in place, and this deployment uses it as

@@ -214,6 +214,7 @@ from vllm.v1.worker.gpu.ubatch_utils import (
     UBatchState,
     maybe_build_ubatch_runner,
 )
+from vllm.v1.worker.gpu.vocab_shard import VocabShardedSampler, target_vocab_shard
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
 from vllm.v1.worker.utils import (
     KVBlockZeroer,
@@ -403,6 +404,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.sampler: Sampler | None = None
         self.rejection_sampler: RejectionSampler | None = None
         self.batch_sharder: BatchSharder | None = None
+        self.vocab_sharded_sampler: VocabShardedSampler | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
         self.cudagraph_manager: ModelCudaGraphManager | None = None
@@ -539,7 +541,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if isinstance(self.speculator, DraftModelSpeculator)
             else None
         )
-        if self.parallel_config.enable_batch_sharded_sampling:
+        vocab_shard = None
+        if self.is_last_pp_rank and not self.is_pooling_model:
+            vocab_shard = target_vocab_shard(
+                self.vllm_config, self.model, self.speculator
+            )
+        if vocab_shard is None and self.parallel_config.enable_batch_sharded_sampling:
             if batch_sharded_sampling_enabled(self.vllm_config, self.model):
                 self.batch_sharder = BatchSharder(
                     max_num_reqs=self.max_num_reqs,
@@ -611,6 +618,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 assert draft_logits is None or draft_logits.row_mapping is None, (
                     "A custom rejection sampler cannot read batch-sharded draft logits"
                 )
+                assert vocab_shard is None, (
+                    "A custom rejection sampler cannot read vocabulary-sharded "
+                    "draft logits"
+                )
                 self.vllm_config._check_supports_watermarking(custom_sampler=True)
                 self.sampler, self.rejection_sampler = custom
             elif self.speculative_config is not None:
@@ -621,6 +632,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     watermark_key=speculative_target_watermark_key(
                         self.vllm_config.watermark_config
                     ),
+                )
+            if vocab_shard is not None:
+                self.vocab_sharded_sampler = VocabShardedSampler(
+                    vocab_shard,
+                    self.model,
+                    self.model_state,
+                    self.sampler,
+                    self.rejection_sampler,
+                    self.speculator,
+                    self.masked_token_ids,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(
                 self.max_num_reqs,
@@ -1885,6 +1906,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch: InputBatch,
         grammar_output: GrammarOutput | None,
     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+        if self.vocab_sharded_sampler is not None:
+            output = self.vocab_sharded_sampler.sample(
+                hidden_states, input_batch, grammar_output
+            )
+            if output is not None:
+                return output, output.num_sampled, output.num_rejected
+
         shard_metadata = None
         global_input_batch = input_batch
         if self.batch_sharder is not None:
@@ -1937,11 +1965,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Rejection sampling for spec decoding.
             assert self.rejection_sampler is not None
             assert self.speculator is not None
+            draft_logits = self.speculator.draft_logits
+            if self.vocab_sharded_sampler is not None:
+                draft_logits = self.vocab_sharded_sampler.full_draft_logits(
+                    input_batch.idx_mapping
+                )
             sampler_output = self.rejection_sampler(
                 logits,
                 input_batch,
                 # Draft logits are needed for probabilistic rejection sampling.
-                self.speculator.draft_logits,
+                draft_logits,
                 num_drafts=(
                     self.draft_early_exit.num_drafted_per_req
                     if self.draft_early_exit is not None

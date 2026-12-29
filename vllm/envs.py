@@ -55,6 +55,7 @@ if TYPE_CHECKING:
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_BATCH_SHARDED_COMM_OPT: bool = False
+    VLLM_VOCAB_SHARDED_SAMPLING: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -1084,6 +1085,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default for A/B comparison.
     "VLLM_BATCH_SHARDED_COMM_OPT": lambda: bool(
         int(os.getenv("VLLM_BATCH_SHARDED_COMM_OPT", "0"))
+    ),
+    # Each TP rank samples and verifies over its own vocabulary shard and
+    # exchanges a few values per row instead of the logits. Replaces
+    # batch-sharded sampling where it applies. Off by default.
+    "VLLM_VOCAB_SHARDED_SAMPLING": lambda: bool(
+        int(os.getenv("VLLM_VOCAB_SHARDED_SAMPLING", "0"))
     ),
     # Comma-separated layer counts in pipeline order, one per stage.
     # For example, "5,6,7,4" splits 22 layers across four stages.
