@@ -1994,11 +1994,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # "copy_engine" uses copy engines instead of NCCL kernels: CUDA copy engines
     # over NVLink, or SDMA engines over xGMI on ROCm gfx950. It needs each PP
     # chain's GPUs directly connected: on one node, or with CUDA across nodes in
-    # one multi-node NVLink domain with an IMEX channel. It fails startup
-    # without. "mori_io" (ROCm, needs MoRI) writes them into receive slots
-    # pre-registered on the next stage with MoRI-IO: over xGMI on one node, over
-    # RDMA across nodes, for any PP size. "auto" uses copy engines when every
-    # rank can, and NCCL otherwise; on ROCm it keeps NCCL.
+    # one multi-node NVLink domain with an IMEX channel. On one node, CUDA also
+    # takes it over PCIe, carrying the activations (not the broadcasts) and
+    # synchronizing with interprocess events. It fails startup otherwise.
+    # "auto" never picks the PCIe path. "mori_io" (ROCm, needs MoRI) writes them
+    # into receive slots pre-registered on the next stage with MoRI-IO: over
+    # xGMI on one node, over RDMA across nodes, for any PP size. "auto" uses
+    # copy engines when every rank can, and NCCL otherwise; on ROCm it keeps
+    # NCCL.
     "VLLM_PP_TRANSPORT": env_with_choices(
         "VLLM_PP_TRANSPORT", "auto", ["auto", "nccl", "copy_engine", "mori_io"]
     ),

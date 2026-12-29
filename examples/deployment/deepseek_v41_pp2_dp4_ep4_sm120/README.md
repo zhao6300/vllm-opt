@@ -302,6 +302,20 @@ Stage 0 can then run up to N steps ahead of stage 1's receives. The waits are
 `handle.wait()` on the NCCL work, which holds the GPU stream and never the CPU.
 The ring is skipped when experimental pipeline-sharing payloads are on.
 
+With cooperative kernels (e.g. SM120 mega mHC), `PPHandler` also waits for every
+sampled-token receive it consumes, and on idle DP steps posts it after the dummy
+forward; an NCCL receive in flight would otherwise keep the kernel from
+launching.
+
+`VLLM_PP_TRANSPORT=copy_engine` moves the activations off NCCL on PCIe GPUs: copy
+engines hold no SM, so the transfer overlaps stage 1's compute even with mega
+mHC on. A CUDA event marks each step's copy ready, the sampled tokens and drafts
+stay on NCCL, and each TP rank sends 1/TP of the whole tensors. `auto` never
+picks this path, and `VLLM_PP_SEND_BUFFERS` is ignored under it. It needs P2P
+access between the PP GPUs (`torch.cuda.can_device_access_peer`). Before serving
+with it, check data integrity on the host:
+`pytest tests/distributed/test_pp_transport.py -k pcie`.
+
 On the receiving side, `VLLM_PP_RECV_SIDE_STREAM=1` (NCCL transport only) posts
 the receive and the TP all-gather on a side stream, so both overlap stage 1's
 previous sampling and drafting instead of following them. It is ignored with

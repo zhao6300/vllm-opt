@@ -107,7 +107,8 @@ class Sim:
     def enq(self, g, stream, op):
         if op.kind == "n":
             op.ctas = self.a.nccl_ctas
-            if self.a.pp_transport == "ce" and op.comm[0] in ("pp", "bc"):
+            sm_free = {"nccl": (), "ce": ("pp", "bc"), "ce-act": ("pp",)}
+            if op.comm[0] in sm_free[self.a.pp_transport]:
                 op.ctas, op.sms = 1, 0
             op.seq = g.comm_seq[op.comm]
             g.comm_seq[op.comm] += 1
@@ -562,10 +563,10 @@ def main():
     )
     p.add_argument(
         "--pp-transport",
-        choices=("nccl", "ce"),
+        choices=("nccl", "ce", "ce-act"),
         default="nccl",
         help="ce: PP activations and broadcasts run on copy engines and stream "
-        "memory ops or events, which hold no SM",
+        "memory ops or events, which hold no SM; ce-act: activations only",
     )
     p.add_argument("--trace", type=int, default=None, metavar="SEED")
     args = p.parse_args()

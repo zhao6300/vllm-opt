@@ -21,8 +21,8 @@
 
 ## 结果（`python sim.py --seeds 200`，DP=2，EPLB 每 5 步一次，10% 的 slot 整行被释放）
 
-三列是三种代码：`none` 是现在的代码；`idle-recv` 让空 step 在 dummy forward 之后才投递
-deferred receive，和真实 step 一致；`idle-recv+wait` 在此基础上，slot 的行全部被释放时
+三列是三种代码：`none` 是修复前的代码；`idle-recv` 让空 step 在 dummy forward 之后才投递
+deferred receive，和真实 step 一致；`idle-recv+wait`（现在的代码，只在启用协作 kernel 时生效）在此基础上，slot 的行全部被释放时
 （`get_prev_sampled_outputs` 提前返回）主 stream 仍然等这个 receive。
 
 | mHC | 调度策略 | DSpark | 空 step | none | idle-recv | idle-recv+wait |
@@ -55,9 +55,10 @@ H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 `--tp --dp 4`。前提和上面一样：EPLB 的 NCCL CTA 占不满整卡。`--sms 8 --nccl-ctas 8
 --eplb-every 5` 让它占满时仍会死锁；`--sms 16 --nccl-ctas 2|4` 时为 0。
 
-现在的 `CopyEngineTransport` 要求 PP 的 GPU 之间有 NVLink（它靠 NVLink 保证对端数据
-先于 flag 可见），PCIe 机器上 `VLLM_PP_TRANSPORT=auto` 回落到 NCCL。要在 PCIe 上用，
-数据就绪需要改用跨进程 CUDA event 同步；这部分还没有实现。
+PCIe 上的 copy engine（`VLLM_PP_TRANSPORT=copy_engine`，见上级 README）只传激活，
+广播仍走 NCCL，对应 `--pp-transport ce-act`。这时 DP=2/4 在 `--fix none` 下仍然死锁
+（广播引起），在 `--fix idle-recv+wait`（现在 PPHandler 的行为）下 DP=2/4 和
+`--tp --dp 4` 都是 0。
 
 ## 等待环（`python sim.py --trace 0`：step 3 两个 DP 都真实，step 4 DP1 空闲、DP0 真实）
 
@@ -72,7 +73,7 @@ H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 
 ## 参数
 
-`--tp`（`--dp` 个 rank 当作同一 DP 里的 TP rank）、`--pp-transport nccl|ce`、`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
+`--tp`（`--dp` 个 rank 当作同一 DP 里的 TP rank）、`--pp-transport nccl|ce|ce-act`、`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
 `--nccl-ctas`、`--coop-headroom`、
 `--sms`、`--layers`、`--draft-layers`、`--steps`、`--idle-prob`、`--queue-depth`（每卡未完成
 op 上限，模拟 CUDA 队列满）。调度策略 `free`/`reserve` 指协作 grid 等待时其他 stream 能否

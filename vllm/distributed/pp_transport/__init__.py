@@ -330,6 +330,7 @@ def create_pp_transport(
     pp_group = get_pp_group()
     if pp_group.world_size == 1:
         return None
+    whole_keys = frozenset(whole_keys)
     # The standalone CPU runner's PP handler has neither a layout nor broadcasts.
     specs = intermediate_tensor_specs(
         persistent, getattr(pp_handler, "sequence_parallel", frozenset())
@@ -361,6 +362,9 @@ def create_pp_transport(
             persistent,
             specs,
             getattr(pp_handler, "broadcast_specs", {}),
+            whole_keys,
+            # Under "auto", GPUs without NVLink stay on NCCL.
+            allow_events=mode == "copy_engine",
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":
@@ -370,7 +374,8 @@ def create_pp_transport(
     if pp_handler is not None:
         pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
-        "PP transport: copy engines (broadcasts: %s)",
+        "PP transport: copy engines%s (broadcasts: %s)",
+        " over PCIe with CUDA events" if transport.use_events else "",
         ", ".join(transport.broadcasts) or "none",
     )
     return transport
