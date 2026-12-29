@@ -88,26 +88,6 @@ def all_gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
     return out
 
 
-def all_gather_vocab_shards(logits_shard: torch.Tensor) -> torch.Tensor:
-    """All-gather vocab-shard logits so each rank gets full-vocab logits for
-    every row.
-
-    Returns:
-        [rows, tp_size * shard_width] logits of every row.
-
-    """
-    tp_size = get_tp_group().world_size
-    rows, shard_width = logits_shard.shape
-    if rows == 0:
-        return logits_shard.new_empty(0, tp_size * shard_width)
-    gathered = all_gather_dim0(logits_shard)
-    return (
-        gathered.view(tp_size, rows, shard_width)
-        .permute(1, 0, 2)
-        .reshape(rows, tp_size * shard_width)
-    )
-
-
 @triton.jit
 def shard_owner(req_idx, NUM_SHARDS: tl.constexpr):
     """TP rank that samples the request at a batch position.
@@ -428,15 +408,23 @@ def all_to_all_vocab_shards(
         [num_local_rows, tp_size * shard_width] logits of this rank's rows.
 
     """
+    tp_size = len(send_splits)
     if envs.VLLM_BATCH_SHARDED_COMM_OPT:
         # NCCL all-to-all is much slower than all-gather on PCIe, so gather the
-        # full vocab and keep this rank's rows.
+        # full vocab and assemble only this rank's rows from it.
         tp_rank = get_tp_group().rank_in_group
         assert send_splits[tp_rank] == num_local_rows
-        full = all_gather_vocab_shards(logits_shard)
+        rows, shard_width = logits_shard.shape
+        if rows == 0:
+            return logits_shard.new_empty(0, tp_size * shard_width)
+        gathered = all_gather_dim0(logits_shard).view(tp_size, rows, shard_width)
+        if num_local_rows == 0:
+            return logits_shard.new_empty(0, tp_size * shard_width)
         start = sum(send_splits[:tp_rank])
-        return full[start : start + num_local_rows]
-    tp_size = len(send_splits)
+        return torch.cat(
+            [gathered[r, start : start + num_local_rows] for r in range(tp_size)],
+            dim=1,
+        )
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
     pynccl_comm = get_tp_pynccl_comm()
