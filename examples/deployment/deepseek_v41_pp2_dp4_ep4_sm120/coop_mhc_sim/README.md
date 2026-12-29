@@ -48,6 +48,17 @@ NCCL 多 channel（`--nccl-ctas 2|4`，每个 channel 和对端同号 channel �
 `--sms 16`/`32` 时为 0。另一条路是 mHC 留余量（`--coop-headroom H`，grid = SM 数 - H）：
 H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 
+## PP 通信不占 SM（`--pp-transport ce`）
+
+`ce` 模拟 PP 激活和广播走 copy engine：传输和等待都不占 SM。PPHandler 不改
+（`--fix none`），下列组合都是 0 死锁：DP=2 和 DP=4（EPLB 关或每 5 步一次）、
+`--tp --dp 4`。前提和上面一样：EPLB 的 NCCL CTA 占不满整卡。`--sms 8 --nccl-ctas 8
+--eplb-every 5` 让它占满时仍会死锁；`--sms 16 --nccl-ctas 2|4` 时为 0。
+
+现在的 `CopyEngineTransport` 要求 PP 的 GPU 之间有 NVLink（它靠 NVLink 保证对端数据
+先于 flag 可见），PCIe 机器上 `VLLM_PP_TRANSPORT=auto` 回落到 NCCL。要在 PCIe 上用，
+数据就绪需要改用跨进程 CUDA event 同步；这部分还没有实现。
+
 ## 等待环（`python sim.py --trace 0`：step 3 两个 DP 都真实，step 4 DP1 空闲、DP0 真实）
 
 1. DP1 PP0 的 dummy forward(4) 的 mHC 等全部 SM，而 `recv drafts(3)` 驻留，等 DP1 PP1 发 drafts；
@@ -61,7 +72,7 @@ H 盖住这些 CTA 时，不改 PPHandler（`--fix none`）也是 0。
 
 ## 参数
 
-`--tp`（`--dp` 个 rank 当作同一 DP 里的 TP rank）、`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
+`--tp`（`--dp` 个 rank 当作同一 DP 里的 TP rank）、`--pp-transport nccl|ce`、`--fix none|idle-recv|idle-recv+wait`（默认三种都跑）、`--exclude-prob`、`--eplb-every`、
 `--nccl-ctas`、`--coop-headroom`、
 `--sms`、`--layers`、`--draft-layers`、`--steps`、`--idle-prob`、`--queue-depth`（每卡未完成
 op 上限，模拟 CUDA 队列满）。调度策略 `free`/`reserve` 指协作 grid 等待时其他 stream 能否

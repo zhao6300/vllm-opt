@@ -51,6 +51,7 @@ class Op:
     wait_count: int = 0
     dispatched: int = 0
     finished: int = 0
+    sms: int = 1  # SM slots each CTA of an NCCL op holds (0: copy engine)
     ends: list = field(default_factory=list)
     chan_end: dict = field(default_factory=dict)
 
@@ -106,6 +107,8 @@ class Sim:
     def enq(self, g, stream, op):
         if op.kind == "n":
             op.ctas = self.a.nccl_ctas
+            if self.a.pp_transport == "ce" and op.comm[0] in ("pp", "bc"):
+                op.ctas, op.sms = 1, 0
             op.seq = g.comm_seq[op.comm]
             g.comm_seq[op.comm] += 1
         return ("enq", g, stream, op)
@@ -325,7 +328,7 @@ class Sim:
                     if e is not None and e <= self.tick:
                         del op.chan_end[ch]
                         op.finished += 1
-                        g.free += 1
+                        g.free += op.sms
                         progressed = True
                 if op.finished == op.ctas:
                     g.done[stream] += 1
@@ -361,6 +364,14 @@ class Sim:
                     op.dispatched = op.ctas
                     g.free -= op.ctas
                     op.ends = [self.tick + op.dur] * op.ctas
+                    progressed = True
+                continue
+            if op.kind == "n" and not op.sms:
+                # A stream memory op launches no kernel, so nothing delays it.
+                if not op.dispatched:
+                    op.dispatched = 1
+                    op.chan_end[0] = None
+                    self.resident[(op.comm, op.seq, 0)].add(g.key)
                     progressed = True
                 continue
             if waiting_coop and self.a.policy == "reserve":
@@ -440,8 +451,9 @@ class Sim:
                     state = "cooperative, waiting for all SMs"
                 elif op.kind == "n":
                     peers = [k for k in self.members(op.comm) if k != key]
+                    held = "resident" if op.sms else "copy engine"
                     state = (
-                        f"resident, waiting for peer {peers}"
+                        f"{held}, waiting for peer {peers}"
                         if op.dispatched
                         else "not dispatched"
                     )
@@ -548,6 +560,13 @@ def main():
         default=0,
         help="SMs the cooperative mHC leaves free (grid = sms - headroom)",
     )
+    p.add_argument(
+        "--pp-transport",
+        choices=("nccl", "ce"),
+        default="nccl",
+        help="ce: PP activations and broadcasts run on copy engines and stream "
+        "memory ops or events, which hold no SM",
+    )
     p.add_argument("--trace", type=int, default=None, metavar="SEED")
     args = p.parse_args()
 
@@ -572,7 +591,7 @@ def main():
     print(
         f"dp={args.dp} sms={args.sms} layers={args.layers}+{args.draft_layers} "
         f"steps={args.steps} seeds={args.seeds} exclude={args.exclude_prob} "
-        f"eplb_every={args.eplb_every}"
+        f"eplb_every={args.eplb_every} pp_transport={args.pp_transport}"
     )
     print(
         f"{'mHC':6s} {'policy':8s} {'DSpark':7s} {'idle':5s} "
