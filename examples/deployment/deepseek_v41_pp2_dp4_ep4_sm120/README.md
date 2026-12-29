@@ -321,7 +321,9 @@ main stream. `VLLM_PP_COPY_ENGINE_TP_GATHER=1` moves that to copy engines: each
 rank copies its chunk into its TP peers' receive buffers on a side stream, which
 overlaps the stage's previous step and holds no SM, at the cost of a host barrier
 across TP ranks per receive. Stage 0 to stage 1 traffic is unchanged. The startup
-log then says `TP gather included`.
+log then says `TP gather included`. Small decode steps can lose more to the extra
+synchronization than they gain, so only steps of at least
+`VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS` tokens (default 1024) use it.
 
 On the receiving side, `VLLM_PP_RECV_SIDE_STREAM=1` (NCCL transport only) posts
 the receive and the TP all-gather on a side stream, so both overlap stage 1's

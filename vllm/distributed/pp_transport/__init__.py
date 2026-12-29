@@ -376,7 +376,12 @@ def create_pp_transport(
     logger.info_once(
         "PP transport: copy engines%s%s (broadcasts: %s)",
         " over PCIe with CUDA events" if transport.use_events else "",
-        ", TP gather included" if transport.gather or transport.gather_next else "",
+        (
+            ", TP gather included from "
+            f"{envs.VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS} tokens"
+            if transport.gather or transport.gather_next
+            else ""
+        ),
         ", ".join(transport.broadcasts) or "none",
     )
     return transport

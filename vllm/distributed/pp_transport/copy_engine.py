@@ -28,7 +28,9 @@ records it again only once the next stage has received a later step. Such a
 chain carries no broadcasts, and each TP rank sends one of tp equal chunks of
 every whole tensor, which the next stage all-gathers over TP. With
 `VLLM_PP_COPY_ENGINE_TP_GATHER=1` that all-gather runs on copy engines too
-(`_TpGather`), so it holds no SM and overlaps the stage's previous step.
+(`_TpGather`), so it holds no SM and overlaps the stage's previous step, for
+steps of `VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS` or more; smaller steps keep
+NCCL, as the extra synchronization can cost them more than it saves.
 
 With TP or PCP > 1, each (PCP, TP) position's PP chain is its own transport,
 sending to the same position in the next stage: each TP rank sends its own rows
@@ -458,6 +460,13 @@ class _ChainSetup:
         return ptr
 
 
+def _large_step(rows: dict[str, int], chunked: frozenset[str]) -> bool:
+    """Whether to gather a step's chunks on copy engines, which both stages
+    decide from the sender's row counts."""
+    num_tokens = max((rows[k] for k in chunked), default=0)
+    return num_tokens >= envs.VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS
+
+
 class _TpGather:
     """All-gathers over TP, on copy engines, the chunks a stage received.
 
@@ -479,6 +488,8 @@ class _TpGather:
         `nbytes` describe this rank's receive buffer; `tp` is None on the ranks
         of a stage with nothing to gather."""
         self.tp = tp
+        # Steps gathered here, which every TP rank counts alike.
+        self.seq = 0
         flags_nbytes = 0 if tp is None else 8 * tp.world_size + 8
 
         def share() -> tuple[Any, ...] | None:
@@ -519,12 +530,14 @@ class _TpGather:
         stream: torch.cuda.Stream,
         region: int,
         chunks: list[tuple[int, int]],
-        seq: int,
-    ) -> None:
+    ) -> int:
         """Queue on `stream` the copy of this rank's `chunks` (offset, bytes) of
-        its receive `region` into every peer's, then the wait for theirs."""
+        its receive `region` into every peer's, then the wait for theirs.
+        Returns the gathered step's number, for `release`."""
         from cuda.bindings import runtime as cudart
 
+        self.seq += 1
+        seq = self.seq
         kind = cudart.cudaMemcpyKind.cudaMemcpyDefault
         for r, peer_region, _, _ in self.peers:
             _CudaCopyEngines.wait_flag(stream, self.flags + 8 * r, seq - 1)
@@ -534,12 +547,15 @@ class _TpGather:
                     cudart.cudaMemcpyAsync(dst, src, nbytes, kind, stream.cuda_stream)
                 )
         self.events[seq % _NUM_EVENTS].record(stream)
+        assert self.tp is not None
         torch.distributed.barrier(group=self.tp.cpu_group)
         for *_, events in self.peers:
             stream.wait_event(events[seq % _NUM_EVENTS])
+        return seq
 
     def release(self, stream: torch.cuda.Stream, seq: int) -> None:
         """Flag step `seq` as read, after `stream` read it from the region."""
+        assert self.tp is not None
         rank, staging = self.tp.rank_in_group, self.flags + 8 * self.tp.world_size
         for _, _, flags, _ in self.peers:
             _CudaCopyEngines.write_remote_flag(stream, flags + 8 * rank, seq, staging)
@@ -719,21 +735,24 @@ class CopyEngineTransport(PPTransport):
         seq = meta["seq"]
         out = {k: self.persistent[k][:n] for k, n in meta["rows"].items()}
         tp = get_tp_group()
-        # Without `gather`, this rank's region holds only its own chunks.
-        parts = tp.world_size if self.gather is None else 1
+        gather = self.gather
+        if gather is not None and not _large_step(meta["rows"], self.recv_chunked):
+            gather = None
+        # Without it, this rank's region holds only its own chunks.
+        parts = tp.world_size if gather is None else 1
         numel = {k: out[k].numel() // parts for k in self.recv_chunked}
         src = _views(self.recv_buf, self.recv_layout, meta["rows"] | numel)
-        ready = None
+        ready, gather_seq = None, 0
         if self.ready_stream is not None:
             # Before the next receive, which lets the sender record it again.
             self.ready_stream.wait_event(self.peer_events[seq % _NUM_EVENTS])
-            if self.gather is not None:
+            if gather is not None:
                 chunks = []
                 for key in self.recv_chunked:
                     r = self.recv_layout[key]
                     nbytes = numel[key] // tp.world_size * r.row_bytes
                     chunks.append((r.offset + tp.rank_in_group * nbytes, nbytes))
-                self.gather.run(self.ready_stream, self.recv_ptr, chunks, seq)
+                gather_seq = gather.run(self.ready_stream, self.recv_ptr, chunks)
             ready = self.ready_stream.record_event()
 
         def copy_in() -> None:
@@ -744,7 +763,7 @@ class CopyEngineTransport(PPTransport):
                 stream.wait_event(ready)
             for key, view in src.items():
                 if key in self.recv_chunked:
-                    if self.gather is None:
+                    if gather is None:
                         view = tp.all_gather(view, 0)
                     view = view.view_as(out[key])
                 out[key].copy_(view)
@@ -754,8 +773,8 @@ class CopyEngineTransport(PPTransport):
                 _CudaCopyEngines.write_remote_flag(
                     stream, self.peer_empty, seq, self.stage_empty
                 )
-            if self.gather is not None:
-                self.gather.release(stream, seq)
+            if gather is not None:
+                gather.release(stream, gather_seq)
 
         return AsyncIntermediateTensors(out, comm_postprocess=[copy_in])
 
@@ -777,7 +796,7 @@ class CopyEngineTransport(PPTransport):
             }
         sent_rows = {k: t.shape[0] for k, t in tensors.items()}
         layout = self.send_layout
-        if self.gather_next:
+        if self.gather_next and _large_step(rows, self.send_chunked):
             # Each rank's chunk lands at its own place in the next stage's region.
             tp_rank = get_tp_group().rank_in_group
             layout = layout | {

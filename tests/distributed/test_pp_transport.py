@@ -125,7 +125,8 @@ class PPTransportWorker:
         `fabric` makes the chain look multi-node, so it shares buffers through
         FABRIC handles. `recv_side_stream` receives NCCL tensors on a side
         stream. `pcie` makes the copy engines take the path without NVLink,
-        and `tp_gather` also all-gathers the TP chunks on them."""
+        and `tp_gather` also all-gathers the TP chunks on them for the larger of
+        the step sizes, leaving the smaller to NCCL."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
