@@ -40,6 +40,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
+    all_gather_dim0,
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
 )
@@ -386,11 +387,11 @@ class DSparkSpeculator(DFlashSpeculator):
 
         Request i is owned by rank shard_owner(i), as in DraftLogitsCache, so no
         rank owns more than cdiv(num_reqs, tp_size) requests. Each rank computes
-        vocab-shard base logits for every request, in owner-sorted order. An
-        all-to-all then gives each rank the full-vocab rows of the requests it
-        owns, the Markov loop runs on just those rows, and an all-gather returns
-        the drafts in batch order. All shapes depend only on num_reqs, so the
-        step can be captured.
+        vocab-shard base logits for every request, in owner-sorted order. The
+        logits are then redistributed so each rank has the full-vocab rows of
+        the requests it owns, the Markov loop runs on just those rows, and an
+        all-gather returns the drafts in batch order. All shapes depend only on
+        num_reqs, so the step can be captured.
         """
         assert self._sharded_sequential_comm is not None
         tp_group = get_tp_group()
@@ -398,56 +399,62 @@ class DSparkSpeculator(DFlashSpeculator):
         n_spec = self.num_speculative_steps
         capacity = cdiv(num_reqs, tp_size)
         # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
-        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
-            tp_size, device=self.device
-        ).unsqueeze(-1)
-        # Mark padding slots with -1.
-        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
+        counts = [(num_reqs - r + tp_size - 1) // tp_size for r in range(tp_size)]
         req_idxs = torch.arange(num_reqs, device=self.device)
-        # Inverse of send_reqs (ignoring padding), used for restoring the
-        # all-gathered drafts/confidences into the original request order.
-        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        # Owner-sorted order: rank r's requests, in batch order.
+        send_reqs = torch.cat(
+            [
+                torch.arange(r, num_reqs, tp_size, device=self.device)
+                for r in range(min(tp_size, num_reqs))
+            ]
+        )
+        send_rows = send_reqs.unsqueeze(-1) * n_spec + self._step_cols
 
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
-        # Padding slots read request 0's rows, and their results are discarded.
-        send_rows = send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols
         send_hidden = head_hidden[self.sample_indices[send_rows.flatten()]]
         local_logits = self.model.compute_draft_logits_local(send_hidden)
-        num_local_rows = capacity * n_spec
+        num_local_rows = counts[tp_rank] * n_spec
         base_logits = all_to_all_vocab_shards(
-            local_logits, [num_local_rows] * tp_size, num_local_rows
-        ).view(capacity, n_spec, -1)[..., : self.model.logits_processor.org_vocab_size]
+            local_logits,
+            [count * n_spec for count in counts],
+            num_local_rows,
+        ).view(counts[tp_rank], n_spec, local_logits.shape[-1] * tp_size)[
+            ..., : self.model.logits_processor.org_vocab_size
+        ]
 
         # Sample draft tokens for the locally assigned requests.
-        local_reqs = send_reqs[tp_rank]
-        local_rows = send_rows[tp_rank]
+        local_reqs = req_idxs[tp_rank::tp_size]
+        local_rows = local_reqs.unsqueeze(-1) * n_spec + self._step_cols
         local_tokens = self.draft_tokens.new_empty(capacity, n_spec)
-        local_hidden = send_hidden.view(tp_size, capacity * n_spec, -1)[tp_rank]
-        confidence = self._sample_markov_chain(
-            base_logits,
-            local_hidden,
-            self.input_buffers.input_ids[self._anchor_idx[local_reqs.clamp(min=0)]],
-            # Empty slots are inert: no draft logits cache writes.
-            torch.where(
-                local_reqs.view(-1, 1) >= 0, self.sample_idx_mapping[local_rows], -1
-            ),
-            self.sample_pos[local_rows],
-            local_tokens,
-        )
+        confidence: torch.Tensor | None = None
+        if num_local_rows > 0:
+            start = sum(counts[:tp_rank]) * n_spec
+            confidence = self._sample_markov_chain(
+                base_logits,
+                send_hidden[start : start + num_local_rows],
+                self.input_buffers.input_ids[self._anchor_idx[local_reqs]],
+                self.sample_idx_mapping[local_rows],
+                self.sample_pos[local_rows],
+                local_tokens[: counts[tp_rank]],
+            )
 
         # Gather the draft tokens and confidences sampled by each rank.
         packed = local_tokens
-        if confidence is not None:
-            packed = torch.cat(
-                [local_tokens, confidence.float().view(torch.int32).long()], dim=1
+        if self.use_confidence_head:
+            conf = torch.zeros(
+                capacity, n_spec, dtype=torch.float32, device=self.device
             )
-        gathered = self._sharded_sequential_comm.all_gather(packed.contiguous(), dim=0)
+            if confidence is not None:
+                conf[: counts[tp_rank]] = confidence.float()
+            packed = torch.cat([local_tokens, conf.view(torch.int32).long()], dim=1)
+        gathered = all_gather_dim0(packed.contiguous())
 
         # Write the output draft tokens and confidences.
+        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
         packed = gathered[gathered_src_idxs]
         self.draft_tokens[:num_reqs] = packed[:, :n_spec]
-        if confidence is not None:
+        if self.use_confidence_head:
             self.draft_token_confidence_probs[:num_reqs] = (
                 packed[:, n_spec:].int().view(torch.float32)
             )

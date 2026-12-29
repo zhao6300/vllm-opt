@@ -9,6 +9,7 @@ import torch
 import torch.distributed
 import torch.nn as nn
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed.communication_op import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
@@ -71,6 +72,40 @@ def get_tp_pynccl_comm() -> "PyNcclCommunicator | None":
     if pynccl_comm is None or pynccl_comm.disabled:
         return None
     return pynccl_comm
+
+
+def all_gather_dim0(tensor: torch.Tensor) -> torch.Tensor:
+    """All-gather `tensor` along dim 0, preferring PyNCCL over c10d."""
+    tp_group = get_tp_group()
+    if tp_group.world_size == 1:
+        return tensor
+    pynccl_comm = get_tp_pynccl_comm()
+    if pynccl_comm is None:
+        return tensor_model_parallel_all_gather(tensor, dim=0)
+    tensor = tensor.contiguous()
+    out = tensor.new_empty((tp_group.world_size * tensor.shape[0], *tensor.shape[1:]))
+    pynccl_comm.all_gather(out, tensor)
+    return out
+
+
+def all_gather_vocab_shards(logits_shard: torch.Tensor) -> torch.Tensor:
+    """All-gather vocab-shard logits so each rank gets full-vocab logits for
+    every row.
+
+    Returns:
+        [rows, tp_size * shard_width] logits of every row.
+
+    """
+    tp_size = get_tp_group().world_size
+    rows, shard_width = logits_shard.shape
+    if rows == 0:
+        return logits_shard.new_empty(0, tp_size * shard_width)
+    gathered = all_gather_dim0(logits_shard)
+    return (
+        gathered.view(tp_size, rows, shard_width)
+        .permute(1, 0, 2)
+        .reshape(rows, tp_size * shard_width)
+    )
 
 
 @triton.jit
@@ -393,6 +428,14 @@ def all_to_all_vocab_shards(
         [num_local_rows, tp_size * shard_width] logits of this rank's rows.
 
     """
+    if envs.VLLM_BATCH_SHARDED_COMM_OPT:
+        # NCCL all-to-all is much slower than all-gather on PCIe, so gather the
+        # full vocab and keep this rank's rows.
+        tp_rank = get_tp_group().rank_in_group
+        assert send_splits[tp_rank] == num_local_rows
+        full = all_gather_vocab_shards(logits_shard)
+        start = sum(send_splits[:tp_rank])
+        return full[start : start + num_local_rows]
     tp_size = len(send_splits)
     recv = logits_shard.new_empty(tp_size * num_local_rows, logits_shard.shape[-1])
     recv_splits = [num_local_rows] * tp_size
@@ -539,6 +582,7 @@ def _pack_logprobs_kernel(
     max_num_logits_per_req,
     num_logprob_cols,
     num_src_cols,
+    FUSED_INT32: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -560,15 +604,26 @@ def _pack_logprobs_kernel(
             mask=src_mask,
             other=float("-inf"),
         )
-        ids_row = send_ids_ptr + dst * send_ids_stride
-        tl.store(ids_row + cols, ids.to(tl.int64), mask=dst_mask)
         rank = tl.load(selected_token_ranks_ptr + src)
-        tl.store(ids_row + num_logprob_cols, rank.to(tl.int64))
-        tl.store(
-            send_logprobs_ptr + dst * send_logprobs_stride + cols,
-            logprobs.to(tl.float32),
-            mask=dst_mask,
-        )
+        if FUSED_INT32:
+            # One int32 row: ids, rank, then the logprobs' bit patterns.
+            row = send_ids_ptr + dst * send_ids_stride
+            tl.store(row + cols, ids.to(tl.int32), mask=dst_mask)
+            tl.store(row + num_logprob_cols, rank.to(tl.int32))
+            tl.store(
+                row + num_logprob_cols + 1 + cols,
+                logprobs.to(tl.int32, bitcast=True),
+                mask=dst_mask,
+            )
+        else:
+            ids_row = send_ids_ptr + dst * send_ids_stride
+            tl.store(ids_row + cols, ids.to(tl.int64), mask=dst_mask)
+            tl.store(ids_row + num_logprob_cols, rank.to(tl.int64))
+            tl.store(
+                send_logprobs_ptr + dst * send_logprobs_stride + cols,
+                logprobs.to(tl.float32),
+                mask=dst_mask,
+            )
 
 
 @triton.jit(
@@ -591,6 +646,7 @@ def _unpack_logprobs_kernel(
     selected_token_ranks_ptr,
     max_num_logits_per_req,
     num_logprob_cols,
+    FUSED_INT32: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
 ):
     req_idx = tl.program_id(0)
@@ -602,14 +658,33 @@ def _unpack_logprobs_kernel(
         cols = tl.arange(0, BLOCK_SIZE)
         mask = cols < num_logprob_cols
         src_ids_row = gathered_ids_ptr + src * gathered_ids_stride
-        ids = tl.load(src_ids_row + cols, mask=mask)
-        tl.store(logprob_token_ids_ptr + dst * num_logprob_cols + cols, ids, mask=mask)
-        rank = tl.load(src_ids_row + num_logprob_cols)
-        tl.store(selected_token_ranks_ptr + dst, rank)
-        logprobs = tl.load(
-            gathered_logprobs_ptr + src * gathered_logprobs_stride + cols, mask=mask
-        )
-        tl.store(logprobs_ptr + dst * num_logprob_cols + cols, logprobs, mask=mask)
+        if FUSED_INT32:
+            ids = tl.load(src_ids_row + cols, mask=mask)
+            tl.store(
+                logprob_token_ids_ptr + dst * num_logprob_cols + cols,
+                ids.to(tl.int64),
+                mask=mask,
+            )
+            rank = tl.load(src_ids_row + num_logprob_cols)
+            tl.store(selected_token_ranks_ptr + dst, rank.to(tl.int64))
+            bits = tl.load(src_ids_row + num_logprob_cols + 1 + cols, mask=mask)
+            tl.store(
+                logprobs_ptr + dst * num_logprob_cols + cols,
+                bits.to(tl.float32, bitcast=True),
+                mask=mask,
+            )
+        else:
+            ids = tl.load(src_ids_row + cols, mask=mask)
+            tl.store(
+                logprob_token_ids_ptr + dst * num_logprob_cols + cols, ids, mask=mask
+            )
+            rank = tl.load(src_ids_row + num_logprob_cols)
+            tl.store(selected_token_ranks_ptr + dst, rank)
+            logprobs = tl.load(
+                gathered_logprobs_ptr + src * gathered_logprobs_stride + cols,
+                mask=mask,
+            )
+            tl.store(logprobs_ptr + dst * num_logprob_cols + cols, logprobs, mask=mask)
 
 
 def _gather_logprobs_tensors(
@@ -619,6 +694,7 @@ def _gather_logprobs_tensors(
     local_batch: InputBatch,
     logprobs_dims: tuple[int, int],
     device: torch.device,
+    fast_comm: bool,
 ) -> LogprobsTensors:
     num_logprobs, max_token_ids = logprobs_dims
     num_logprob_cols = 1 + max(num_logprobs, max_token_ids)
@@ -628,19 +704,26 @@ def _gather_logprobs_tensors(
 
     # Padded slots are never read back: gathered_src_indices only addresses
     # rows that an owner rank wrote.
-    send_ids_ranks = torch.empty(
-        num_send_rows, num_logprob_cols + 1, dtype=torch.int64, device=device
-    )
-    send_logprobs = torch.empty(
-        num_send_rows, num_logprob_cols, dtype=torch.float32, device=device
-    )
+    if fast_comm:
+        # One int32 row: ids, rank, then the logprobs' bit patterns.
+        send_ids_ranks = torch.empty(
+            num_send_rows, 2 * num_logprob_cols + 1, dtype=torch.int32, device=device
+        )
+        send_logprobs = None
+    else:
+        send_ids_ranks = torch.empty(
+            num_send_rows, num_logprob_cols + 1, dtype=torch.int64, device=device
+        )
+        send_logprobs = torch.empty(
+            num_send_rows, num_logprob_cols, dtype=torch.float32, device=device
+        )
     if local_output is not None and local_output.logprobs_tensors is not None:
         lp = local_output.logprobs_tensors
         _pack_logprobs_kernel[(metadata.num_local_reqs, max_num_logits_per_req)](
             send_ids_ranks,
             send_ids_ranks.stride(0),
             send_logprobs,
-            send_logprobs.stride(0),
+            send_logprobs.stride(0) if send_logprobs is not None else 0,
             lp.logprob_token_ids,
             lp.logprob_token_ids.stride(0),
             lp.logprobs,
@@ -650,11 +733,16 @@ def _gather_logprobs_tensors(
             max_num_logits_per_req,
             num_logprob_cols,
             lp.logprob_token_ids.shape[1],
+            FUSED_INT32=fast_comm,
             BLOCK_SIZE=block_size,
         )
 
-    gathered_ids_ranks = tensor_model_parallel_all_gather(send_ids_ranks, dim=0)
-    gathered_logprobs = tensor_model_parallel_all_gather(send_logprobs, dim=0)
+    if fast_comm:
+        gathered_ids_ranks = all_gather_dim0(send_ids_ranks)
+        gathered_logprobs = None
+    else:
+        gathered_ids_ranks = tensor_model_parallel_all_gather(send_ids_ranks, dim=0)
+        gathered_logprobs = tensor_model_parallel_all_gather(send_logprobs, dim=0)
 
     num_reqs = global_batch.num_reqs
     num_logits = int(global_batch.cu_num_logits_np[-1])
@@ -669,7 +757,7 @@ def _gather_logprobs_tensors(
         gathered_ids_ranks,
         gathered_ids_ranks.stride(0),
         gathered_logprobs,
-        gathered_logprobs.stride(0),
+        gathered_logprobs.stride(0) if gathered_logprobs is not None else 0,
         metadata.gathered_src_indices,
         global_batch.cu_num_logits,
         logprob_token_ids,
@@ -677,6 +765,7 @@ def _gather_logprobs_tensors(
         selected_token_ranks,
         max_num_logits_per_req,
         num_logprob_cols,
+        FUSED_INT32=fast_comm,
         BLOCK_SIZE=block_size,
     )
     return LogprobsTensors(
@@ -705,6 +794,7 @@ def gather_sampler_output(
     gather_num_nans: bool = False,
     logprobs_dims: tuple[int, int] | None = None,
 ) -> SamplerOutput:
+    fast_comm = envs.VLLM_BATCH_SHARDED_COMM_OPT
     max_num_logits_per_req = metadata.max_num_logits_per_req
     num_packed_cols = max_num_logits_per_req + 2 + (1 if gather_num_nans else 0)
     block_size = triton.next_power_of_2(max_num_logits_per_req)
@@ -714,7 +804,7 @@ def gather_sampler_output(
     packed = torch.empty(
         metadata.max_num_reqs_per_rank,
         num_packed_cols,
-        dtype=torch.int64,
+        dtype=torch.int32 if fast_comm else torch.int64,
         device=device,
     )
     if local_output is not None:
@@ -737,12 +827,22 @@ def gather_sampler_output(
         )
 
     # All-gather the sampler output tensors (excluding logprobs).
-    gathered = tensor_model_parallel_all_gather(packed, dim=0)
+    gathered = (
+        all_gather_dim0(packed)
+        if fast_comm
+        else tensor_model_parallel_all_gather(packed, dim=0)
+    )
     # All-gather the logprobs tensors.
     logprobs_tensors = None
     if logprobs_dims is not None:
         logprobs_tensors = _gather_logprobs_tensors(
-            local_output, metadata, global_batch, local_batch, logprobs_dims, device
+            local_output,
+            metadata,
+            global_batch,
+            local_batch,
+            logprobs_dims,
+            device,
+            fast_comm=fast_comm,
         )
 
     # Unpack the gathered tensor into a sampler output object.

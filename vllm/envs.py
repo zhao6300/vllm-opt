@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     VLLM_LOG_STATS_INTERVAL: float = 10.0
     VLLM_TRACE_FUNCTION: int = 0
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
+    VLLM_BATCH_SHARDED_COMM_OPT: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -1074,6 +1075,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         bool(int(os.environ["VLLM_USE_FLASHINFER_SAMPLER"]))
         if "VLLM_USE_FLASHINFER_SAMPLER" in os.environ
         else True
+    ),
+    # Batch-sharded sampling: use PyNCCL all-gather with int32-packed buffers
+    # for sampler outputs and logprobs (fusing the two logprobs gathers), and
+    # redistribute logits by all-gather instead of NCCL all-to-all. Off by
+    # default for A/B comparison.
+    "VLLM_BATCH_SHARDED_COMM_OPT": lambda: bool(
+        int(os.getenv("VLLM_BATCH_SHARDED_COMM_OPT", "0"))
     ),
     # Comma-separated layer counts in pipeline order, one per stage.
     # For example, "5,6,7,4" splits 22 layers across four stages.
