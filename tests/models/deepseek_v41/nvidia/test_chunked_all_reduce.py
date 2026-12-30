@@ -9,9 +9,11 @@ proportions, on tile-aligned boundaries."""
 import pytest
 import torch
 
+from vllm.forward_context import DPMetadata
 from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
     ChunkedAllReduce,
     chunk_bounds,
+    dp_chunk_bounds,
     parse_split,
 )
 
@@ -34,6 +36,27 @@ from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
 )
 def test_chunk_bounds(num_tokens, weights, expected):
     assert chunk_bounds(num_tokens, weights) == expected
+
+
+@pytest.mark.parametrize(
+    "dp_tokens", [[8192, 8192], [8192, 300], [8192, 1], [100, 2048, 5000]]
+)
+def test_dp_chunks_pair_up_across_ranks(dp_tokens):
+    """Every DP rank runs as many MoE dispatches as the others, each sized by
+    all ranks' chunks, and between them covers its own rows."""
+    bounds = dp_chunk_bounds(dp_tokens, (0.7, 0.3))
+
+    for num_tokens, chunks in zip(dp_tokens, bounds):
+        assert len(chunks) == 2
+        assert all(0 <= start < stop <= num_tokens for start, stop in chunks)
+        assert {r for a, b in chunks for r in range(a, b)} == set(range(num_tokens))
+    metadata = DPMetadata(torch.tensor(dp_tokens, dtype=torch.int32))
+    for chunk in zip(*bounds):
+        sizes = [stop - start for start, stop in chunk]
+        with metadata.chunk_sizes(sizes), metadata.sp_local_sizes(1):
+            assert metadata.get_chunk_sizes_across_dp_rank() == sizes
+    with metadata.sp_local_sizes(1):
+        assert metadata.get_chunk_sizes_across_dp_rank() == dp_tokens
 
 
 @pytest.mark.parametrize("value", ["0.7", "0.7,0", "0.7,-0.3", "a,b"])

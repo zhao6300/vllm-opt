@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.config import VllmConfig, get_current_vllm_config_or_none
 from vllm.config.kernel import MEGA_MOE_BACKENDS, NATIVE_MEGA_MOE_BACKENDS
 from vllm.distributed import (
+    get_dp_group,
     get_pcp_group,
     get_pp_group,
     get_tensor_model_parallel_world_size,
@@ -121,7 +122,7 @@ from ..common.pipeline import (
 )
 from ..common.pipeline_sharing import PipelineSharing
 from .ops.b12x_mhc import b12x_mhc_enabled, b12x_mhc_pre_delayed
-from .ops.chunked_all_reduce import ChunkedAllReduce
+from .ops.chunked_all_reduce import ChunkedAllReduce, dp_chunk_bounds
 from .ops.mhc import (
     MHC_OVERLAP_MAX_TOKENS,
     hc_expand,
@@ -222,12 +223,25 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
         if self.use_native_mega_moe or not self.reduce_results:
             return False
         runner = typing.cast(MoERunner, self.experts)
+        parallel = runner.moe_config.moe_parallel_config
         return (
             not self.use_sequence_parallel
-            and not runner.moe_config.moe_parallel_config.use_all2all_kernels
+            # The legacy DP path routes after its dispatch, on rows that the
+            # padding mask of a chunk does not cover.
+            and not runner.do_naive_dispatch_combine
+            # AG/RS expert parallel combines over DP only, which leaves the TP
+            # all-reduce.
+            and (
+                not parallel.use_all2all_kernels
+                or parallel.use_ag_rs_all2all_kernels
+                and parallel.pcp_size == 1
+            )
             and not runner._fused_output_is_reduced
             # A transform may reduce the routed output early instead.
             and runner.routed_output_transform is None
+            # Routed-experts capture records a whole batch per call.
+            and getattr(runner.router, "capture_fn", None) is None
+            and runner.routed_experts.routing_sink is None
         )
 
     def forward_partial(
@@ -821,23 +835,51 @@ class DeepseekV4DecoderLayer(nn.Module):
             x = self.ffn.forward_unfinalized(x, input_ids)
         elif (
             (chunked := self.chunked_all_reduce) is not None
-            and chunked.applies(x.shape[0])
             # The MoE kernel, picked when the weights load, may reduce itself.
             and self.ffn.can_skip_all_reduce
+            and (reduced := self._chunked_ffn(chunked, x, input_ids)) is not None
         ):
-            h, ids = x, input_ids
-            x = chunked(
-                h.shape[0],
-                lambda a, b: self.ffn.forward_partial(
-                    h[a:b], None if ids is None else ids[a:b]
-                ),
-                chunked.moe_split,
-            )
+            x = reduced
         else:
             x = self.ffn(x, input_ids, mega_gate_metadata)
         if mhc_stream is not None:
             torch.cuda.current_stream().wait_stream(mhc_stream)
         return x, residual, post_mix, res_mix, ffn_pre, previous_aux
+
+    def _chunked_ffn(
+        self,
+        chunked: ChunkedAllReduce,
+        x: torch.Tensor,
+        input_ids: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """`ffn` with its TP all-reduce overlapped chunk by chunk, or None to
+        run it whole. Under DP every rank splits its own rows, and decides from
+        all ranks' token counts, since their dispatches must pair up."""
+
+        def produce(start: int, stop: int) -> torch.Tensor:
+            ids = None if input_ids is None else input_ids[start:stop]
+            return self.ffn.forward_partial(x[start:stop], ids)
+
+        dp_metadata = get_forward_context().dp_metadata
+        if dp_metadata is None:
+            if not chunked.applies(x.shape[0]):
+                return None
+            return chunked(x.shape[0], produce, chunked.moe_split)
+        dp_tokens = dp_metadata.num_tokens_across_dp_cpu.tolist()
+        if not min(dp_tokens) or not chunked.applies(max(dp_tokens)):
+            return None
+        bounds = dp_chunk_bounds(dp_tokens, chunked.moe_split or chunked.even)
+        sizes = iter([[b - a for a, b in chunk] for chunk in zip(*bounds)])
+
+        def produce_dp(start: int, stop: int) -> torch.Tensor:
+            with dp_metadata.chunk_sizes(next(sizes)):
+                return produce(start, stop)
+
+        local = bounds[get_dp_group().rank_in_group]
+        logger.info_once(
+            "DSV4.1: MoE outputs overlap their TP all-reduce in chunks under DP."
+        )
+        return chunked(x.shape[0], produce_dp, bounds=local)
 
     def write_kv(
         self,

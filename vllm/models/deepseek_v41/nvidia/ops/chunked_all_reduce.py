@@ -41,6 +41,18 @@ def chunk_bounds(num_tokens: int, weights: tuple[float, ...]) -> list[tuple[int,
     return bounds
 
 
+def dp_chunk_bounds(
+    dp_tokens: list[int], weights: tuple[float, ...]
+) -> list[list[tuple[int, int]]]:
+    """Each DP rank's `chunk_bounds` of its own rows, `len(weights)` of them on
+    every rank so that their collectives pair up: a batch too small to split
+    that often repeats its last row."""
+    bounds = [chunk_bounds(n, weights) for n in dp_tokens]
+    return [
+        b + [(n - 1, n)] * (len(weights) - len(b)) for n, b in zip(dp_tokens, bounds)
+    ]
+
+
 def parse_split(name: str, value: str) -> tuple[float, ...] | None:
     """The env `name`'s comma-separated positive chunk weights, at least two;
     None (an even split) when empty."""
@@ -93,16 +105,17 @@ class ChunkedAllReduce:
         num_tokens: int,
         produce: Callable[[int, int], torch.Tensor],
         weights: tuple[float, ...] | None = None,
+        bounds: list[tuple[int, int]] | None = None,
     ) -> torch.Tensor:
         """The all-reduced `produce(0, num_tokens)`, from per-chunk calls of
         `produce(start, stop)` that each return rows `start:stop` of the TP
-        partial, split as `chunks(num_tokens, weights)`."""
+        partial, split as `bounds`, or else `chunks(num_tokens, weights)`."""
         main = torch.cuda.current_stream()
         out: torch.Tensor | None = None
         # The partials stay referenced until the join, so the allocator cannot
         # hand their memory to the current stream while an all-reduce reads it.
         partials = []
-        for start, stop in self.chunks(num_tokens, weights):
+        for start, stop in bounds or self.chunks(num_tokens, weights):
             partial = produce(start, stop)
             if out is None:
                 out = partial.new_empty((num_tokens, *partial.shape[1:]))
