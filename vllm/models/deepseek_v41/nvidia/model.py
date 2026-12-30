@@ -363,7 +363,13 @@ def _use_sequence_parallel(vllm_config: VllmConfig) -> bool:
     return (
         parallel_config.enable_expert_parallel
         and parallel_config.tensor_parallel_size > 1
-        and (moe_needs_token_sharded_input or parallel_config.data_parallel_size > 1)
+        and (
+            moe_needs_token_sharded_input
+            or (
+                parallel_config.data_parallel_size > 1
+                and envs.VLLM_DSV41_DP_SEQUENCE_PARALLEL
+            )
+        )
     )
 
 

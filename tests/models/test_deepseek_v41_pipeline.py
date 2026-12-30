@@ -254,3 +254,32 @@ def test_stage_entry_state_posts_back_to_the_received_stream(num_tokens):
     assert post_mix.dtype == res_mix.dtype == torch.float32
     assert residual is received
     assert torch.equal(_mhc_post_ref(x, residual, post_mix, res_mix), received)
+
+
+@pytest.mark.parametrize(
+    ("dp_size", "moe_backend", "env", "sharded"),
+    [
+        (1, "auto", "1", False),
+        (2, "auto", "1", True),
+        (2, "auto", "0", False),
+        (2, "deep_gemm_mega_moe", "0", True),
+    ],
+)
+def test_dp_sequence_parallel_can_be_turned_off(
+    monkeypatch, dp_size, moe_backend, env, sharded
+):
+    """VLLM_DSV41_DP_SEQUENCE_PARALLEL=0 keeps the whole batch on each TP rank
+    under DP, except with MegaMoE backends, which need sharded tokens."""
+    from vllm.models.deepseek_v41.nvidia.model import _use_sequence_parallel
+
+    monkeypatch.setenv("VLLM_DSV41_DP_SEQUENCE_PARALLEL", env)
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            enable_expert_parallel=True,
+            tensor_parallel_size=2,
+            data_parallel_size=dp_size,
+        ),
+        kernel_config=SimpleNamespace(moe_backend=moe_backend),
+    )
+
+    assert _use_sequence_parallel(vllm_config) == sharded

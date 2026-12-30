@@ -335,6 +335,23 @@ cooperative kernels (e.g. SM120 mega mHC), which cannot launch while the receive
 holds SMs. A/B it with `VLLM_PP_STEP_PROFILE_INTERVAL=100`: stage 1's receive
 wait should drop.
 
+## DP > 1 without sequence parallelism
+
+With DP > 1, TP > 1 and EP, the TP ranks of a DP rank split the token stream
+between them. `VLLM_DSV41_DP_SEQUENCE_PARALLEL=0` keeps the whole batch on each
+of them, as at DP 1. Then:
+
+- `wo_b` ends in a TP all-reduce, so `VLLM_DSV41_CHUNKED_AR_TOKENS` applies to
+  it. The MoE and Engram outputs are not chunked under DP > 1, although the
+  startup log names them.
+- Decoder SWA bounded replay turns on: in eager prefill steps stage 1 runs
+  layers 21-39 on each request's window only.
+- mHC, norms and the router gate run on every token on both TP ranks, and the PP
+  boundary carries whole tensors, which stage 1 all-gathers over TP
+  (`VLLM_PP_COPY_ENGINE_TP_GATHER=1` moves that to copy engines).
+
+It has not run on GPUs. Compare outputs and throughput before keeping it.
+
 ## Vocabulary-sharded sampling
 
 `VLLM_VOCAB_SHARDED_SAMPLING=1` keeps sampling and verification on each TP

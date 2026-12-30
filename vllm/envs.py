@@ -444,6 +444,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_EARLY_PDL_TRIGGER: bool = False
     VLLM_DSV41_INDEXER_Q_OVERLAP: bool = False
     VLLM_DSV41_ENGRAM_KV_LOOKAHEAD: int = 0
+    VLLM_DSV41_DP_SEQUENCE_PARALLEL: bool = True
     VLLM_DSV41_CHUNKED_AR_TOKENS: int = 0
     VLLM_DSV41_CHUNKED_AR_CHUNKS: int = 2
     VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
@@ -3254,6 +3255,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on the side stream's own NCCL communicator. FULL CUDA graph capture only.
     "VLLM_DSV41_ENGRAM_KV_LOOKAHEAD": lambda: int(
         os.getenv("VLLM_DSV41_ENGRAM_KV_LOOKAHEAD", "0")
+    ),
+    # DP_SEQUENCE_PARALLEL: DeepSeek-V4.1 with DP, TP and expert parallel
+    # shards the token stream across a DP rank's TP ranks. Set to 0 to keep the
+    # whole batch on each of them, as at DP 1: wo_b then ends in a TP
+    # all-reduce, which CHUNKED_AR_TOKENS can overlap, and decoder SWA bounded
+    # replay can run. MegaMoE backends shard either way.
+    "VLLM_DSV41_DP_SEQUENCE_PARALLEL": lambda: bool(
+        int(os.getenv("VLLM_DSV41_DP_SEQUENCE_PARALLEL", "1"))
     ),
     # CHUNKED_AR_TOKENS: batches of at least this many tokens produce the
     # attention output projection (wo_b), the MoE output and the Engram wkv
