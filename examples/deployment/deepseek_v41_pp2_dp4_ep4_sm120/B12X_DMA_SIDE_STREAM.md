@@ -98,7 +98,7 @@ Engram lookahead 的 `engram_kv_stream`，当前未开）。`_moe_pipeline_strea
 
 ### 3.1 TP2 NODE 对（GPU4↔5）all-reduce，median µs
 
-`/tmp/bench_b12x_live/results.txt`（服务空闲时测，graph/eager）。FI = FlashInfer
+`/workspace/test/b12x_allreduce/bench_b12x_live/results.txt`（服务空闲时测，graph/eager）。FI = FlashInfer
 PCIe IPC，CUSTOM = ca_comm，DMA = b12x `DmaAllReduce`，oneshot = b12x
 `AllReduce`。
 
