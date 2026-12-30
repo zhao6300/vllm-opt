@@ -104,11 +104,8 @@ def test_capture_rebinds_workspace_even_on_error(monkeypatch):
     assert comm.workspace.rebind_stream.call_count == 2
 
 
-@pytest.mark.parametrize("side_stream", [False, True])
-def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(
-    monkeypatch, side_stream
-):
-    """The single-stream PCIe IPC workspace leaves side streams to NCCL."""
+def _dispatch_comm(monkeypatch, side_stream: bool):
+    """A TP2+ communicator with just the backends dispatch chooses between."""
     communicator = cuda_communicator.CudaCommunicator.__new__(
         cuda_communicator.CudaCommunicator
     )
@@ -119,8 +116,6 @@ def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(
     communicator.b12x_pcie_dma_ar_comm = None
     communicator.fi_pcie_ipc_ar_comm = Mock()
     communicator.fi_pcie_ipc_ar_comm.should_use.return_value = True
-    expected = object()
-    communicator.fi_pcie_ipc_ar_comm.all_reduce.return_value = expected
     communicator.fi_ar_comm = Mock()
     communicator.use_aiter_allreduce = False
     communicator.aiter_ar_comm = None
@@ -129,11 +124,46 @@ def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(
     monkeypatch.setattr(
         cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
     )
+    return communicator
 
-    if side_stream:
-        expected = communicator.pynccl_comm.all_reduce.return_value
-    assert communicator.all_reduce(object()) is expected
+
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(
+    monkeypatch, side_stream
+):
+    """The single-stream PCIe IPC workspace leaves side streams to NCCL."""
+    communicator = _dispatch_comm(monkeypatch, side_stream)
+    backend = (
+        communicator.pynccl_comm if side_stream else communicator.fi_pcie_ipc_ar_comm
+    )
+
+    assert communicator.all_reduce(object()) is backend.all_reduce.return_value
     communicator.fi_ar_comm.should_use_fi_ar.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("side_only", "side_stream", "backend"),
+    [
+        (False, False, "b12x_pcie_dma_ar_comm"),
+        (False, True, "b12x_pcie_dma_ar_comm"),
+        (True, False, "fi_pcie_ipc_ar_comm"),
+        (True, True, "b12x_pcie_dma_ar_comm"),
+    ],
+)
+def test_dma_side_stream_only_leaves_the_main_stream_alone(
+    monkeypatch, side_only, side_stream, backend
+):
+    monkeypatch.setattr(
+        cuda_communicator.envs,
+        "VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY",
+        side_only,
+    )
+    communicator = _dispatch_comm(monkeypatch, side_stream)
+    communicator.b12x_pcie_dma_ar_comm = Mock()
+    communicator.b12x_pcie_dma_ar_comm.should_use.return_value = True
+    expected = getattr(communicator, backend).all_reduce.return_value
+
+    assert communicator.all_reduce(object()) is expected
 
 
 def test_group_destroy_releases_communicator_before_process_groups(monkeypatch):

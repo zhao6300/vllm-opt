@@ -352,6 +352,11 @@ of them, as at DP 1. Then:
   `under DP the MoE's dispatch and combine overlap other chunks' experts`. A step
   in which some DP rank has too few rows to give every chunk its own stays
   sequential. It needs `allgather_reducescatter` and no LoRA.
+- `VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY=1`, with
+  `VLLM_ALLREDUCE_USE_B12X_PCIE_DMA=1`, gives the copy-engine all-reduce only the
+  chunks' all-reduces on the side stream; the main stream keeps FlashInfer PCIe
+  IPC and its other backends. The DMA's size limits then apply to chunks alone,
+  and the log says `is taking side-stream all-reduces` once it does.
 - Decoder SWA bounded replay turns on: in eager prefill steps stage 1 runs
   layers 21-39 on each request's window only.
 - mHC, norms and the router gate run on every token on both TP ranks, and the PP

@@ -407,6 +407,7 @@ if TYPE_CHECKING:
     VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES: int = 8388608
     VLLM_ALLREDUCE_B12X_PCIE_DMA_EAGER_MIN_BYTES: int = 0
     VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8: str = ""
+    VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY: bool = False
     VLLM_TUNED_CONFIG_FOLDER: str | None = None
     VLLM_ENABLE_STARTUP_PLAN: bool = False
     VLLM_STARTUP_TIMING_DIR: str | None = None
@@ -3037,6 +3038,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # wire. The CLI has no flag for this: it is an environment-only switch.
     "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8": lambda: os.getenv(
         "VLLM_ALLREDUCE_B12X_PCIE_DMA_FP8", ""
+    ),
+    # Give the b12x DMA all-reduce only those issued on overlap (side) streams,
+    # such as the DSv4.1 chunked all-reduce's; the main stream keeps the
+    # backends it uses without the DMA. Off by default.
+    "VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY": lambda: bool(
+        int(os.getenv("VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY", "0"))
     ),
     # Experimental: use this to enable MCP tool calling for non harmony models
     "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT": lambda: bool(

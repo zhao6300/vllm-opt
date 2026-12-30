@@ -532,9 +532,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if out is not None:
                 return out
         b12x_pcie_dma_ar_comm = self.b12x_pcie_dma_ar_comm
-        if b12x_pcie_dma_ar_comm is not None and b12x_pcie_dma_ar_comm.should_use(
-            input_
+        side_only = envs.VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY
+        if (
+            b12x_pcie_dma_ar_comm is not None
+            and (not side_only or self._on_side_stream())
+            and b12x_pcie_dma_ar_comm.should_use(input_)
         ):
+            if side_only:
+                logger.info_once(
+                    "b12x PCIe DMA all-reduce is taking side-stream all-reduces."
+                )
             return b12x_pcie_dma_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
         if (

@@ -434,6 +434,8 @@ safe to A/B against the default:
   (reduce-scatter + all-gather over CUDA-IPC peer copies, the SMs only
   synchronize and reduce; lossless BF16/FP16). It serves eager steps and
   CUDA graphs alike, after the b12x oneshot all-reduce in the dispatch order.
+  `VLLM_ALLREDUCE_B12X_PCIE_DMA_SIDE_STREAM_ONLY=1` gives it only the
+  all-reduces issued on overlap (side) streams.
   Eager calls up to `VLLM_ALLREDUCE_B12X_PCIE_DMA_REPLAY_MAX_BYTES` (default
   8 MiB) replay b12x's pre-captured rings (BF16 prepared at startup); larger
   ones launch the ring directly. An eager call on a new stream waits for the
