@@ -365,6 +365,10 @@ of them, as at DP 1. Then:
 
 It has not run on GPUs. Compare outputs and throughput before keeping it.
 
+The live PP2 × TP2 × DP2 measurements of these switches, the b12x DMA size
+windows, mixed-step behavior and the 8192 prefill graph analysis are recorded in
+[B12X_DMA_SIDE_STREAM.md](B12X_DMA_SIDE_STREAM.md).
+
 ## Vocabulary-sharded sampling
 
 `VLLM_VOCAB_SHARDED_SAMPLING=1` keeps sampling and verification on each TP
