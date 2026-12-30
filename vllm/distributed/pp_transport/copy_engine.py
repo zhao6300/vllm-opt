@@ -918,11 +918,12 @@ class CopyEngineBroadcast(PPBroadcast):
                         not setup.one_node,
                     )
                 )
-                if use_events:
-                    copiers[r].events = self.events[r]
             return None, send_ptr, copiers
 
         last_ptr, send_ptr, self.copiers = setup.step(connect)[rank]
+        if use_events and is_last:
+            for r, copier in enumerate(self.copiers):
+                copier.events = self.events[r]
         self.seq = 0
         if is_last:
             self.send_buf = _device_bytes(send_ptr, _nbytes(self.layout))
