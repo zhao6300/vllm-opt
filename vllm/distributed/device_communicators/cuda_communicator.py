@@ -537,7 +537,11 @@ class CudaCommunicator(DeviceCommunicatorBase):
         ):
             return b12x_pcie_dma_ar_comm.all_reduce(input_)
         fi_pcie_ipc_ar_comm = self.fi_pcie_ipc_ar_comm
-        if fi_pcie_ipc_ar_comm is not None and fi_pcie_ipc_ar_comm.should_use(input_):
+        if (
+            fi_pcie_ipc_ar_comm is not None
+            and not self._on_side_stream()
+            and fi_pcie_ipc_ar_comm.should_use(input_)
+        ):
             return fi_pcie_ipc_ar_comm.all_reduce(input_)
         if use_fi_ar:
             assert fi_ar_comm is not None
@@ -599,9 +603,16 @@ class CudaCommunicator(DeviceCommunicatorBase):
             torch.distributed.all_reduce(out, group=self.device_group)
         return out
 
+    def _on_side_stream(self) -> bool:
+        """Whether this is an overlap stream (chunked all-reduce, Engram, PP
+        receive), which FlashInfer's single-stream PCIe IPC workspaces cannot
+        serve."""
+        pynccl_comm = self.pynccl_comm
+        return pynccl_comm is not None and pynccl_comm.on_bound_stream()
+
     def custom_all_gather(self, input_: torch.Tensor) -> torch.Tensor | None:
         fi_sp = self.fi_pcie_ipc_sp_comm
-        if fi_sp is not None and not fi_sp.disabled:
+        if fi_sp is not None and not fi_sp.disabled and not self._on_side_stream():
             out = fi_sp.all_gather(input_)
             if out is not None:
                 return out
@@ -624,7 +635,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
     def custom_reduce_scatter(self, input_: torch.Tensor) -> torch.Tensor | None:
         fi_sp = self.fi_pcie_ipc_sp_comm
-        if fi_sp is not None and not fi_sp.disabled:
+        if fi_sp is not None and not fi_sp.disabled and not self._on_side_stream():
             out = fi_sp.reduce_scatter(input_)
             if out is not None:
                 return out

@@ -104,17 +104,25 @@ def test_capture_rebinds_workspace_even_on_error(monkeypatch):
     assert comm.workspace.rebind_stream.call_count == 2
 
 
-def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
+@pytest.mark.parametrize("side_stream", [False, True])
+def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(
+    monkeypatch, side_stream
+):
+    """The single-stream PCIe IPC workspace leaves side streams to NCCL."""
     communicator = cuda_communicator.CudaCommunicator.__new__(
         cuda_communicator.CudaCommunicator
     )
-    communicator.pynccl_comm = Mock(world_size=4)
+    communicator.pynccl_comm = Mock(world_size=4, disabled=False)
+    communicator.pynccl_comm.on_bound_stream.return_value = side_stream
     communicator.qr_comm = None
+    communicator.b12x_pcie_ar_comm = None
+    communicator.b12x_pcie_dma_ar_comm = None
     communicator.fi_pcie_ipc_ar_comm = Mock()
     communicator.fi_pcie_ipc_ar_comm.should_use.return_value = True
     expected = object()
     communicator.fi_pcie_ipc_ar_comm.all_reduce.return_value = expected
     communicator.fi_ar_comm = Mock()
+    communicator.use_aiter_allreduce = False
     communicator.aiter_ar_comm = None
     communicator.ca_comm = None
     communicator.symm_mem_comm = None
@@ -122,6 +130,8 @@ def test_cuda_dispatch_prefers_pcie_ipc_before_existing_flashinfer(monkeypatch):
         cuda_communicator, "should_nccl_symm_mem_allreduce", lambda *_: False
     )
 
+    if side_stream:
+        expected = communicator.pynccl_comm.all_reduce.return_value
     assert communicator.all_reduce(object()) is expected
     communicator.fi_ar_comm.should_use_fi_ar.assert_not_called()
 
