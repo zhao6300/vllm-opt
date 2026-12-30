@@ -34,6 +34,7 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -115,7 +116,7 @@ class DSparkSpeculator(DFlashSpeculator):
 
         self._fuse_markov_bias = (
             self.draft_logits is not None
-            and self.vocab_shard is None
+            and (self.vocab_shard is None or envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT)
             and self._d2t_scatter_index is None
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
@@ -291,6 +292,7 @@ class DSparkSpeculator(DFlashSpeculator):
                 use_fp64=self.use_fp64_gumbel,
                 logits_cache=self.draft_logits.values,
                 logits_cache_col=self._step_cols[step],
+                bias=bias,
             )
         return gumbel_sample(
             logits,

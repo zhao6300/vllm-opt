@@ -56,6 +56,7 @@ if TYPE_CHECKING:
     VLLM_USE_FLASHINFER_SAMPLER: bool = True
     VLLM_BATCH_SHARDED_COMM_OPT: bool = False
     VLLM_VOCAB_SHARDED_SAMPLING: bool = False
+    VLLM_VOCAB_SHARDED_SAMPLING_OPT: bool = False
     VLLM_PP_LAYER_PARTITION: str | None = None
     VLLM_CPU_KVCACHE_SPACE: int | None = None
     VLLM_CPU_OMP_THREADS_BIND: str = "auto"
@@ -1092,6 +1093,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # batch-sharded sampling where it applies. Off by default.
     "VLLM_VOCAB_SHARDED_SAMPLING": lambda: bool(
         int(os.getenv("VLLM_VOCAB_SHARDED_SAMPLING", "0"))
+    ),
+    # Vocabulary-sharded sampling: combine local blocks before the TP gather,
+    # fuse temperature into the shard kernels and fuse the Markov bias add
+    # into the shard Gumbel kernel. Off by default for A/B comparison.
+    "VLLM_VOCAB_SHARDED_SAMPLING_OPT": lambda: bool(
+        int(os.getenv("VLLM_VOCAB_SHARDED_SAMPLING_OPT", "0"))
     ),
     # Comma-separated layer counts in pipeline order, one per stage.
     # For example, "5,6,7,4" splits 22 layers across four stages.

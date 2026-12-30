@@ -141,6 +141,143 @@ def _gather_shard_blocks(*blocks: torch.Tensor) -> list[torch.Tensor]:
     ]
 
 
+def _gather_shard_winners(
+    tokens: torch.Tensor, values: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """All-gather one local winner per row from every TP rank."""
+    num_rows = tokens.shape[0]
+    tp_size = get_tp_group().world_size
+    packed = torch.stack([tokens.double(), values.double()], dim=-1)
+    gathered = all_gather_dim0(packed).view(tp_size, num_rows, 2).permute(1, 0, 2)
+    return (
+        gathered[..., 0].to(torch.int64).contiguous(),
+        gathered[..., 1].to(values.dtype).contiguous(),
+    )
+
+
+@triton.jit(do_not_specialize=["num_blocks"])
+def _combine_local_blocks_kernel(
+    out_values_ptr,
+    out_tokens_ptr,
+    values_ptr,
+    values_stride,
+    tokens_ptr,
+    tokens_stride,
+    num_blocks,
+    PADDED_NUM_BLOCKS: tl.constexpr,
+    NAN_FIRST: tl.constexpr,
+):
+    """Reduce one rank's block winners to one (value, token) per row."""
+    row = tl.program_id(0).to(tl.int64)
+    blocks = tl.arange(0, PADDED_NUM_BLOCKS)
+    mask = blocks < num_blocks
+    values = tl.load(
+        values_ptr + row * values_stride + blocks,
+        mask=mask,
+        other=float("-inf"),
+    )
+    if NAN_FIRST:
+        nan_block = tl.min(
+            tl.where(values != values, blocks, PADDED_NUM_BLOCKS), axis=0
+        )
+        if nan_block < PADDED_NUM_BLOCKS:
+            winner = nan_block
+        else:
+            maximum = tl.max(values, axis=0)
+            winner = tl.min(
+                tl.where(mask & (values == maximum), blocks, PADDED_NUM_BLOCKS),
+                axis=0,
+            )
+    else:
+        clean = tl.where(values != values, float("-inf"), values)
+        maximum = tl.max(clean, axis=0)
+        winner = tl.min(
+            tl.where(mask & (clean == maximum), blocks, PADDED_NUM_BLOCKS),
+            axis=0,
+        )
+    tl.store(
+        out_values_ptr + row,
+        tl.load(values_ptr + row * values_stride + winner),
+    )
+    tl.store(
+        out_tokens_ptr + row,
+        tl.load(tokens_ptr + row * tokens_stride + winner),
+    )
+
+
+@triton.jit(do_not_specialize=["num_blocks", "vocab_start"])
+def _combine_local_stats_kernel(
+    stats_ptr,
+    stats_stride,
+    target_argmax_ptr,
+    target_argmax_stride,
+    target_max_ptr,
+    target_max_stride,
+    target_sumexp_ptr,
+    target_sumexp_stride,
+    draft_max_ptr,
+    draft_max_stride,
+    draft_sumexp_ptr,
+    draft_sumexp_stride,
+    num_blocks,
+    vocab_start,
+    PADDED_NUM_BLOCKS: tl.constexpr,
+):
+    """Reduce one rank's per-block logits stats to one tuple per row."""
+    row = tl.program_id(0).to(tl.int64)
+    blocks = tl.arange(0, PADDED_NUM_BLOCKS)
+    mask = blocks < num_blocks
+    target_max = tl.load(
+        target_max_ptr + row * target_max_stride + blocks,
+        mask=mask,
+        other=float("-inf"),
+    )
+    target_sumexp = tl.load(
+        target_sumexp_ptr + row * target_sumexp_stride + blocks,
+        mask=mask,
+        other=0.0,
+    )
+    target_max_clean = tl.where(target_max != target_max, float("-inf"), target_max)
+    win = tl.argmax(target_max_clean, axis=0)
+    target_token = (
+        tl.load(target_argmax_ptr + row * target_argmax_stride + win) + vocab_start
+    )
+    target_global_max = tl.max(target_max, axis=0)
+    target_global_sum = tl.sum(
+        tl.where(
+            mask,
+            target_sumexp * tl.exp(target_max - target_global_max),
+            0.0,
+        ),
+        axis=0,
+    )
+    draft_max = tl.load(
+        draft_max_ptr + row * draft_max_stride + blocks,
+        mask=mask,
+        other=float("-inf"),
+    )
+    draft_sumexp = tl.load(
+        draft_sumexp_ptr + row * draft_sumexp_stride + blocks,
+        mask=mask,
+        other=0.0,
+    )
+    draft_global_max = tl.max(draft_max, axis=0)
+    draft_global_sum = tl.sum(
+        tl.where(
+            mask,
+            draft_sumexp * tl.exp(draft_max - draft_global_max),
+            0.0,
+        ),
+        axis=0,
+    )
+    out = stats_ptr + row * stats_stride
+    tl.store(out, target_global_max)
+    tl.store(out + 1, target_global_sum)
+    tl.store(out + 2, target_token.to(tl.float32))
+    tl.store(out + 3, draft_global_max)
+    tl.store(out + 4, draft_global_sum)
+
+
 @triton.jit(do_not_specialize=["width", "vocab_start"])
 def _shard_gumbel_kernel(
     # [num_rows, num_blocks]
@@ -152,6 +289,9 @@ def _shard_gumbel_kernel(
     # [num_rows, width]
     logits_ptr,
     logits_stride,
+    # [num_rows, width]
+    bias_ptr,
+    bias_stride,
     # [num_rows]
     expanded_idx_mapping_ptr,
     # [max_num_reqs]
@@ -170,6 +310,7 @@ def _shard_gumbel_kernel(
     BLOCK_SIZE: tl.constexpr,
     IS_DRAFTING: tl.constexpr,
     USE_FP64: tl.constexpr,
+    HAS_BIAS: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     block_idx = tl.program_id(1)
@@ -178,6 +319,9 @@ def _shard_gumbel_kernel(
     logits = tl.load(
         logits_ptr + row * logits_stride + block, mask=mask, other=float("-inf")
     )
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + row * bias_stride + block, mask=mask, other=0.0)
+        logits = (logits.to(tl.float32) + bias.to(tl.float32)).to(logits.dtype)
     req_state_idx = tl.load(expanded_idx_mapping_ptr + row).to(tl.int64)
     is_valid_req = req_state_idx >= 0
     temp = tl.load(temp_ptr + req_state_idx, mask=is_valid_req, other=0.0).to(
@@ -214,6 +358,17 @@ def _shard_gumbel_kernel(
     )
 
 
+def _use_gumbel_fast_path() -> bool:
+    """Combine local blocks before the TP gather only inside a captured graph.
+
+    The extra kernel launch costs more than the smaller gather saves in eager
+    calls, such as prefill sampling."""
+    return (
+        envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT
+        and torch.cuda.is_current_stream_capturing()
+    )
+
+
 def shard_gumbel_sample(
     logits: torch.Tensor,  # [num_rows, shard.width]
     expanded_idx_mapping: torch.Tensor,  # [num_rows]
@@ -227,6 +382,7 @@ def shard_gumbel_sample(
     # [max_num_reqs, num_cols, shard.width]
     logits_cache: torch.Tensor | None = None,
     logits_cache_col: torch.Tensor | None = None,  # scalar
+    bias: torch.Tensor | None = None,  # [num_rows, shard.width]
 ) -> torch.Tensor:
     """`gumbel_sample` with `apply_temperature`, from this rank's vocabulary
     shard of the logits. Every TP rank calls it with the same rows and gets the
@@ -235,6 +391,9 @@ def shard_gumbel_sample(
     pos = pos.contiguous()
     num_rows, width = logits.shape
     assert width == shard.width and logits.stride(-1) == 1
+    if bias is not None:
+        assert bias.shape == logits.shape and bias.dtype == logits.dtype
+        assert bias.stride(-1) == 1
     if logits_cache is not None:
         assert logits_cache.dtype == logits.dtype and logits_cache.size(-1) == width
         assert logits_cache_col is not None
@@ -251,6 +410,8 @@ def shard_gumbel_sample(
         tokens.stride(0),
         logits,
         logits.stride(0),
+        bias,
+        bias.stride(0) if bias is not None else 0,
         expanded_idx_mapping,
         seed,
         pos,
@@ -264,8 +425,25 @@ def shard_gumbel_sample(
         BLOCK_SIZE=_GUMBEL_BLOCK_SIZE,
         IS_DRAFTING=is_drafting,
         USE_FP64=use_fp64,
+        HAS_BIAS=bias is not None,
     )
-    tokens, values = _gather_shard_blocks(tokens, values)
+    if _use_gumbel_fast_path():
+        local_values = logits.new_empty(num_rows, dtype=values.dtype)
+        local_tokens = logits.new_empty(num_rows, dtype=torch.int64)
+        _combine_local_blocks_kernel[(num_rows,)](
+            local_values,
+            local_tokens,
+            values,
+            values.stride(0),
+            tokens,
+            tokens.stride(0),
+            num_blocks,
+            PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+            NAN_FIRST=True,
+        )
+        tokens, values = _gather_shard_winners(local_tokens, local_values)
+    else:
+        tokens, values = _gather_shard_blocks(tokens, values)
     sampled = tokens.new_empty(num_rows)
     _gumbel_combine_kernel[(num_rows,)](
         tokens,
@@ -315,11 +493,21 @@ def _ban_stop_tokens_kernel(
         tl.store(logits_ptr + row * logits_stride + column, float("-inf"), mask=mask)
 
 
-@triton.jit(do_not_specialize=["num_logits", "width", "vocab_start"])
+@triton.jit(
+    do_not_specialize=[
+        "num_logits",
+        "width",
+        "vocab_start",
+        "token_logits_offset0",
+        "token_logits_offset1",
+    ]
+)
 def _token_logits_kernel(
-    # [num_logits, 2]
+    # [num_logits, out_stride]
     token_logits_ptr,
     token_logits_stride,
+    token_logits_offset0,
+    token_logits_offset1,
     # [num_logits, width]
     target_logits_ptr,
     target_logits_stride,
@@ -359,8 +547,8 @@ def _token_logits_kernel(
         other=float("-inf"),
     )
     row_ptr = token_logits_ptr + logit_idx * token_logits_stride
-    tl.store(row_ptr, target_logit.to(tl.float32))
-    tl.store(row_ptr + 1, draft_logit.to(tl.float32))
+    tl.store(row_ptr + token_logits_offset0, target_logit.to(tl.float32))
+    tl.store(row_ptr + token_logits_offset1, draft_logit.to(tl.float32))
 
 
 @triton.jit
@@ -395,6 +583,7 @@ def _shard_accept_kernel(
     pos_ptr,
     num_blocks,
     PADDED_NUM_BLOCKS: tl.constexpr,
+    APPLY_TARGET_TEMP: tl.constexpr,
 ):
     """The standard rejection loop of `_rejection_kernel`, from the statistics
     of all shards."""
@@ -403,7 +592,8 @@ def _shard_accept_kernel(
     start_idx = tl.load(cu_num_logits_ptr + req_idx).to(tl.int64)
     end_idx = tl.load(cu_num_logits_ptr + req_idx + 1)
     seed = tl.load(seed_ptr + req_state_idx)
-    is_greedy = tl.load(temp_ptr + req_state_idx).to(tl.float32) == 0.0
+    temp = tl.load(temp_ptr + req_state_idx).to(tl.float32)
+    is_greedy = temp == 0.0
     draft_temp = tl.load(draft_temp_ptr + req_state_idx).to(tl.float32)
 
     accepted_length = tl.zeros((), tl.int64)
@@ -451,9 +641,10 @@ def _shard_accept_kernel(
                     PADDED_NUM_BLOCKS,
                 )
                 u = tl_rand32(seed, tl.load(pos_ptr + logit_idx), includes_zero=False)
-                target_logprob = (
-                    tl.load(target_token_logit_ptr + logit_idx) - target_lse
-                )
+                target_logit = tl.load(target_token_logit_ptr + logit_idx)
+                if APPLY_TARGET_TEMP:
+                    target_logit = target_logit / temp
+                target_logprob = target_logit - target_lse
                 draft_logprob = (
                     tl.load(draft_token_logit_ptr + logit_idx) / draft_temp - draft_lse
                 )
@@ -499,6 +690,7 @@ def _shard_resample_kernel(
     vocab_start,
     BLOCK_SIZE: tl.constexpr,
     USE_FP64: tl.constexpr,
+    APPLY_TARGET_TEMP: tl.constexpr,
 ):
     """`_resample_kernel` over this rank's columns."""
     req_idx = tl.program_id(0)
@@ -519,6 +711,8 @@ def _shard_resample_kernel(
         mask=mask,
         other=float("-inf"),
     ).to(tl.float32)
+    if APPLY_TARGET_TEMP and temp != 0.0:
+        residual = residual / temp
     rejected_token = tl.load(
         draft_sampled_ptr + token_idx + 1, mask=not is_bonus, other=0
     )
@@ -559,7 +753,7 @@ def _shard_resample_kernel(
 
 
 def shard_rejection_sample(
-    target_logits: torch.Tensor,  # [num_logits, shard.width], temperature applied
+    target_logits: torch.Tensor,  # [num_logits, shard.width]
     draft_logits: torch.Tensor,  # [max_num_reqs, num_steps, shard.width]
     draft_sampled: torch.Tensor,  # [num_logits]
     cu_num_logits: torch.Tensor,  # [num_reqs + 1]
@@ -573,6 +767,7 @@ def shard_rejection_sample(
     num_speculative_steps: int,
     shard: VocabShard,
     use_fp64: bool = False,
+    apply_target_temp: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`rejection_sample` (standard method) from this rank's vocabulary shard of
     the target and draft logits. Every TP rank gets the same result."""
@@ -614,33 +809,93 @@ def shard_rejection_sample(
         BLOCK_SIZE=_STATS_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=True,
         draft_temp_ptr=draft_temperature,
+        APPLY_TARGET_TEMP=apply_target_temp,
     )
-    token_logits = target_logits.new_empty(num_logits, 2, dtype=torch.float32)
-    _token_logits_kernel[(num_logits,)](
-        token_logits,
-        token_logits.stride(0),
-        target_logits,
-        target_logits.stride(0),
-        draft_logits,
-        draft_stride_0,
-        draft_stride_1,
-        draft_sampled,
-        expanded_idx_mapping,
-        expanded_local_pos,
-        num_logits,
-        width,
-        shard.start,
-    )
-    *stats, target_token_logit, draft_token_logit = _gather_shard_blocks(
-        target_max,
-        target_sumexp,
-        target_argmax + shard.start,
-        draft_max,
-        draft_sumexp,
-        token_logits[:, :1].expand(-1, num_blocks),
-        token_logits[:, 1:].expand(-1, num_blocks),
-    )
-    num_all_blocks = stats[0].shape[1]
+    if envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT:
+        stats_out = target_logits.new_empty(num_logits, 7, dtype=torch.float32)
+        _token_logits_kernel[(num_logits,)](
+            stats_out,
+            stats_out.stride(0),
+            5,
+            6,
+            target_logits,
+            target_logits.stride(0),
+            draft_logits,
+            draft_stride_0,
+            draft_stride_1,
+            draft_sampled,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            num_logits,
+            width,
+            shard.start,
+        )
+        _combine_local_stats_kernel[(num_logits,)](
+            stats_out,
+            stats_out.stride(0),
+            target_argmax,
+            target_argmax.stride(0),
+            target_max,
+            target_max.stride(0),
+            target_sumexp,
+            target_sumexp.stride(0),
+            draft_max,
+            draft_max.stride(0),
+            draft_sumexp,
+            draft_sumexp.stride(0),
+            num_blocks,
+            shard.start,
+            PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+        )
+        tp_size = get_tp_group().world_size
+        gathered = (
+            all_gather_dim0(stats_out)
+            .view(tp_size, num_logits, 7)
+            .permute(1, 2, 0)
+            .contiguous()
+        )
+        target_max = gathered[:, 0, :]
+        target_sumexp = gathered[:, 1, :]
+        target_argmax = gathered[:, 2, :]
+        draft_max = gathered[:, 3, :]
+        draft_sumexp = gathered[:, 4, :]
+        target_token_logit = gathered[:, 5, :].amax(dim=1)
+        draft_token_logit = gathered[:, 6, :].amax(dim=1)
+        stats = [target_max, target_sumexp, target_argmax, draft_max, draft_sumexp]
+        num_all_blocks = tp_size
+        stats_stride = gathered.stride(0)
+    else:
+        token_logits = target_logits.new_empty(num_logits, 2, dtype=torch.float32)
+        _token_logits_kernel[(num_logits,)](
+            token_logits,
+            token_logits.stride(0),
+            0,
+            1,
+            target_logits,
+            target_logits.stride(0),
+            draft_logits,
+            draft_stride_0,
+            draft_stride_1,
+            draft_sampled,
+            expanded_idx_mapping,
+            expanded_local_pos,
+            num_logits,
+            width,
+            shard.start,
+        )
+        *stats, target_token_logit, draft_token_logit = _gather_shard_blocks(
+            target_max,
+            target_sumexp,
+            target_argmax + shard.start,
+            draft_max,
+            draft_sumexp,
+            token_logits[:, :1].expand(-1, num_blocks),
+            token_logits[:, 1:].expand(-1, num_blocks),
+        )
+        num_all_blocks = stats[0].shape[1]
+        stats_stride = stats[0].stride(0)
+        target_token_logit = target_token_logit.amax(dim=1)
+        draft_token_logit = draft_token_logit.amax(dim=1)
 
     sampled = draft_sampled.new_empty(
         num_reqs, num_speculative_steps + 1, dtype=torch.int64
@@ -656,9 +911,9 @@ def shard_rejection_sample(
         target_lse,
         draft_lse,
         *stats,
-        stats[0].stride(0),
-        target_token_logit.amax(dim=1),
-        draft_token_logit.amax(dim=1),
+        stats_stride,
+        target_token_logit,
+        draft_token_logit,
         draft_sampled,
         cu_num_logits,
         idx_mapping,
@@ -668,6 +923,7 @@ def shard_rejection_sample(
         pos,
         num_all_blocks,
         PADDED_NUM_BLOCKS=triton.next_power_of_2(num_all_blocks),
+        APPLY_TARGET_TEMP=apply_target_temp,
         num_warps=1,
     )
 
@@ -700,8 +956,25 @@ def shard_rejection_sample(
         shard.start,
         BLOCK_SIZE=_GUMBEL_BLOCK_SIZE,
         USE_FP64=use_fp64,
+        APPLY_TARGET_TEMP=apply_target_temp,
     )
-    tokens, values = _gather_shard_blocks(tokens, values)
+    if envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT:
+        local_values = target_logits.new_empty(num_reqs, dtype=values.dtype)
+        local_tokens = target_logits.new_empty(num_reqs, dtype=torch.int64)
+        _combine_local_blocks_kernel[(num_reqs,)](
+            local_values,
+            local_tokens,
+            values,
+            values.stride(0),
+            tokens,
+            tokens.stride(0),
+            num_blocks,
+            PADDED_NUM_BLOCKS=triton.next_power_of_2(num_blocks),
+            NAN_FIRST=False,
+        )
+        tokens, values = _gather_shard_winners(local_tokens, local_values)
+    else:
+        tokens, values = _gather_shard_blocks(tokens, values)
     _insert_resampled_kernel[(num_reqs,)](
         sampled,
         sampled.stride(0),
@@ -870,7 +1143,10 @@ class VocabShardedSampler:
             None if early_exit is None else early_exit.num_drafted_per_req,
         )
         # Temperature is all that apply_sampling_params does for these steps.
-        if np.any(sampler.needs_logits_processing[input_batch.idx_mapping_np]):
+        apply_target_temp = envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT
+        if not apply_target_temp and np.any(
+            sampler.needs_logits_processing[input_batch.idx_mapping_np]
+        ):
             logits = logits.float()
             sampler.sampling_states.apply_temperature(
                 logits, input_batch.expanded_idx_mapping, input_batch.idx_mapping_np
@@ -890,6 +1166,7 @@ class VocabShardedSampler:
             self.rejection_sampler.num_speculative_steps,
             self.shard,
             use_fp64=sampler.use_fp64_gumbel,
+            apply_target_temp=apply_target_temp,
         )
         if sampler.trace_replay_state is not None:
             sampler.trace_replay_state.apply_trace_to_verified(
