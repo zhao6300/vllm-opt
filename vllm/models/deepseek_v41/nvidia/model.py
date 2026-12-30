@@ -35,6 +35,7 @@ from vllm.model_executor.kernels.mhc.triton import hc_collapse_triton
 from vllm.model_executor.layers.fused_moe import (
     fused_moe_make_expert_params_mapping,
 )
+from vllm.model_executor.layers.fused_moe.chunk_pipeline import MoEChunkPipeline
 from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
     TrtLlmMxfp4ExpertsModular,
     TrtLlmMxfp4Mxfp8ExpertsModular,
@@ -42,6 +43,9 @@ from vllm.model_executor.layers.fused_moe.experts.trtllm_mxfp4_moe import (
 from vllm.model_executor.layers.fused_moe.moe_output import (
     MoEOutput,
     UnfinalizedMoEOutput,
+)
+from vllm.model_executor.layers.fused_moe.prepare_finalize.naive_dp_ep import (
+    MoEPrepareAndFinalizeNaiveDPEPModular,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner, _unpack
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -244,6 +248,25 @@ class DeepseekV4MoE(DeepseekV4MoEBase):
             and runner.routed_experts.routing_sink is None
         )
 
+    def can_pipeline_chunks(self, num_tokens: int) -> bool:
+        """Whether a `MoEChunkPipeline` can run this MoE on batches of at least
+        `num_tokens` rows on every DP rank: a modular allgather_reducescatter
+        kernel, and shared experts that have run before it."""
+        runner = typing.cast(MoERunner, self.experts)
+        kernel = getattr(runner.routed_experts.quant_method, "moe_kernel", None)
+        return (
+            isinstance(
+                getattr(kernel, "prepare_finalize", None),
+                MoEPrepareAndFinalizeNaiveDPEPModular,
+            )
+            and runner.routed_scaling_factor == 1.0
+            and num_tokens
+            > max(
+                envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD,
+                envs.VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD,
+            )
+        )
+
     def forward_partial(
         self, hidden_states: torch.Tensor, input_ids: torch.Tensor | None
     ) -> torch.Tensor:
@@ -436,6 +459,8 @@ class DeepseekV4DecoderLayer(nn.Module):
     # Set by the model (VLLM_DSV41_CHUNKED_AR_TOKENS) when the MoE output is
     # one late TP all-reduce.
     chunked_all_reduce: ChunkedAllReduce | None = None
+    # Set with it under VLLM_DSV41_CHUNKED_AR_DP_PIPELINE.
+    moe_pipeline_stream: torch.cuda.Stream | None = None
 
     def __init__(
         self,
@@ -869,17 +894,62 @@ class DeepseekV4DecoderLayer(nn.Module):
         if not min(dp_tokens) or not chunked.applies(max(dp_tokens)):
             return None
         bounds = dp_chunk_bounds(dp_tokens, chunked.moe_split or chunked.even)
-        sizes = iter([[b - a for a, b in chunk] for chunk in zip(*bounds)])
-
-        def produce_dp(start: int, stop: int) -> torch.Tensor:
-            with dp_metadata.chunk_sizes(next(sizes)):
-                return produce(start, stop)
-
+        sizes = [[b - a for a, b in chunk] for chunk in zip(*bounds)]
         local = bounds[get_dp_group().rank_in_group]
         logger.info_once(
             "DSV4.1: MoE outputs overlap their TP all-reduce in chunks under DP."
         )
+        stream = self.moe_pipeline_stream
+        if (
+            stream is not None
+            and self.ffn.can_pipeline_chunks(min(dp_tokens))
+            # A repeated row would be rewritten while its all-reduce reads it.
+            and sum(map(sum, sizes)) == sum(dp_tokens)
+        ):
+            return self._pipelined_ffn(chunked, stream, x, input_ids, local, sizes)
+        chunk_sizes = iter(sizes)
+
+        def produce_dp(start: int, stop: int) -> torch.Tensor:
+            with dp_metadata.chunk_sizes(next(chunk_sizes)):
+                return produce(start, stop)
+
         return chunked(x.shape[0], produce_dp, bounds=local)
+
+    def _pipelined_ffn(
+        self,
+        chunked: ChunkedAllReduce,
+        stream: torch.cuda.Stream,
+        x: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        bounds: list[tuple[int, int]],
+        sizes: list[list[int]],
+    ) -> torch.Tensor:
+        """`_chunked_ffn` with each chunk's DP dispatch and combine on `stream`,
+        beside other chunks' experts (`MoEChunkPipeline`)."""
+        shared_experts = typing.cast(MoERunner, self.ffn.experts).shared_experts
+        out = x.new_empty(x.shape)
+        # What the side stream reads stays referenced until the join: the MoE
+        # runner drops its outputs before that.
+        held: list[torch.Tensor | None] = []
+
+        def reduce_chunk(start: int, stop: int, routed: torch.Tensor) -> None:
+            shared = None if shared_experts is None else shared_experts.pending_output
+            side = chunked.stream
+            side.wait_stream(torch.cuda.current_stream())  # the shared experts
+            side.wait_stream(stream)  # this chunk's combine
+            with torch.cuda.stream(side):
+                partial = routed[..., : x.shape[-1]].contiguous()
+                if shared is not None:
+                    partial = partial + shared[start:stop]
+                out[start:stop].copy_(tensor_model_parallel_all_reduce(partial))
+            held.extend((routed, shared, partial))
+
+        pipeline = MoEChunkPipeline(stream, bounds, sizes, reduce_chunk)
+        with pipeline.activate():
+            self.ffn.forward_partial(x, input_ids)
+        assert pipeline.ran, "the MoE kernel skipped its chunk pipeline"
+        torch.cuda.current_stream().wait_stream(chunked.stream)
+        return out
 
     def write_kv(
         self,
@@ -1678,6 +1748,52 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         assert res_mix is not None and pre_mix is not None
         return hidden_states, residual, post_mix, res_mix, pre_mix
 
+    def _moe_pipeline_stream(self, vllm_config: VllmConfig) -> torch.cuda.Stream | None:
+        """VLLM_DSV41_CHUNKED_AR_DP_PIPELINE's side stream for the MoE's DP
+        dispatch and combine, or None where it does not apply."""
+        if not envs.VLLM_DSV41_CHUNKED_AR_DP_PIPELINE:
+            return None
+        parallel = vllm_config.parallel_config
+        blockers = [
+            reason
+            for reason, applies in (
+                ("DP=1", parallel.data_parallel_size == 1),
+                (
+                    "no allgather_reducescatter expert parallelism",
+                    not parallel.enable_expert_parallel
+                    or parallel.all2all_backend != "allgather_reducescatter",
+                ),
+                ("LoRA", vllm_config.lora_config is not None),
+                (
+                    "the b12x PCIe all-gather / reduce-scatter opt-ins",
+                    envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG
+                    or envs.VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS.strip(),
+                ),
+            )
+            if applies
+        ]
+        pynccl_comm = None
+        if not blockers:
+            device_communicator = get_dp_group().device_communicator
+            pynccl_comm = getattr(device_communicator, "pynccl_comm", None)
+            if pynccl_comm is None or pynccl_comm.disabled:
+                blockers.append("no PyNccl on the DP group")
+        if blockers:
+            logger.warning_once(
+                "VLLM_DSV41_CHUNKED_AR_DP_PIPELINE is set but stays off: %s.",
+                ", ".join(blockers),
+            )
+            return None
+        assert pynccl_comm is not None
+        stream = torch.cuda.Stream()
+        # Its collectives get their own NCCL communicator. Collective over DP.
+        pynccl_comm.bind_stream(stream)
+        logger.info_once(
+            "DSV4.1: under DP the MoE's dispatch and combine overlap other "
+            "chunks' experts."
+        )
+        return stream
+
     def _init_chunked_all_reduce(self, vllm_config: VllmConfig) -> None:
         """Chunk large batches' wo_b and MoE outputs against their TP
         all-reduces (VLLM_DSV41_CHUNKED_AR_TOKENS)."""
@@ -1702,6 +1818,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         chunked = ChunkedAllReduce()
         # Captured routed experts are written per row of the whole batch.
         chunk_moe = not vllm_config.aux_output_config.enable_return_routed_experts
+        pipeline_stream = self._moe_pipeline_stream(vllm_config) if chunk_moe else None
         for layer in islice(self.layers, self.start_layer, self.end_layer):
             layer = typing.cast(DeepseekV4DecoderLayer, layer)
             if layer.attn.wo_b.reduce_results:
@@ -1711,6 +1828,7 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             # `forward` checks the rest once the MoE kernel is picked.
             if chunk_moe and not layer.ffn.use_native_mega_moe:
                 layer.chunked_all_reduce = chunked
+                layer.moe_pipeline_stream = pipeline_stream
         logger.info_once(
             "DSV4.1: wo_b, MoE and Engram outputs of %d+ tokens overlap their "
             "TP collectives in %d chunks (MoE split %s, wo_b split %s, side "

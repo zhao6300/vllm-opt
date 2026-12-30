@@ -205,6 +205,13 @@ class SharedExperts(torch.nn.Module):
         self._output[self._output_idx] = None
         return output
 
+    @property
+    def pending_output(self) -> torch.Tensor:
+        """The computed output, left for `output` to take."""
+        output = self._output[self._output_idx]
+        assert output is not None
+        return output
+
     def forward(
         self,
         shared_experts_input: torch.Tensor,

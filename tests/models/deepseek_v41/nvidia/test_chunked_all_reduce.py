@@ -6,10 +6,14 @@ rank the all-reduce is the identity, so the result must equal the producer's
 whole output exactly. The chunk split covers every row once, in the requested
 proportions, on tile-aligned boundaries."""
 
+from contextlib import nullcontext
+from types import SimpleNamespace
+
 import pytest
 import torch
 
-from vllm.forward_context import DPMetadata
+from vllm.forward_context import DPMetadata, override_forward_context
+from vllm.model_executor.layers.fused_moe import chunk_pipeline
 from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
     ChunkedAllReduce,
     chunk_bounds,
@@ -57,6 +61,51 @@ def test_dp_chunks_pair_up_across_ranks(dp_tokens):
             assert metadata.get_chunk_sizes_across_dp_rank() == sizes
     with metadata.sp_local_sizes(1):
         assert metadata.get_chunk_sizes_across_dp_rank() == dp_tokens
+
+
+def test_chunk_pipeline_dispatches_every_chunk_first(monkeypatch):
+    """All chunks' dispatches are issued before any experts, so that a later
+    one overlaps an earlier chunk's experts, and each collective of a chunk is
+    sized by every DP rank's rows of that chunk."""
+    stream = SimpleNamespace(wait_stream=lambda _: None, wait_event=lambda _: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
+    monkeypatch.setattr(
+        torch.cuda, "Event", lambda: SimpleNamespace(record=lambda _: None)
+    )
+    calls = []
+    metadata = DPMetadata(torch.tensor([300, 4096], dtype=torch.int32))
+
+    def log(stage, start, stop):
+        calls.append((stage, start, stop, metadata.get_chunk_sizes_across_dp_rank()))
+        return start
+
+    pipeline = chunk_pipeline.MoEChunkPipeline(
+        stream,
+        [(0, 256), (256, 300)],
+        [[256, 2048], [44, 2048]],
+        lambda start, stop, rows: calls.append(("on_chunk", start, stop, rows)),
+    )
+    context = SimpleNamespace(dp_metadata=metadata)
+    with override_forward_context(context), pipeline.activate():
+        assert chunk_pipeline.get_moe_chunk_pipeline() is pipeline
+        pipeline.run(
+            lambda start, stop: log("dispatch", start, stop),
+            lambda start, stop, prepared: log("execute", start, stop) + prepared,
+        )
+
+    assert calls == [
+        ("dispatch", 0, 256, [256, 2048]),
+        ("dispatch", 256, 300, [44, 2048]),
+        ("execute", 0, 256, [256, 2048]),
+        ("on_chunk", 0, 256, 0),
+        ("execute", 256, 300, [44, 2048]),
+        ("on_chunk", 256, 300, 512),
+    ]
+    assert pipeline.ran
+    assert chunk_pipeline.get_moe_chunk_pipeline() is None
+    assert metadata.num_tokens_across_dp_cpu.tolist() == [300, 4096]
+    assert metadata.local_sizes is None
 
 
 @pytest.mark.parametrize("value", ["0.7", "0.7,0", "0.7,-0.3", "a,b"])

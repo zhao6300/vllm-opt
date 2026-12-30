@@ -451,6 +451,7 @@ if TYPE_CHECKING:
     VLLM_DSV41_CHUNKED_AR_STREAM_PRIORITY: int = 0
     VLLM_DSV41_CHUNKED_AR_MOE_SPLIT: str = ""
     VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT: str = ""
+    VLLM_DSV41_CHUNKED_AR_DP_PIPELINE: bool = False
     VLLM_B12X_PCIE_LOG_REJECTS: bool = False
     VLLM_COHERE2_ATTN_MOE_DUAL_STREAM_TOKEN_THRESHOLD: int = 256
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
@@ -3300,6 +3301,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # all-reduces the larger it is. Empty: CHUNKED_AR_CHUNKS even chunks.
     "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT": lambda: os.getenv(
         "VLLM_DSV41_CHUNKED_AR_WO_B_SPLIT", ""
+    ),
+    # DP > 1 with CHUNKED_AR and allgather_reducescatter: every chunk's MoE
+    # dispatch is issued first, and dispatches and combines run on a side
+    # stream beside other chunks' experts. Off by default.
+    "VLLM_DSV41_CHUNKED_AR_DP_PIPELINE": lambda: bool(
+        int(os.getenv("VLLM_DSV41_CHUNKED_AR_DP_PIPELINE", "0"))
     ),
     # Log, once per reason and shape, why the b12x PCIe oneshot all-reduce
     # passed an all-reduce on to the next backend (NCCL), and the current

@@ -15,6 +15,10 @@ from vllm.model_executor.layers.fused_moe.activation import (
     MoEActivation,
     apply_moe_activation,
 )
+from vllm.model_executor.layers.fused_moe.chunk_pipeline import (
+    MoEChunkPipeline,
+    get_moe_chunk_pipeline,
+)
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
     FusedMoEParallelConfig,
@@ -1678,6 +1682,54 @@ class FusedMoEKernelModularImpl:
 
         return output
 
+    def _apply_chunks(
+        self,
+        pipeline: MoEChunkPipeline,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        apply_router_weight_in_prepare: bool,
+        **experts_kwargs: Any,
+    ) -> None:
+        """`apply` into `output`, on `pipeline`'s chunks of the rows."""
+
+        def prepare(start: int, stop: int):
+            return self._prepare(
+                hidden_states[start:stop],
+                topk_weights[start:stop],
+                topk_ids[start:stop],
+                experts_kwargs["global_num_experts"],
+                experts_kwargs["expert_map"],
+                apply_router_weight_in_prepare,
+            )
+
+        def execute(start: int, stop: int, prepared) -> torch.Tensor:
+            a1q, a1q_scale, expert_tokens_meta, ids, weights = prepared
+            hidden = hidden_states[start:stop]
+            fused_out = self._fused_experts(
+                in_dtype=hidden.dtype,
+                a1q=a1q,
+                a1q_scale=a1q_scale,
+                topk_weights=weights,
+                topk_ids=ids,
+                expert_tokens_meta=expert_tokens_meta,
+                **experts_kwargs,
+            )
+            assert isinstance(fused_out, torch.Tensor)
+            return self._finalize(
+                output[start:stop],
+                fused_out,
+                hidden,
+                weights,
+                ids,
+                experts_kwargs["apply_router_weight_on_input"],
+                shared_experts=None,
+                shared_experts_input=None,
+            )
+
+        pipeline.run(prepare, execute)
+
     def apply(
         self,
         hidden_states: torch.Tensor,
@@ -1738,6 +1790,24 @@ class FusedMoEKernelModularImpl:
             apply_router_weight_on_input
             and self.router_weight_application == RouterWeightApplication.PREPARE
         )
+        if (pipeline := get_moe_chunk_pipeline()) is not None:
+            self._apply_chunks(
+                pipeline,
+                output,
+                hidden_states,
+                topk_ids,
+                topk_weights,
+                apply_router_weight_in_prepare,
+                w1=w1,
+                w2=w2,
+                activation=activation,
+                global_num_experts=global_num_experts,
+                local_num_experts=local_num_experts,
+                expert_map=expert_map,
+                apply_router_weight_on_input=apply_router_weight_on_input,
+            )
+            return output
+
         a1q, a1q_scale, expert_tokens_meta, topk_ids, topk_weights = self._prepare(
             hidden_states,
             topk_weights,

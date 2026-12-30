@@ -120,12 +120,13 @@ class DPMetadata:
     @contextmanager
     def chunk_sizes(self, num_tokens_across_dp: list[int]):
         """Restrict the MoE's DP exchanges to a chunk of each rank's rows."""
-        full = self.num_tokens_across_dp_cpu
+        full, local = self.num_tokens_across_dp_cpu, self.local_sizes
         self.num_tokens_across_dp_cpu = full.new_tensor(num_tokens_across_dp)
+        self.local_sizes = list(num_tokens_across_dp)
         try:
             yield
         finally:
-            self.num_tokens_across_dp_cpu = full
+            self.num_tokens_across_dp_cpu, self.local_sizes = full, local
 
     def get_chunk_sizes_across_dp_rank(self) -> list[int] | None:
         assert self.local_sizes is not None

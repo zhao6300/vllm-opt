@@ -344,8 +344,14 @@ of them, as at DP 1. Then:
 - `wo_b` and the MoE output end in a TP all-reduce, so
   `VLLM_DSV41_CHUNKED_AR_TOKENS` applies to them. Every DP rank splits its own
   rows, from the size of the largest one; the log says `MoE outputs overlap
-  their TP all-reduce in chunks under DP` once it does. Engram outputs are not
-  chunked under DP > 1.
+  their TP all-reduce in chunks under DP` once it does. Engram outputs are
+  chunked too when the Engram tables are shared in `/dev/shm` (the default).
+- `VLLM_DSV41_CHUNKED_AR_DP_PIPELINE=1` (off by default) also overlaps the MoE's
+  DP dispatch and combine: every chunk's dispatch is issued first, and dispatches
+  and combines run on a side stream beside other chunks' experts. The log says
+  `under DP the MoE's dispatch and combine overlap other chunks' experts`. A step
+  in which some DP rank has too few rows to give every chunk its own stays
+  sequential. It needs `allgather_reducescatter` and no LoRA.
 - Decoder SWA bounded replay turns on: in eager prefill steps stage 1 runs
   layers 21-39 on each request's window only.
 - mHC, norms and the router gate run on every token on both TP ranks, and the PP
