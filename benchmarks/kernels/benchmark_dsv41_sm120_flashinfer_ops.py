@@ -1,8 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Offline microbenchmarks for the opt-in SM120 FlashInfer DSv4.1 ops.
+"""Offline microbenchmarks for DSv4.1 ops on SM120.
 
 Subcommands:
+  moe_bandwidth   read ceiling vs the MXFP4 expert kernel's read rate (1 GPU);
+                  see MOE_BANDWIDTH_GUIDE.md in
+                  examples/deployment/deepseek_v41_pp2_dp4_ep4_sm120
   mhc             TileLang vs b12x vs FlashInfer SM120 mega mHC (1 GPU)
   moe_ep          FlashInfer CUTLASS vs cake vs cake+nosync megakernel (EP ranks)
   moe_ep_cutedsl  FlashInfer CUTLASS vs SM120 CuTe-DSL megakernel (EP ranks)
@@ -16,11 +19,14 @@ Run with the GPU(s) free of serving workloads.
 from __future__ import annotations
 
 import argparse
+import itertools
 import os
 import socket
 import sys
 
 import torch
+
+from vllm.triton_utils import tl, triton
 
 
 def _parse_ints(text: str) -> list[int]:
@@ -688,6 +694,179 @@ def _bench_moe_local(args: argparse.Namespace) -> None:
 
 
 # ---------------------------------------------------------------------------
+# MoE read bandwidth
+# ---------------------------------------------------------------------------
+
+
+@triton.jit
+def _read_kernel(src_ptr, dst_ptr, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * BLOCK + tl.arange(0, BLOCK)
+    tl.store(dst_ptr + pid, tl.sum(tl.load(src_ptr + offsets)))
+
+
+def _bench_read(args: argparse.Namespace, device: torch.device) -> float:
+    """Best GB/s over block sizes of a kernel that only reads a large buffer."""
+    elements = int(args.read_gib * 2**30) // 4 // 8192 * 8192
+    src = torch.ones(elements, dtype=torch.int32, device=device)
+    print(f"\n| read {src.nbytes / 2**30:.1f} GiB | block | GB/s |")
+    print("| --- | ---: | ---: |")
+    best = 0.0
+    for block in (1024, 4096, 8192):
+        dst = torch.empty(elements // block, dtype=torch.int32, device=device)
+        warps = 8 if block > 4096 else 4
+
+        def run(block=block, dst=dst, warps=warps):
+            grid = (elements // block,)
+            _read_kernel[grid](src, dst, BLOCK=block, num_warps=warps)
+
+        rate = src.nbytes / _time_graph(run, iters=4, repeats=args.repeats) / 1e6
+        best = max(best, rate)
+        print(f"| triton read | {block} | {rate:.0f} |")
+    copy = torch.empty_like(src)
+    ms = _time_graph(lambda: copy.copy_(src), iters=4, repeats=args.repeats)
+    print(f"| copy, read + write bytes | - | {2 * src.nbytes / ms / 1e6:.0f} |")
+    return best
+
+
+class _Mxfp4Layer(torch.nn.Module):
+    """The `RoutedExperts` attributes that `Mxfp4MoEMethod` reads."""
+
+    def __init__(self, num_experts: int) -> None:
+        super().__init__()
+        from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+
+        self.activation = MoEActivation.SILU
+        self.global_num_experts = num_experts
+        self.apply_router_weight_on_input = False
+        self.expert_map = None
+        self.swiglu_limit = None
+
+    def _expert_routing_tables(self) -> None:
+        return None
+
+
+def _uniform_routing(
+    active: int, rows_per_expert: int, top_k: int, first_expert: int, device
+) -> torch.Tensor:
+    """Top-k ids giving each of the `active` experts from `first_expert` exactly
+    `rows_per_expert` rows."""
+    rows = active * rows_per_expert // top_k
+    ids = torch.arange(rows * top_k, device=device).remainder(active) + first_expert
+    return ids.to(torch.int32).view(rows, top_k)
+
+
+def _bench_experts(
+    args: argparse.Namespace, device: torch.device, read_gbps: float | None
+) -> None:
+    """Time the MXFP4 expert kernel that serving would select."""
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+    from vllm.model_executor.layers.quantization.mxfp4 import Mxfp4MoEMethod
+
+    top_k = args.top_k
+    actives = _parse_ints(args.active_experts)
+    rows_list = _parse_ints(args.rows_per_expert)
+    for active in actives:
+        if not top_k <= active <= args.experts or args.experts % active:
+            sys.exit(f"--active-experts {active} must divide --experts, >= --top-k")
+        if any(active * rows % top_k for rows in rows_list):
+            sys.exit(f"{active} active experts x rows/expert must divide by --top-k")
+    moe_config = FusedMoEConfig(
+        num_experts=args.experts,
+        experts_per_token=top_k,
+        hidden_dim=args.hidden,
+        intermediate_size=args.intermediate,
+        num_local_experts=args.experts,
+        num_logical_experts=args.experts,
+        activation=MoEActivation.SILU,
+        device=device,
+        routing_method=RoutingMethodType.DeepseekV4,
+        moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+        in_dtype=torch.bfloat16,
+        router_logits_dtype=torch.float32,
+        moe_backend=args.moe_backend,
+        max_num_tokens=max(actives) * max(rows_list) // top_k,
+    )
+    method = Mxfp4MoEMethod(moe_config)
+    layer = _Mxfp4Layer(args.experts)
+    with torch.device(device):
+        method.create_weights(
+            layer,
+            args.experts,
+            args.hidden,
+            args.intermediate,
+            torch.bfloat16,
+            weight_loader=lambda *_: None,
+        )
+    w13, w2, _, _ = _make_mxfp4_weights(
+        args.experts, args.hidden, args.intermediate, device
+    )
+    layer.w13_weight.data.copy_(w13)
+    layer.w2_weight.data.copy_(w2)
+    del w13, w2
+    # E8M0 2**-6 keeps the outputs of random FP4 codes finite in BF16.
+    layer.w13_weight_scale.data.fill_(121)
+    layer.w2_weight_scale.data.fill_(121)
+    expert_bytes = sum(p.nbytes for p in layer.parameters()) // args.experts
+    method.process_weights_after_loading(layer)
+    print(
+        f"\nbackend {method.mxfp4_backend.value}, {args.experts} experts resident, "
+        f"{expert_bytes / 1e6:.1f} MB of weights and scales each\n"
+        "| active experts | rows/expert | rows | ms | weight GB/s | % of read "
+        "| ms vs first |\n| ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    )
+    for active in actives:
+        first_ms = None
+        for rows_per_expert in rows_list:
+            rows = active * rows_per_expert // top_k
+            x = torch.randn(rows, args.hidden, device=device).bfloat16()
+            topk_weights = torch.randn(rows, top_k, device=device).softmax(dim=-1)
+            # Disjoint expert sets in turn, so their weights are not in L2.
+            ids = [
+                _uniform_routing(active, rows_per_expert, top_k, first, device).to(
+                    method.topk_indices_dtype or torch.int32
+                )
+                for first in range(0, args.experts, active)
+            ]
+
+            def run(x=x, weights=topk_weights, calls=itertools.cycle(ids)):  # noqa: B008
+                return method.apply(layer, x, weights, next(calls), None, None)
+
+            out = run()
+            if not (torch.isfinite(out).all() and out.any()):
+                raise RuntimeError("the experts returned zeros or non-finite values")
+            ms = _time_graph(run, iters=args.iters, repeats=args.repeats)
+            first_ms = first_ms or ms
+            rate = active * expert_bytes / ms / 1e6
+            share = f"{100 * rate / read_gbps:.0f}%" if read_gbps else "-"
+            print(
+                f"| {active} | {rows_per_expert} | {rows} | {ms:.3f} | {rate:.0f} "
+                f"| {share} | {ms / first_ms:.2f}x |"
+            )
+
+
+def _bench_moe_bandwidth(args: argparse.Namespace) -> None:
+    from vllm.config import KernelConfig, VllmConfig, set_current_vllm_config
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    print(f"# {torch.cuda.get_device_name(device)}")
+    kernel_config = KernelConfig(moe_backend=args.moe_backend)
+    with set_current_vllm_config(VllmConfig(kernel_config=kernel_config)):
+        init_workspace_manager(device)
+        read_gbps = args.read_gbps
+        if args.only != "experts":
+            read_gbps = _bench_read(args, device)
+        if args.only != "read":
+            _bench_experts(args, device, read_gbps)
+
+
+# ---------------------------------------------------------------------------
 # PCIe SP collectives
 # ---------------------------------------------------------------------------
 
@@ -844,6 +1023,23 @@ def _bench_pcie_sp(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    bandwidth = sub.add_parser("moe_bandwidth")
+    bandwidth.add_argument("--only", choices=("all", "read", "experts"), default="all")
+    bandwidth.add_argument("--read-gib", type=float, default=2.0)
+    bandwidth.add_argument(
+        "--read-gbps", type=float, help="read rate to compare with under --only experts"
+    )
+    bandwidth.add_argument("--moe-backend", default="auto")
+    bandwidth.add_argument("--experts", type=int, default=96, help="resident experts")
+    bandwidth.add_argument("--active-experts", default="6,48")
+    bandwidth.add_argument("--rows-per-expert", default="1,4,16,64")
+    bandwidth.add_argument("--hidden", type=int, default=5120)
+    bandwidth.add_argument("--intermediate", type=int, default=2304)
+    bandwidth.add_argument("--top-k", type=int, default=6)
+    bandwidth.add_argument("--iters", type=int, default=16, help="calls per graph")
+    bandwidth.add_argument("--repeats", type=int, default=5)
+    bandwidth.set_defaults(func=_bench_moe_bandwidth)
 
     mhc = sub.add_parser("mhc")
     mhc.add_argument("--hidden", type=int, default=5120)

@@ -133,7 +133,7 @@ token relay（Broadcast）、indexer、attention、MoE、mHC、GEMM、other，�
 | EP all2all | packed dispatch；查 DP 填充（每个填充行都要通信） |
 | PP P2P / token relay | send buffer、microbatch 数 |
 | attention / indexer | 长上下文 prefill 的代价；确认 indexer 快路径和 CAKE 生效、chunk 没被切得过小 |
-| MoE / GEMM | 有用的计算，占比越高越好；单 kernel 效率用 ncu 看 |
+| MoE / GEMM | 有用的计算，占比越高越好；单 kernel 效率用 ncu 看。专家 kernel 是否吃满显存带宽见 [MOE_BANDWIDTH_GUIDE.md](MOE_BANDWIDTH_GUIDE.md) |
 
 注意：
 - A、B 两种负载分开录，占比差别很大。
