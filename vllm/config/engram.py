@@ -78,13 +78,13 @@ class EngramConfig:
     DP replicas are not co-located on one node or the host cannot hold them."""
 
     host_share_dir: str | None = None
-    """Directory, on a tmpfs such as /dev/shm, where independent Qwen4Exp
-    engines on one node share their CPU-offloaded PLE tables: one file per
-    table, keyed by the checkpoint and the table's rows. The first engine fills
-    it and later ones map it, with no collective between them. Files persist
-    until deleted, so a restart maps them again. Requires CUDA and cpu_offload;
-    replaces dp_shared_memory. Weights must not change for a key: pin
-    --revision for a Hub model, or empty the directory when they change."""
+    """Directory, on a tmpfs such as /dev/shm, where independent Qwen4Exp or
+    DeepSeek-V4.1 engines on one node share their CPU-offloaded n-gram tables:
+    one file per table, keyed by the checkpoint and the table's rows. The first
+    engine fills it and later ones map it, with no collective between them.
+    Files persist until deleted, so a restart maps them again. Requires CUDA and
+    cpu_offload; replaces dp_shared_memory. Weights must not change for a key:
+    pin --revision for a Hub model, or empty the directory when they change."""
 
     use_thp: bool = False
     """Back private CPU-offloaded tables with transparent huge pages (best
@@ -205,8 +205,13 @@ class EngramConfig:
         if self.host_share_dir is not None:
             from vllm.platforms import current_platform
 
-            if field != "ple_layer_ids" or not current_platform.is_cuda():
-                raise ValueError("host_share_dir requires a Qwen4Exp model on CUDA")
+            shares = field == "ple_layer_ids" or (
+                model_config.architecture == "DeepseekV41ForCausalLM"
+            )
+            if not (shares and current_platform.is_cuda()):
+                raise ValueError(
+                    "host_share_dir requires a Qwen4Exp or DeepSeek-V4.1 model on CUDA"
+                )
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"
@@ -292,13 +297,11 @@ class EngramConfig:
 
     def verify_load_config(self, load_config: "LoadConfig") -> None:
         """Shared tables require a loader that invokes parameter weight callbacks."""
-        if self.dp_shared_memory and load_config.load_format not in (
-            "auto",
-            "safetensors",
-            "pt",
-        ):
+        shared = self.dp_shared_memory or self.host_share_dir is not None
+        if shared and load_config.load_format not in ("auto", "safetensors", "pt"):
+            option = "dp_shared_memory" if self.dp_shared_memory else "host_share_dir"
             raise ValueError(
-                "dp_shared_memory requires load_format 'auto', "
+                f"{option} requires load_format 'auto', "
                 f"'safetensors' or 'pt'; got {load_config.load_format!r}."
             )
 

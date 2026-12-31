@@ -10,10 +10,12 @@ crashes releases the lock with its process, and the next writer removes its
 temporary files.
 """
 
+import ctypes
 import fcntl
 import glob
 import mmap
 import os
+import platform
 import weakref
 from typing import BinaryIO
 
@@ -30,6 +32,31 @@ from vllm.utils.host_memory import (
 )
 
 logger = init_logger(__name__)
+
+
+def allow_any_numa_node(address: int, num_bytes: int) -> None:
+    """Let a mapping's pages spill to any NUMA node despite --numa-bind.
+
+    mbind(MPOL_LOCAL) overrides the task's membind for this range: pages still
+    go to the faulting CPU's node first, then to any other node.
+    """
+    sys_mbind = {"aarch64": 235, "x86_64": 237}.get(platform.machine())
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    if sys_mbind is None or libc.syscall(
+        ctypes.c_long(sys_mbind),
+        ctypes.c_void_p(address),
+        ctypes.c_ulong(num_bytes),
+        ctypes.c_int(4),  # MPOL_LOCAL
+        None,
+        ctypes.c_ulong(0),
+        ctypes.c_uint(0),
+    ):
+        logger.warning_once(
+            "Engram mbind(MPOL_LOCAL) failed; /dev/shm tables follow the "
+            "process memory policy: %s",
+            os.strerror(ctypes.get_errno()),
+        )
 
 
 def checkpoint_fingerprint(model: str) -> list[tuple[str, int, int]]:
@@ -95,7 +122,7 @@ def _unregister(mapping: mmap.mmap, pointer: int) -> None:
     # Holds the mapping until CUDA has released the registration.
     if (err := unregister_host_range(pointer)) != 0:
         logger.warning(
-            "cudaHostUnregister of a shared PLE table failed: %s",
+            "cudaHostUnregister of a shared n-gram table failed: %s",
             host_error_text(err),
         )
 
@@ -105,7 +132,8 @@ class SharedHostTable:
 
     Must be created while the engine holds the directory's `HostShareLock`.
     `published` tells whether another engine already filled it. Otherwise this
-    engine fills `tensor` and calls `publish` once it is loaded.
+    engine fills `tensor` and calls `publish` once it is loaded. Other ranks of
+    the engine holding the same rows `attach` to `file_path` instead.
     """
 
     def __init__(self, directory: str, key: str, num_bytes: int) -> None:
@@ -124,20 +152,32 @@ class SharedHostTable:
                 self._check_capacity(directory, num_bytes)
                 path = self._temp_path = f"{self.path}.{os.getpid()}.tmp"
                 mode = "w+b"
-            with open(path, mode) as file:
-                if not self.published:
-                    file.truncate(num_bytes)
-                mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
-            self.tensor = self._register(mapping, num_bytes)
+            self.file_path = path
+            self.tensor = self._map(path, mode, num_bytes, truncate=not self.published)
         except BaseException:
             self._remove_temp()
             raise
         logger.info(
-            "%s shared PLE table %s (%.2f GiB)",
+            "%s shared n-gram table %s (%.2f GiB)",
             "Mapped" if self.published else "Filling",
             self.path,
             num_bytes / 2**30,
         )
+
+    @classmethod
+    def attach(cls, path: str, num_bytes: int) -> torch.Tensor:
+        """Map the `file_path` of a table another rank of this engine holds."""
+        return cls._map(path, "r+b", num_bytes)
+
+    @classmethod
+    def _map(
+        cls, path: str, mode: str, num_bytes: int, *, truncate: bool = False
+    ) -> torch.Tensor:
+        with open(path, mode) as file:
+            if truncate:
+                file.truncate(num_bytes)
+            mapping = mmap.mmap(file.fileno(), num_bytes, flags=mmap.MAP_SHARED)
+        return cls._register(mapping, num_bytes)
 
     @staticmethod
     def _check_capacity(directory: str, num_bytes: int) -> None:
@@ -160,6 +200,8 @@ class SharedHostTable:
     def _register(mapping: mmap.mmap, num_bytes: int) -> torch.Tensor:
         owner = np.frombuffer(mapping, dtype=np.uint8)
         pointer = owner.ctypes.data
+        # Registration faults the pages in: set their placement first.
+        allow_any_numa_node(pointer, num_bytes)
         if (err := register_host_range(pointer, num_bytes)) != 0:
             raise RuntimeError(f"cudaHostRegister failed: {host_error_text(err)}")
         # Tensor views retain owner; its finalizer retains mapping until
@@ -169,7 +211,7 @@ class SharedHostTable:
         tensor = torch.from_numpy(owner)
         # The UVA view would otherwise silently use a private pinned copy.
         if not tensor.is_pinned():
-            raise RuntimeError("cudaHostRegister did not pin the shared PLE table")
+            raise RuntimeError("cudaHostRegister did not pin the shared n-gram table")
         return tensor
 
     def publish(self) -> None:

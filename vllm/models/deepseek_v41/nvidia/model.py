@@ -18,8 +18,10 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_world_size,
     get_tp_group,
+    get_world_group,
     tensor_model_parallel_all_reduce,
 )
+from vllm.distributed.host_table_share import HostShareLock
 from vllm.distributed.utils import get_pp_indices
 from vllm.forward_context import (
     get_forward_context,
@@ -1222,6 +1224,20 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         # ranks to belong to one NVLink domain. Collective: run before layers.
         self.run_gemm_rs = maybe_init_gemm_rs(vllm_config, self.use_sequence_parallel)
 
+        # Engines sharing host_share_dir build and load their Engram tables one
+        # at a time. Every rank takes part, with or without Engram layers.
+        self._host_share_lock: HostShareLock | None = None
+        if (
+            self.engram_layout is not None
+            and engram_config is not None
+            and engram_config.host_share_dir is not None
+            and torch.get_default_device().type != "meta"
+        ):
+            self._host_share_lock = HostShareLock.get(
+                engram_config.host_share_dir, get_world_group()
+            )
+            self._host_share_lock.enter()
+
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: DeepseekV4DecoderLayer(
@@ -2160,6 +2176,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             num_redundant_experts=first_layer.ffn.n_redundant_experts,
         )
 
+    def release_host_share_lock(self) -> None:
+        """Let other engines map the Engram tables, all published by now."""
+        if self._host_share_lock is not None:
+            self._host_share_lock.leave()
+            self._host_share_lock = None
+
     def finalize_mhc_broadcast_weights(self) -> None:
         if not get_pp_group().is_first_rank or self.start_layer >= self.end_layer:
             return
@@ -2439,6 +2461,7 @@ class DeepseekV41LLMForCausalLM(
         return loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
 
     def process_weights_after_loading(self) -> None:
+        self.model.release_host_share_lock()
         self.model.finalize_mhc_broadcast_weights()
         config = self.model.vllm_config
         if config.engram_config and config.engram_config.use_thp:

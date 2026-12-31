@@ -3006,19 +3006,27 @@ def test_engram_peer_group_store_path_does_not_change_compile_hash():
     assert factors(4, "/job1/peers") != factors(8, "/job1/peers")
 
 
+_DP_SHARED = {"dp_shared_memory": True}
+_HOST_SHARED = {"host_share_dir": "/dev/shm/engram"}
+
+
 @pytest.mark.parametrize(
-    "dp_size,load_format,multithread,error",
+    "dp_size,load_format,multithread,options,error",
     [
-        (1, "auto", False, "requires data_parallel_size > 1"),
-        (2, "auto", False, None),
-        (2, "safetensors", True, None),
+        (1, "auto", False, _DP_SHARED, "requires data_parallel_size > 1"),
+        (2, "auto", False, _DP_SHARED, None),
+        (2, "safetensors", True, _DP_SHARED, None),
+        (1, "auto", False, _HOST_SHARED, None),
+        (2, "auto", False, _HOST_SHARED, None),
+        (1, "dummy", False, _HOST_SHARED, "host_share_dir requires load_format"),
     ],
 )
-def test_engram_dp_shared_memory_config_validation(
-    monkeypatch, dp_size, load_format, multithread, error
+def test_engram_shared_memory_config_validation(
+    monkeypatch, dp_size, load_format, multithread, options, error
 ):
     """Reject invalid shared configs before distributed init; allow threaded loads."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     config = cast(
         VllmConfig,
         SimpleNamespace(
@@ -3027,7 +3035,7 @@ def test_engram_dp_shared_memory_config_validation(
                 hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
             ),
             speculative_config=None,
-            engram_config=EngramConfig(cpu_offload=True, dp_shared_memory=True),
+            engram_config=EngramConfig(cpu_offload=True, **options),
             parallel_config=ParallelConfig(data_parallel_size=dp_size),
             load_config=LoadConfig(
                 load_format=load_format,

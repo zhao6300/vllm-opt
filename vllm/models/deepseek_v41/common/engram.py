@@ -18,10 +18,11 @@ streams tokens chunk-by-chunk:
 """
 
 import ctypes
+import hashlib
+import json
 import math
 import mmap
 import os
-import platform
 import sys
 import tempfile
 import weakref
@@ -46,6 +47,11 @@ from vllm.distributed import (
 from vllm.distributed.device_communicators.shm_broadcast import (
     SHM_PATH,
     check_shm_free_space,
+)
+from vllm.distributed.host_table_share import (
+    SharedHostTable,
+    allow_any_numa_node,
+    checkpoint_fingerprint,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -783,29 +789,20 @@ def _shm_shortfall(num_bytes: int) -> str | None:
     return None
 
 
-def _allow_any_numa_node(address: int, num_bytes: int) -> None:
-    """Let a mapping's pages spill to any NUMA node despite --numa-bind.
+def _engram_table_layout(
+    num_rows: int, dim: int, block_size: int, packed_fp4: bool
+) -> tuple[int, Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]]:
+    """One table's size in bytes, and its split into weight and scale views."""
+    row_bytes = dim // 2 if packed_fp4 else dim
+    weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn
+    weight_bytes = num_rows * row_bytes
+    scale_dim = dim // block_size
 
-    mbind(MPOL_LOCAL) overrides the task's membind for this range: pages still
-    go to the faulting CPU's node first, then to any other node.
-    """
-    sys_mbind = {"aarch64": 235, "x86_64": 237}.get(platform.machine())
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    if sys_mbind is None or libc.syscall(
-        ctypes.c_long(sys_mbind),
-        ctypes.c_void_p(address),
-        ctypes.c_ulong(num_bytes),
-        ctypes.c_int(4),  # MPOL_LOCAL
-        None,
-        ctypes.c_ulong(0),
-        ctypes.c_uint(0),
-    ):
-        logger.warning_once(
-            "Engram mbind(MPOL_LOCAL) failed; /dev/shm tables follow the "
-            "process memory policy: %s",
-            os.strerror(ctypes.get_errno()),
-        )
+    def split_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = table[:weight_bytes].view(weight_dtype).view(-1, row_bytes)
+        return weight, table[weight_bytes:].view(-1, scale_dim)
+
+    return weight_bytes + num_rows * scale_dim, split_table
 
 
 class DPSharedEngramStorage:
@@ -822,14 +819,9 @@ class DPSharedEngramStorage:
         packed_fp4: bool = False,
     ) -> None:
         self.group = group
-        row_bytes = dim // 2 if packed_fp4 else dim
-        weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn
-        weight_bytes = num_rows * row_bytes
-        num_bytes = weight_bytes + num_rows * (dim // block_size)
-
-        def split_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            weight = table[:weight_bytes].view(weight_dtype).view(-1, row_bytes)
-            return weight, table[weight_bytes:].view(-1, dim // block_size)
+        num_bytes, split_table = _engram_table_layout(
+            num_rows, dim, block_size, packed_fp4
+        )
 
         views = None
         if current_platform.is_cuda():
@@ -845,6 +837,16 @@ class DPSharedEngramStorage:
         host, gpu = views or self.share_shm_table(num_bytes, group)
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
+
+    @property
+    def description(self) -> str:
+        how = "/dev/shm"
+        if self.huge_pages:
+            how = "HIP VMM" if current_platform.is_rocm() else "cuMem"
+        return f"shared across DP replicas via {how}"
+
+    def publish(self) -> None:
+        """Nothing to publish: only this engine's replicas map the table."""
 
     @staticmethod
     def share_shm_file(
@@ -896,7 +898,7 @@ class DPSharedEngramStorage:
             try:
                 owner = np.frombuffer(mapping, dtype=np.uint8)
                 pointer = owner.ctypes.data
-                _allow_any_numa_node(pointer, num_bytes)
+                allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
                 if (err := register_host_range(pointer, num_bytes)) != 0:
                     raise RuntimeError(
@@ -963,6 +965,104 @@ class DPSharedEngramStorage:
         ):
             raise RuntimeError("Shared Engram parameter storage must not be replaced")
         return self._views
+
+
+class HostSharedEngramStorage(DPSharedEngramStorage):
+    """Engram tables in a file of `EngramConfig.host_share_dir`, which other
+    engines on the node map too.
+
+    Rank 0 of `group` (this rank without one) creates or maps the file and alone
+    loads it; the group's other ranks map the same file. The engine holds the
+    directory's `HostShareLock` while it builds and loads its tables.
+    """
+
+    huge_pages = False
+
+    def __init__(
+        self,
+        directory: str,
+        key: str,
+        num_rows: int,
+        dim: int,
+        block_size: int,
+        group: GroupCoordinator | None,
+        packed_fp4: bool = False,
+    ) -> None:
+        self._group = group
+        self.directory = directory
+        self._leader = group is None or group.rank_in_group == 0
+        self._published = False
+        self._table: SharedHostTable | None = None
+        num_bytes, split_table = _engram_table_layout(
+            num_rows, dim, block_size, packed_fp4
+        )
+        result: tuple[str | None, bool, str | None] = (None, False, None)
+        if self._leader:
+            try:
+                self._table = SharedHostTable(directory, key, num_bytes)
+                result = (self._table.file_path, self._table.published, None)
+            except Exception as exc:
+                result = (None, False, describe_error(exc))
+        if group is not None:
+            result = group.broadcast_object(result)
+        path, self._filled, error = result
+        host = None
+        if error is None:
+            try:
+                if self._table is not None:
+                    host = self._table.tensor
+                else:
+                    assert path is not None
+                    host = SharedHostTable.attach(path, num_bytes)
+            except Exception as exc:
+                error = describe_error(exc)
+        if group is not None:
+            error = gather_errors(group, error)
+        # No private fallback: a copy per DP replica would not fit in host memory.
+        if error or host is None:
+            raise RuntimeError(f"Engram host_share_dir {directory} failed: {error}")
+        self.weight, self.weight_scale_inv = split_table(host)
+        self._views = split_table(
+            current_platform.get_accelerator_view_from_cpu_tensor(host)
+        )
+
+    @property
+    def description(self) -> str:
+        return f"shared across engines through {self.directory}"
+
+    def load_weight(
+        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        if self._published:
+            # Other engines map the table, so it must not change.
+            raise RuntimeError("Engram host_share_dir does not support weight reload")
+        if self._leader and not self._filled:
+            _engram_head_shard_weight_loader(param, loaded_weight)
+        if self._group is not None:
+            torch.distributed.barrier(group=self._group.cpu_group)
+
+    def publish(self) -> None:
+        if self._table is not None:
+            self._table.publish()
+        self._published = True
+
+
+def _host_share_key(
+    table: str, rows: tuple[int, int], dim: int, block_size: int, packed_fp4: bool
+) -> str:
+    """Names one head shard of one Engram table of this checkpoint."""
+    model_config = get_current_vllm_config().model_config
+    model = model_config.model_weights or model_config.model
+    identity = {
+        "model": model,
+        "revision": model_config.revision,
+        "files": checkpoint_fingerprint(model),
+        "table": table,
+        "rows": rows,
+        "format": [dim, block_size, packed_fp4],
+    }
+    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return f"vllm_dsv41_engram_{digest[:32]}"
 
 
 def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
@@ -1069,6 +1169,8 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        host_share_dir: str | None = None,
+        table_name: str = "",
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1079,8 +1181,24 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        self.host_share_dir = host_share_dir
+        self.table_name = table_name
         self.dp_size = get_engram_dp_size()
-        if dp_shared_memory:
+        if host_share_dir is not None:
+            if not cpu_offload:
+                raise ValueError("host_share_dir requires cpu_offload=True")
+            parallel = get_current_vllm_config().parallel_config
+            if (
+                self.dp_size != parallel.data_parallel_size
+                or parallel.prefill_context_parallel_size > 1
+            ):
+                raise ValueError(
+                    "host_share_dir needs one writer per Engram TP shard: every DP "
+                    "replica on one node and no prefill context parallelism."
+                )
+            # Every replica maps the whole TP shard.
+            self.dp_size = 1
+        elif dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
             if self.dp_size <= 1:
@@ -1175,12 +1293,7 @@ class ParallelEngramEmbedding(nn.Module):
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
-                else "shared across DP replicas via "
-                + (
-                    ("HIP VMM" if current_platform.is_rocm() else "cuMem")
-                    if self._shared_memory.huge_pages
-                    else "/dev/shm"
-                ),
+                else self._shared_memory.description,
             )
 
     def _get_shard_info(self) -> tuple[int, int]:
@@ -1223,6 +1336,25 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
             )
+        if self.host_share_dir is not None:
+            host_storage = HostSharedEngramStorage(
+                self.host_share_dir,
+                _host_share_key(
+                    self.table_name,
+                    (self.vocab_start_idx, self.vocab_end_idx),
+                    self.dim,
+                    self.block_size,
+                    self.packed_fp4,
+                ),
+                self.part_num_embeddings,
+                self.dim,
+                self.block_size,
+                get_engram_dp_group(),
+                self.packed_fp4,
+            )
+            self._shared_memory = host_storage
+            self._weight_loader = host_storage.load_weight
+            return host_storage.weight, host_storage.weight_scale_inv
         if self.dp_shared_memory:
             group = get_engram_dp_group()
             assert group is not None
@@ -1266,8 +1398,10 @@ class ParallelEngramEmbedding(nn.Module):
         )
 
     def process_weights_after_loading(self) -> None:
-        """Peers read this table's rows directly, so serve only once every GPU
-        of the group has finished loading its own."""
+        """Publish a shared table, now loaded. Peers read a peer table's rows
+        directly, so serve only once every GPU of the group has loaded its own."""
+        if self._shared_memory is not None:
+            self._shared_memory.publish()
         if not self.peer_rows:
             return
         if self._symm_handle is None:
@@ -1854,6 +1988,8 @@ class Engram(nn.Module):
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
+            host_share_dir=engram_config.host_share_dir,
+            table_name=f"layer{layer_hash_index}",
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:

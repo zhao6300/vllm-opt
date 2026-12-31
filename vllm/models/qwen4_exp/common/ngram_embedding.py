@@ -30,6 +30,11 @@ from vllm.distributed import (
     get_world_group,
 )
 from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
+from vllm.distributed.host_table_share import (
+    HostShareLock,
+    SharedHostTable,
+    checkpoint_fingerprint,
+)
 from vllm.forward_context import DPMetadata, get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import (
@@ -67,11 +72,6 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.platform_utils import is_uva_available
 
-from .host_table_share import (
-    HostShareLock,
-    SharedHostTable,
-    checkpoint_fingerprint,
-)
 from .ple import PLEVocabParallelEmbedding
 
 logger = init_logger(__name__)

@@ -37,9 +37,11 @@ from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed import cleanup_dist_env_and_memory, parallel_state
 from vllm.distributed.engram_pool import EngramPool, rdma, verbs
 from vllm.distributed.engram_pool.group import PeerGroup
+from vllm.distributed.host_table_share import HostShareLock
 from vllm.distributed.parallel_state import (
     get_engram_dp_group,
     get_engram_dp_size,
+    get_world_group,
     init_distributed_environment,
     initialize_model_parallel,
 )
@@ -251,6 +253,8 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             _check_cumem_host_table(failure, packed_fp4)
         for shm_fits in (True, False):
             _check_ple_shared_table(shm_fits)
+        if current_platform.is_cuda():
+            _check_host_shared_table()
         if tp_size == 1:
             _check_pool_tables(store_dir)
 
@@ -699,6 +703,35 @@ def _check_ple_shared_table(shm_fits):
     assert embedding.weight.is_pinned()
     assert torch.all(embedding.weight == expected)
     group.barrier()
+
+
+def _check_host_shared_table():
+    """Two engines in turn map one host_share_dir file per TP shard: the first
+    one's EDP leader loads it, and the second one copies nothing into it."""
+    group = get_engram_dp_group()
+    assert group is not None
+    key = f"table_tp{engram_ops.get_tensor_model_parallel_rank()}"
+    with TemporaryDirectory(dir="/dev/shm") as own_directory:
+        directory = get_world_group().broadcast_object(own_directory)
+        lock = HostShareLock.get(directory, get_world_group())
+        for engine in range(2):
+            lock.enter()
+            storage = engram_ops.HostSharedEngramStorage(
+                directory, key, 8, DIM, BLOCK, group, packed_fp4=True
+            )
+            weight = torch.nn.Parameter(storage.weight, requires_grad=False)
+            weight.engram_vocab_start = 0
+            # Every rank of each engine offers different rows.
+            offered = 10 * engine + group.rank_in_group + 1
+            storage.load_weight(weight, torch.full_like(weight, offered))
+            storage.publish()
+            lock.leave()
+            assert torch.all(weight == 1)
+            views = storage.get_views(weight, storage.weight_scale_inv)
+            assert torch.all(views[0] == 1)
+            with pytest.raises(RuntimeError, match="weight reload"):
+                storage.load_weight(weight, torch.zeros_like(weight))
+        get_world_group().barrier()
 
 
 def _check_cumem_host_table(failure, packed_fp4):

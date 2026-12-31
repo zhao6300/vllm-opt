@@ -1797,6 +1797,8 @@ class VllmConfig:
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)
+        if self.engram_config.host_share_dir is not None:
+            self.engram_config.verify_load_config(self.load_config)
         if self.engram_config.peer_group_size and is_ple_engram_model(model_config):
             if self.parallel_config.use_ubatching:
                 raise ValueError(
