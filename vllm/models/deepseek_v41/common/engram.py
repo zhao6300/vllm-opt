@@ -18,8 +18,6 @@ streams tokens chunk-by-chunk:
 """
 
 import ctypes
-import hashlib
-import json
 import math
 import mmap
 import os
@@ -51,7 +49,8 @@ from vllm.distributed.device_communicators.shm_broadcast import (
 from vllm.distributed.host_table_share import (
     SharedHostTable,
     allow_any_numa_node,
-    checkpoint_fingerprint,
+    host_share_writer_group,
+    host_table_key,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -1051,18 +1050,13 @@ def _host_share_key(
     table: str, rows: tuple[int, int], dim: int, block_size: int, packed_fp4: bool
 ) -> str:
     """Names one head shard of one Engram table of this checkpoint."""
-    model_config = get_current_vllm_config().model_config
-    model = model_config.model_weights or model_config.model
-    identity = {
-        "model": model,
-        "revision": model_config.revision,
-        "files": checkpoint_fingerprint(model),
-        "table": table,
-        "rows": rows,
-        "format": [dim, block_size, packed_fp4],
-    }
-    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    return f"vllm_dsv41_engram_{digest[:32]}"
+    return host_table_key(
+        "vllm_dsv41_engram",
+        get_current_vllm_config().model_config,
+        table=table,
+        rows=rows,
+        format=[dim, block_size, packed_fp4],
+    )
 
 
 def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
@@ -1187,15 +1181,7 @@ class ParallelEngramEmbedding(nn.Module):
         if host_share_dir is not None:
             if not cpu_offload:
                 raise ValueError("host_share_dir requires cpu_offload=True")
-            parallel = get_current_vllm_config().parallel_config
-            if (
-                self.dp_size != parallel.data_parallel_size
-                or parallel.prefill_context_parallel_size > 1
-            ):
-                raise ValueError(
-                    "host_share_dir needs one writer per Engram TP shard: every DP "
-                    "replica on one node and no prefill context parallelism."
-                )
+            host_share_writer_group()
             # Every replica maps the whole TP shard.
             self.dp_size = 1
         elif dp_shared_memory:

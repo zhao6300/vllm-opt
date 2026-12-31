@@ -13,6 +13,8 @@ from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.config import VllmConfig
+from vllm.distributed import get_world_group
+from vllm.distributed.host_table_share import HostShareLock
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.utils import (
@@ -51,6 +53,19 @@ class HYV4FlashModelMixin(nn.Module):
             for layer_id in self.config.engram_layer_ids or ()
             if self.start_layer <= layer_id - 1 < self.end_layer
         ]
+        # Engines sharing host_share_dir load their Engram tables one at a time.
+        # Every rank takes part, with or without Engram layers.
+        self._host_share_lock: HostShareLock | None = None
+        if (
+            self.config.engram_layer_ids
+            and vllm_config.engram_config is not None
+            and vllm_config.engram_config.host_share_dir is not None
+            and torch.get_default_device().type != "meta"
+        ):
+            self._host_share_lock = HostShareLock.get(
+                vllm_config.engram_config.host_share_dir, get_world_group()
+            )
+            self._host_share_lock.enter()
         if self.local_engram_layer_ids:
             engram_config = vllm_config.engram_config
             if engram_config is None:
@@ -77,6 +92,12 @@ class HYV4FlashModelMixin(nn.Module):
             if self.config.engram_layer_ids is not None
             else 0
         )
+
+    def release_host_share_lock(self) -> None:
+        """Let other engines map the Engram tables, all published by now."""
+        if self._host_share_lock is not None:
+            self._host_share_lock.leave()
+            self._host_share_lock = None
 
     @eager_break_during_capture
     def prepare_engram_lookups(self, hashes: torch.Tensor, dtype: torch.dtype) -> None:
@@ -273,6 +294,10 @@ class HYV4FlashForCausalLMMixin(nn.Module):
         self._seen_weights: set[str] = set()
         self._loaded_weights: set[str] = set()
         self._load_config = vllm_config.load_config
+
+    def process_weights_after_loading(self) -> None:
+        # Submodule hooks ran first, so every Engram table is published.
+        self.model.release_host_share_lock()
 
     @staticmethod
     def get_model_state_cls():

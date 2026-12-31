@@ -61,6 +61,7 @@ from vllm.models.deepseek_v41.common.engram import (
     engram_head_shard_rank,
     gather_engram_hashes,
 )
+from vllm.models.hy_v4_flash.common.engram import FlashEmbedding, FlashTableShare
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
 from vllm.utils import host_memory
@@ -154,6 +155,15 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
             [0, 1, 2, 3],
         ),
         ("Qwen4ExpForConditionalGeneration", {}, 2, None, [0, 1]),
+        # HY4 Flash replicas keep private tables unless host_share_dir shares them.
+        ("HYV4FlashForCausalLM", {}, 2, None, [0, 1]),
+        (
+            "HYV4FlashVLForConditionalGeneration",
+            {"host_share_dir": "/dev/shm/engram"},
+            2,
+            [0, 2],
+            [0, 1],
+        ),
     ],
 )
 def test_engram_group_creation_honors_model_and_options(
@@ -255,6 +265,8 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             _check_ple_shared_table(shm_fits)
         if current_platform.is_cuda():
             _check_host_shared_table()
+            for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+                _check_flash_host_shared_table(vllm_config, dtype)
         if tp_size == 1:
             _check_pool_tables(store_dir)
 
@@ -731,6 +743,43 @@ def _check_host_shared_table():
             assert torch.all(views[0] == 1)
             with pytest.raises(RuntimeError, match="weight reload"):
                 storage.load_weight(weight, torch.zeros_like(weight))
+        get_world_group().barrier()
+
+
+def _check_flash_host_shared_table(vllm_config, dtype):
+    """Two HY4 Flash engines in turn: DP replicas keep one file per tensor, the
+    writer alone fills it, and the others may load the tensors in any order."""
+    group = get_engram_dp_group()
+    assert group is not None
+    rows = sum(HEAD_SIZES)
+    model_config = SimpleNamespace(model="org/flash", model_weights="", revision=None)
+    with TemporaryDirectory(dir="/dev/shm") as own_directory:
+        directory = get_world_group().broadcast_object(own_directory)
+        lock = HostShareLock.get(directory, get_world_group())
+        for engine in range(2):
+            lock.enter()
+            with set_current_vllm_config(vllm_config):
+                share = FlashTableShare(directory, model_config, 1)
+            embedding = FlashEmbedding(HEAD_SIZES, DIM, None, True, share)
+            # Every rank of each engine offers different rows.
+            offered = 10 * engine + group.rank_in_group + 1
+            weights = [("embedding.weight", torch.full((rows, DIM), offered * 1.0))]
+            weights[0] = (weights[0][0], weights[0][1].to(dtype))
+            if dtype == torch.float8_e4m3fn:
+                scales = torch.full((rows,), offered * 1.0, dtype=torch.bfloat16)
+                weights.append(("embedding.weight_scale_inv", scales))
+            if group.rank_in_group % 2:
+                weights.reverse()
+            embedding.load_weights(weights)
+            embedding.process_weights_after_loading()
+            lock.leave()
+            table, table_scales = embedding.tables()
+            assert table.shape == (embedding.vocab_end - embedding.vocab_start, DIM)
+            assert table.dtype == dtype
+            assert torch.all(table.float() == 1)
+            assert table_scales is None or torch.all(table_scales == 1)
+            with pytest.raises(RuntimeError, match="weight reload"):
+                embedding.load_weights(weights)
         get_world_group().barrier()
 
 

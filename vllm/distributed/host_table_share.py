@@ -13,16 +13,23 @@ temporary files.
 import ctypes
 import fcntl
 import glob
+import hashlib
+import json
 import mmap
 import os
 import platform
 import weakref
-from typing import BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import numpy as np
 import torch
 
-from vllm.distributed.parallel_state import GroupCoordinator
+from vllm.config import get_current_vllm_config
+from vllm.distributed.parallel_state import (
+    GroupCoordinator,
+    get_engram_dp_group,
+    get_engram_dp_size,
+)
 from vllm.logger import init_logger
 from vllm.utils.cpu_resource_utils import get_available_memory
 from vllm.utils.host_memory import (
@@ -30,6 +37,9 @@ from vllm.utils.host_memory import (
     register_host_range,
     unregister_host_range,
 )
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
 
 logger = init_logger(__name__)
 
@@ -70,6 +80,37 @@ def checkpoint_fingerprint(model: str) -> list[tuple[str, int, int]]:
         (os.path.basename(path), (stat := os.stat(path)).st_size, stat.st_mtime_ns)
         for path in sorted(glob.glob(os.path.join(model, "*.safetensors")))
     ]
+
+
+def host_table_key(prefix: str, model_config: "ModelConfig", **layout: Any) -> str:
+    """Names one table of this checkpoint; `layout` tells its tables apart."""
+    model = model_config.model_weights or model_config.model
+    identity = {
+        "model": model,
+        "revision": model_config.revision,
+        "files": checkpoint_fingerprint(model),
+        **layout,
+    }
+    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    return f"{prefix}_{digest[:32]}"
+
+
+def host_share_writer_group() -> GroupCoordinator | None:
+    """This engine's ranks that map the same rows, whose rank 0 writes them.
+
+    None without DP replicas. Raises unless the group holds every DP replica:
+    two writers of one key would remove each other's files.
+    """
+    parallel = get_current_vllm_config().parallel_config
+    if (
+        get_engram_dp_size() != parallel.data_parallel_size
+        or parallel.prefill_context_parallel_size > 1
+    ):
+        raise ValueError(
+            "host_share_dir needs one writer per Engram TP shard: every DP "
+            "replica on one node and no prefill context parallelism."
+        )
+    return get_engram_dp_group()
 
 
 class HostShareLock:

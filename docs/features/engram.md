@@ -23,6 +23,7 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
 | `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
+| `HYV4FlashForCausalLM` / `HYV4FlashVLForConditionalGeneration` | `engram_layer_ids` | HY4 Flash and HY4.1 Flash; no `dp_shared_memory`, share with `host_share_dir` |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
 startup. Engram runs on CUDA-alike platforms, and on XPU for the Qwen4Exp and
@@ -198,13 +199,13 @@ freed after the replicas exit, until reboot
 ([ROCm/rocm-systems#13573](https://github.com/ROCm/rocm-systems/issues/13573)).
 Any HIP VMM failure falls back to `/dev/shm` on every replica.
 
-## Sharing host tables across engines (Qwen4Exp, DeepSeek V4.1)
+## Sharing host tables across engines (Qwen4Exp, DeepSeek V4.1, HY4 Flash)
 
 `dp_shared_memory` shares tables only within one engine, whose DP replicas of
-an MoE model step in lockstep. To share Qwen4Exp PLE or DeepSeek V4.1 Engram
-tables between engines that run independently on one node, such as two
-instances behind a load balancer, give each of them the same `host_share_dir`
-on a tmpfs:
+an MoE model step in lockstep. To share Qwen4Exp PLE, DeepSeek V4.1 Engram or
+HY4 Flash Engram tables between engines that run independently on one node,
+such as two instances behind a load balancer, give each of them the same
+`host_share_dir` on a tmpfs:
 
 ```bash
 # Every engine of the node:
@@ -239,12 +240,14 @@ rank's shard, whatever their DP size).
   `--load-format` `auto`, `safetensors` or `pt`. It replaces
   `dp_shared_memory` and cannot be combined with `disk_offload`, `use_thp` or
   `peer_group_size`. Weight reload is unsupported.
-- A DeepSeek V4.1 engine with several DP replicas needs no other setting: one
-  replica loads each file and the others map it. Prefill context parallelism
-  is unsupported.
+- A DeepSeek V4.1 or HY4 Flash engine with several DP replicas needs no other
+  setting: one replica loads each file and the others map it, so HY4 Flash
+  replicas stop holding a private copy each. Prefill context parallelism is
+  unsupported.
 - If the directory cannot hold a table, or registering it fails, a Qwen4Exp
-  engine logs a warning and keeps a private table. A DeepSeek V4.1 engine
-  fails to start, since a private copy per DP replica may exhaust host memory.
+  engine logs a warning and keeps a private table. A DeepSeek V4.1 or HY4
+  Flash engine fails to start, since a private copy per DP replica may exhaust
+  host memory.
 
 ## Splitting tables across engines (DeepSeek V4.1)
 

@@ -3006,23 +3006,27 @@ def test_engram_peer_group_store_path_does_not_change_compile_hash():
     assert factors(4, "/job1/peers") != factors(8, "/job1/peers")
 
 
+_DSV41 = "DeepseekV41ForCausalLM"
+_HY4_FLASH = "HYV4FlashVLForConditionalGeneration"
 _DP_SHARED = {"dp_shared_memory": True}
 _HOST_SHARED = {"host_share_dir": "/dev/shm/engram"}
 
 
 @pytest.mark.parametrize(
-    "dp_size,load_format,multithread,options,error",
+    "architecture,dp_size,load_format,multithread,options,error",
     [
-        (1, "auto", False, _DP_SHARED, "requires data_parallel_size > 1"),
-        (2, "auto", False, _DP_SHARED, None),
-        (2, "safetensors", True, _DP_SHARED, None),
-        (1, "auto", False, _HOST_SHARED, None),
-        (2, "auto", False, _HOST_SHARED, None),
-        (1, "dummy", False, _HOST_SHARED, "host_share_dir requires load_format"),
+        (_DSV41, 1, "auto", False, _DP_SHARED, "requires data_parallel_size > 1"),
+        (_DSV41, 2, "auto", False, _DP_SHARED, None),
+        (_DSV41, 2, "safetensors", True, _DP_SHARED, None),
+        (_DSV41, 1, "auto", False, _HOST_SHARED, None),
+        (_DSV41, 2, "auto", False, _HOST_SHARED, None),
+        (_DSV41, 1, "dummy", False, _HOST_SHARED, "host_share_dir requires"),
+        (_HY4_FLASH, 2, "auto", False, _DP_SHARED, "does not support dp_shared"),
+        (_HY4_FLASH, 2, "auto", False, _HOST_SHARED, None),
     ],
 )
 def test_engram_shared_memory_config_validation(
-    monkeypatch, dp_size, load_format, multithread, options, error
+    monkeypatch, architecture, dp_size, load_format, multithread, options, error
 ):
     """Reject invalid shared configs before distributed init; allow threaded loads."""
     monkeypatch.setattr(current_platform, "is_cuda_alike", lambda: True)
@@ -3031,7 +3035,7 @@ def test_engram_shared_memory_config_validation(
         VllmConfig,
         SimpleNamespace(
             model_config=SimpleNamespace(
-                architecture="DeepseekV41ForCausalLM",
+                architecture=architecture,
                 hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
             ),
             speculative_config=None,

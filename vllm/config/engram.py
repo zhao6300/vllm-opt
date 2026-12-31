@@ -40,6 +40,14 @@ def is_ple_engram_model(model_config: "ModelConfig | None") -> bool:
     )
 
 
+def is_flash_engram_model(model_config: "ModelConfig | None") -> bool:
+    """Whether the model's n-gram layers are HY4 Flash Engram layers."""
+    return (
+        model_config is not None
+        and model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES
+    )
+
+
 def model_has_engram_layers(model_config: "ModelConfig | None") -> bool:
     """Whether the model carries n-gram embedding layers."""
     if model_config is None:
@@ -78,13 +86,14 @@ class EngramConfig:
     DP replicas are not co-located on one node or the host cannot hold them."""
 
     host_share_dir: str | None = None
-    """Directory, on a tmpfs such as /dev/shm, where independent Qwen4Exp or
-    DeepSeek-V4.1 engines on one node share their CPU-offloaded n-gram tables:
-    one file per table, keyed by the checkpoint and the table's rows. The first
-    engine fills it and later ones map it, with no collective between them.
-    Files persist until deleted, so a restart maps them again. Requires CUDA and
-    cpu_offload; replaces dp_shared_memory. Weights must not change for a key:
-    pin --revision for a Hub model, or empty the directory when they change."""
+    """Directory, on a tmpfs such as /dev/shm, where independent engines on one
+    node (Qwen4Exp, DeepSeek-V4.1, HY4 Flash) share their CPU-offloaded n-gram
+    tables: one file per table, keyed by the checkpoint and the table's rows.
+    The first engine fills it and later ones map it, with no collective between
+    them. Files persist until deleted, so a restart maps them again. Requires
+    CUDA and cpu_offload; replaces dp_shared_memory. Weights must not change for
+    a key: pin --revision for a Hub model, or empty the directory when they
+    change."""
 
     use_thp: bool = False
     """Back private CPU-offloaded tables with transparent huge pages (best
@@ -205,13 +214,8 @@ class EngramConfig:
         if self.host_share_dir is not None:
             from vllm.platforms import current_platform
 
-            shares = field == "ple_layer_ids" or (
-                model_config.architecture == "DeepseekV41ForCausalLM"
-            )
-            if not (shares and current_platform.is_cuda()):
-                raise ValueError(
-                    "host_share_dir requires a Qwen4Exp or DeepSeek-V4.1 model on CUDA"
-                )
+            if not current_platform.is_cuda():
+                raise ValueError("host_share_dir requires CUDA")
         if self.peer_group_size and field not in _PEER_GROUP_FIELDS:
             raise ValueError(
                 "peer_group_size requires a model with Engram pool support"
