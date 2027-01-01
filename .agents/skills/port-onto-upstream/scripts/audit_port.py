@@ -21,10 +21,10 @@ Exits 1 when anything is listed: each listed item needs an explanation.
 """
 
 import argparse
-import collections
 import re
 import subprocess
 import sys
+from collections import Counter
 
 SKIP = {
     "else:", "try:", "pass", "return", "break", "continue", "finally:",
@@ -55,15 +55,24 @@ def show(ref: str, path: str) -> str | None:
         return None
 
 
-def counted_lines(text: str | None) -> collections.Counter[str]:
+def counted_lines(text: str | None) -> Counter[str]:
     lines = (line.strip() for line in (text or "").splitlines())
-    return collections.Counter(
+    return Counter(
         line
         for line in lines
         if line not in SKIP
         and re.search(r"\w{3}", line)
         and not line.startswith(("# ", "//", '"""'))
     )
+
+
+def expected(line: str, b: Counter, f: Counter, u: Counter) -> int:
+    """How often a three-way merge keeps `line`: the base count plus both
+    sides' changes, with a change both sides made counted once."""
+    fork, ours = f[line] - b[line], u[line] - b[line]
+    both = min(fork, ours) if fork > 0 and ours > 0 else 0
+    both = max(fork, ours) if fork < 0 and ours < 0 else both
+    return max(0, b[line] + fork + ours - both)
 
 
 def renames(base: str, upstream: str) -> dict[str, str]:
@@ -125,14 +134,14 @@ def main() -> int:
         u = counted_lines(show(upstream, moved.get(old, old)))
         m = counted_lines(show(merged, here))
         gone = {
-            line: u[line] + f[line] - b[line] - m[line]
+            line: want - m[line]
             for line in f
-            if f[line] > b[line] and m[line] < u[line] + f[line] - b[line]
+            if f[line] > b[line] and m[line] < (want := expected(line, b, f, u))
         }
         back = {
-            line: m[line] - max(0, u[line] - (b[line] - f[line]))
+            line: m[line] - want
             for line in b
-            if b[line] > f[line] and m[line] > max(0, u[line] - (b[line] - f[line]))
+            if b[line] > f[line] and m[line] > (want := expected(line, b, f, u))
         }
         if gone:
             lost[here] = gone
