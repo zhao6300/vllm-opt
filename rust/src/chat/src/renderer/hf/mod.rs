@@ -456,7 +456,7 @@ fn to_template_message<'a>(
     multimodal: Option<&MultimodalRenderInfo>,
 ) -> Result<TemplateMessage<'a>> {
     Ok(match message {
-        ChatMessage::System { content } => TemplateMessage {
+        ChatMessage::System { content, .. } => TemplateMessage {
             role: "system",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -465,7 +465,7 @@ fn to_template_message<'a>(
             tool_calls: None,
             tool_call_id: None,
         },
-        ChatMessage::Developer { content } => TemplateMessage {
+        ChatMessage::Developer { content, .. } => TemplateMessage {
             role: "developer",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -478,7 +478,7 @@ fn to_template_message<'a>(
         // (`DeveloperRole::lower`): the declaration is a message of its
         // text's role with the tools. Without text it is a developer message
         // with empty content: `""`, or `[]` when the template reads parts.
-        ChatMessage::ToolDeclaration { tools, text } => {
+        ChatMessage::ToolDeclaration { tools, text, .. } => {
             let empty = ChatContent::Parts(Vec::new());
             let (role, content) = match text {
                 Some(OperatorText {
@@ -501,7 +501,7 @@ fn to_template_message<'a>(
                 tool_call_id: None,
             }
         }
-        ChatMessage::User { content } => TemplateMessage {
+        ChatMessage::User { content, .. } => TemplateMessage {
             role: "user",
             content: to_template_content(content, tool_context, content_format, multimodal)?,
             tools: None,
@@ -510,7 +510,7 @@ fn to_template_message<'a>(
             tool_calls: None,
             tool_call_id: None,
         },
-        ChatMessage::Assistant { content } => {
+        ChatMessage::Assistant { content, .. } => {
             let reasoning = content.reasoning();
             let tool_calls = to_template_tool_calls(content);
             // Each text block is one part of the request's `content`, so the
@@ -860,6 +860,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             }]),
             ChatMessage::user("hello"),
         ];
@@ -1100,6 +1101,7 @@ mod tests {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         };
         let history = [
             ChatMessage::user("question"),
@@ -1464,6 +1466,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object"}),
             strict: None,
             defer_loading: Some(true),
+            definition: None,
         };
         let tool_context = ResolvedToolContext::new(&messages, vec![weather], None, true).unwrap();
         let request = ChatRequest {
@@ -1642,6 +1645,7 @@ mod tests {
                 }),
                 strict: Some(true),
                 defer_loading: None,
+                definition: None,
             }],
             OperatorRole::Developer,
             "policy",
@@ -2200,6 +2204,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         // Matches Python: `tool_choice=none` still renders tools unless the
         // server drops them via `--exclude-tools-when-tool-choice-none`.
@@ -2231,6 +2236,7 @@ mod tests {
             parameters: serde_json::json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         request.tool_context = crate::request::ResolvedToolContext::new(
             &request.messages,
@@ -2259,6 +2265,7 @@ mod tests {
                 parameters: Value::Null,
                 strict: None,
                 defer_loading: None,
+                definition: None,
             },
             ChatTool {
                 name: "with_strict".to_string(),
@@ -2266,6 +2273,7 @@ mod tests {
                 parameters: serde_json::json!({"type": "object"}),
                 strict: Some(false),
                 defer_loading: None,
+                definition: None,
             },
             ChatTool {
                 name: "deferred".to_string(),
@@ -2273,6 +2281,7 @@ mod tests {
                 parameters: Value::Null,
                 strict: None,
                 defer_loading: Some(true),
+                definition: None,
             },
         ];
         request.tool_context = crate::request::ResolvedToolContext::new(

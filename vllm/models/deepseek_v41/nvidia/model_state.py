@@ -27,7 +27,10 @@ from vllm.models.deepseek_v41.nvidia.decoder_replay_cudagraph import (
     DecoderReplayCudaGraphManager,
 )
 from vllm.triton_utils import tl, triton
-from vllm.v1.attention.backends.mla.sparse_swa import DeepseekSparseSWAMetadataBuilder
+from vllm.v1.attention.backends.mla.sparse_swa import (
+    DeepseekSparseSWAMetadataBuilder,
+    DeepseekV4SWACache,
+)
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -75,6 +78,25 @@ def _gather_lookback_kernel(
         other=-1,
     )
     tl.store(lookback_ptr + batch_idx * DEPTH + offs, ids, mask=offs < DEPTH)
+
+
+def _gather_lookback(
+    window: torch.Tensor, input_batch: InputBatch, req_states: RequestState
+) -> None:
+    """Gather `input_batch`'s lookback windows into `window`."""
+    all_token_ids = req_states.all_token_ids.gpu
+    depth = window.shape[1]
+    _gather_lookback_kernel[(window.shape[0],)](
+        window,
+        input_batch.idx_mapping,
+        input_batch.query_start_loc,
+        input_batch.positions,
+        all_token_ids,
+        all_token_ids.stride(0),
+        input_batch.idx_mapping.shape[0],
+        DEPTH=depth,
+        BLOCK_DEPTH=triton.next_power_of_2(depth),
+    )
 
 
 @triton.jit
@@ -161,15 +183,20 @@ def _gather_replay_batch_kernel(
 
 
 class DeepseekV41AttnMetadata(ModelSpecificAttnMetadata):
-    """Pass replay starts and the eager PCP segment limit to their builders."""
+    """Pass replay starts and the eager PCP segment limit to their builders;
+    the sliding-window groups of `rebuilt_layers` get `rebuilt_start`."""
 
     def __init__(
         self,
         replay_start: torch.Tensor | None,
         *,
+        rebuilt_start: torch.Tensor | None = None,
+        rebuilt_layers: frozenset[str] = frozenset(),
         pcp_max_num_segments: int | None = None,
     ) -> None:
         self.replay_start = replay_start
+        self.rebuilt_start = rebuilt_start
+        self.rebuilt_layers = rebuilt_layers
         self.pcp_max_num_segments = pcp_max_num_segments
 
     def get_extra_attn_kwargs(
@@ -178,7 +205,13 @@ class DeepseekV41AttnMetadata(ModelSpecificAttnMetadata):
         if self.replay_start is not None and isinstance(
             attn_metadata_builder, DeepseekSparseSWAMetadataBuilder
         ):
-            return {"replay_start": self.replay_start[:num_reqs]}
+            start = self.replay_start
+            if self.rebuilt_start is not None and not self.rebuilt_layers.isdisjoint(
+                attn_metadata_builder.layer_names
+            ):
+                assert self.rebuilt_layers.issuperset(attn_metadata_builder.layer_names)
+                start = self.rebuilt_start
+            return {"replay_start": start[:num_reqs]}
         if self.pcp_max_num_segments is not None and isinstance(
             attn_metadata_builder, CompressorMetadataBuilder
         ):
@@ -228,6 +261,32 @@ def _skip_tail_min_remaining(vllm_config: VllmConfig, window: int) -> int | None
     return max_graph_tokens + 2 * window
 
 
+def _mark_rebuilt_swa_caches(
+    vllm_config: VllmConfig, layers: DecoderReplayLayers
+) -> frozenset[str]:
+    """Give the replay layers sliding-window groups of their own, which the
+    replay rebuilds and no prefix store restores; return them.
+
+    They run on only the trailing rows of each prefill step, so a window ending
+    inside a prompt holds none of theirs: as in DeepInfer, a stored window
+    holds the layers before them only. Only a KV connector can restore a
+    window, so without one the groups stay as they are. Splitting at the first
+    replay layer keeps both halves of the model's sliding-window layers equal,
+    so the packed KV cache groups keep their size.
+    """
+    kv_transfer_config = vllm_config.kv_transfer_config
+    if kv_transfer_config is None or not kv_transfer_config.is_kv_transfer_instance:
+        return frozenset()
+    context = vllm_config.compilation_config.static_forward_context
+    rebuilt = set()
+    for prefix in layers.metadata_prefixes:
+        cache = context.get(prefix)
+        if isinstance(cache, DeepseekV4SWACache) and cache.bounded_replay:
+            cache.rebuilt_by_replay = True
+            rebuilt.add(prefix)
+    return frozenset(rebuilt)
+
+
 class DeepseekV41ModelState(DefaultModelState):
     """DefaultModelState plus the engram lookback window and SWA bounded replay.
 
@@ -268,6 +327,18 @@ class DeepseekV41ModelState(DefaultModelState):
             self.lookback_token_ids = torch.full(
                 (max_local_reqs, depth), -1, dtype=torch.int32, device=device
             )
+        # Under DBO, each microbatch's windows (see `prepare_attn`).
+        parallel_config = vllm_config.parallel_config
+        self.ubatch_lookback_token_ids: tuple[torch.Tensor, ...] = ()
+        self._ubatch_batches: dict[int, InputBatch] = {}
+        if self.lookback_token_ids is not None and parallel_config.use_ubatching:
+            self.ubatch_lookback_token_ids = tuple(
+                torch.full_like(self.lookback_token_ids, -1)
+                for _ in range(parallel_config.num_ubatches)
+            )
+            backbone = getattr(model, "language_model", model).model
+            assert isinstance(backbone, nn.Module)
+            backbone.ubatch_lookback_token_ids = self.ubatch_lookback_token_ids
 
         # Per request state index; batches gather from it (see prepare_attn).
         self._replay_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
@@ -275,6 +346,11 @@ class DeepseekV41ModelState(DefaultModelState):
             max_local_reqs, dtype=torch.int32, device=device
         )
         self._replay_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
+        # The same for the rebuilt groups (Request.rebuilt_start).
+        self._rebuilt_start_np = np.zeros(self.max_num_reqs, dtype=np.int32)
+        self._rebuilt_start = torch.zeros_like(self._replay_start)
+        self._rebuilt_start_staging = UvaBufferPool(max_local_reqs, torch.int32)
+        self._rebuilt_swa_prefixes: frozenset[str] = frozenset()
         # The replay window and the indices of the prefix-cacheable groups, from
         # the KV cache config on first use; None until then.
         self._replay: tuple[int, torch.Tensor] | None = None
@@ -283,6 +359,9 @@ class DeepseekV41ModelState(DefaultModelState):
             model, "decoder_replay_layers", None
         )
         if self.decoder_replay_layers is not None:
+            self._rebuilt_swa_prefixes = _mark_rebuilt_swa_caches(
+                vllm_config, self.decoder_replay_layers
+            )
             if self.pcp_size > 1:
                 assert self.decoder_replay_layers.window >= 2 * self.pcp_size, (
                     "PCP replay requires window >= 2 * PCP size so each trimmed "
@@ -359,6 +438,7 @@ class DeepseekV41ModelState(DefaultModelState):
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
         super().add_request(req_index, new_req_data)
         self._replay_start_np[req_index] = new_req_data.replay_start
+        self._rebuilt_start_np[req_index] = new_req_data.rebuilt_start
         if self.decoder_replay_layers is not None:
             params = new_req_data.sampling_params
             self._keeps_rows_np[req_index] = (
@@ -380,28 +460,21 @@ class DeepseekV41ModelState(DefaultModelState):
         return model_inputs
 
     def _fill_lookback(self, input_batch: InputBatch, req_states: RequestState) -> None:
-        """Gather the batch's lookback windows into `lookback_token_ids`."""
-        window = self.lookback_token_ids
-        assert window is not None
-        all_token_ids = req_states.all_token_ids.gpu
-        depth = window.shape[1]
-        _gather_lookback_kernel[(window.shape[0],)](
-            window,
-            input_batch.idx_mapping,
-            input_batch.query_start_loc,
-            input_batch.positions,
-            all_token_ids,
-            all_token_ids.stride(0),
-            input_batch.idx_mapping.shape[0],
-            DEPTH=depth,
-            BLOCK_DEPTH=triton.next_power_of_2(depth),
-        )
+        """Gather the batch's lookback windows into `lookback_token_ids`, and
+        each microbatch's into its own window."""
+        assert self.lookback_token_ids is not None
+        _gather_lookback(self.lookback_token_ids, input_batch, req_states)
+        ubatches, self._ubatch_batches = self._ubatch_batches, {}
+        for i, ubatch in ubatches.items():
+            _gather_lookback(self.ubatch_lookback_token_ids[i], ubatch, req_states)
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
         if self.lookback_token_ids is not None:
             # The captured graph reads this buffer; replays refill it in place.
             self.lookback_token_ids.fill_(-1)
+            for window in self.ubatch_lookback_token_ids:
+                window.fill_(-1)
             model_inputs["lookback_token_ids"] = self.lookback_token_ids
         return model_inputs
 
@@ -417,6 +490,11 @@ class DeepseekV41ModelState(DefaultModelState):
         ubatch_idx: int = 0,
         model_specific_attn_metadata: ModelSpecificAttnMetadata | None = None,
     ) -> dict[str, Any]:
+        if self.ubatch_lookback_token_ids:
+            # A microbatch's requests start at its own row, and a request it
+            # shares with the previous one starts at its first token: gather
+            # its windows once the step's request state is known.
+            self._ubatch_batches[ubatch_idx] = input_batch
         if self._replay is None:
             groups = kv_cache_config.kv_cache_groups
             self._replay = (
@@ -440,16 +518,27 @@ class DeepseekV41ModelState(DefaultModelState):
             self._init_replay_attn_groups(attn_groups, kv_cache_config)
         window, cacheable_groups = self._replay
         replay_start: torch.Tensor | None = None
+        rebuilt_start: torch.Tensor | None = None
         if window or self.decoder_replay_layers is not None:
             num_reqs = input_batch.num_reqs
+            prefilling = input_batch.is_prefilling_np[:num_reqs]
+            idx_mapping = input_batch.idx_mapping_np[:num_reqs]
             # Decode rows sit above the hit, so only prefills carry a replay
             # start; dummy batches (captures, profiling) carry none.
             replay_start_np = np.where(
-                input_batch.is_prefilling_np[:num_reqs],
-                self._replay_start_np[input_batch.idx_mapping_np[:num_reqs]],
-                0,
+                prefilling, self._replay_start_np[idx_mapping], 0
             ).astype(np.int32)
-            replay_start = self._upload_replay_start(replay_start_np, num_reqs)
+            replay_start = rebuilt_start = self._upload_replay_start(
+                replay_start_np, num_reqs
+            )
+            if self._rebuilt_swa_prefixes:
+                rebuilt_start_np = np.where(
+                    prefilling, self._rebuilt_start_np[idx_mapping], 0
+                ).astype(np.int32)
+                if not np.array_equal(rebuilt_start_np, replay_start_np):
+                    rebuilt_start = self._rebuilt_start_staging.copy_to_gpu(
+                        rebuilt_start_np, out=self._rebuilt_start[:num_reqs]
+                    )
             local_slot_mappings = slot_mappings
             if window and self.pcp_size > 1:
                 local_slot_mappings = slot_mappings.chunk(self.pcp_size, dim=1)[
@@ -486,7 +575,10 @@ class DeepseekV41ModelState(DefaultModelState):
         if replay_start is not None or pcp_max_num_segments is not None:
             assert model_specific_attn_metadata is None
             model_specific_attn_metadata = DeepseekV41AttnMetadata(
-                replay_start, pcp_max_num_segments=pcp_max_num_segments
+                replay_start,
+                rebuilt_start=rebuilt_start,
+                rebuilt_layers=self._rebuilt_swa_prefixes,
+                pcp_max_num_segments=pcp_max_num_segments,
             )
         attn_metadata = self._build_attn_metadata(
             input_batch,
@@ -500,7 +592,7 @@ class DeepseekV41ModelState(DefaultModelState):
             model_specific_attn_metadata=model_specific_attn_metadata,
         )
         if self.decoder_replay_layers is not None:
-            assert replay_start is not None
+            assert rebuilt_start is not None
             self._prepare_replay_batch(
                 input_batch,
                 cudagraph_mode,
@@ -508,7 +600,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 slot_mappings,
                 attn_groups,
                 kv_cache_config,
-                replay_start,
+                rebuilt_start,
             )
         return attn_metadata
 
@@ -574,7 +666,7 @@ class DeepseekV41ModelState(DefaultModelState):
         slot_mappings: torch.Tensor,
         attn_groups: list[list[AttentionGroup]],
         kv_cache_config: KVCacheConfig,
-        replay_start: torch.Tensor,
+        rebuilt_start: torch.Tensor,
         capture_desc: BatchExecutionDescriptor | None = None,
     ) -> None:
         """Set the replay layers' batch for this forward, or none. Eager steps trim;
@@ -681,7 +773,7 @@ class DeepseekV41ModelState(DefaultModelState):
         kept_batch, kept_slot_mappings = self._kept_input_batch(
             input_batch,
             slot_mappings,
-            replay_start,
+            rebuilt_start,
             kept_lens,
             kv_floor.astype(np.int32),
             num_padded,
@@ -702,7 +794,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 block_tables,
                 kept_slot_mappings,
                 kv_cache_config,
-                replay_start,
+                rebuilt_start,
             )
         if parts is None:
             context = self._replay_forward_context(
@@ -711,7 +803,7 @@ class DeepseekV41ModelState(DefaultModelState):
                 kept_slot_mappings,
                 kv_cache_config,
                 self._kept_kv_start[:num_reqs],
-                replay_start,
+                rebuilt_start,
                 is_padding,
                 dp_metadata=dp_metadata,
                 cudagraph_runtime_mode=cg_mode,
@@ -819,7 +911,7 @@ class DeepseekV41ModelState(DefaultModelState):
         self,
         input_batch: InputBatch,
         slot_mappings: torch.Tensor,
-        replay_start: torch.Tensor,
+        rebuilt_start: torch.Tensor,
         kept_lens: np.ndarray,
         kv_floor: np.ndarray,
         num_padded: int,
@@ -850,7 +942,7 @@ class DeepseekV41ModelState(DefaultModelState):
             input_batch.query_start_loc,
             dropped_before,
             self._kv_floor.copy_to_uva(kv_floor),
-            replay_start,
+            rebuilt_start,
             input_batch.positions,
             slot_mappings,
             slot_mappings.stride(0),

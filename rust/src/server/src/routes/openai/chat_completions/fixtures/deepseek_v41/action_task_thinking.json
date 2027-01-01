@@ -1,0 +1,11 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "reasoning_effort": "low",
+  "messages": [
+    {
+      "role": "user",
+      "content": "find famous hot springs",
+      "task": "action"
+    }
+  ]
+}

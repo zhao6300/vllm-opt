@@ -329,6 +329,7 @@ mod tests {
             }),
             strict,
             defer_loading: None,
+            definition: None,
         }
     }
 

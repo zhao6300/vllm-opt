@@ -53,6 +53,7 @@ from vllm.v1.worker.utils import (
 )
 
 if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.async_utils import StepTimingCollector
     from vllm.v1.worker.gpu.pcp_manager import PCPManager
     from vllm.v1.worker.gpu.sample.sampler import Sampler
     from vllm.v1.worker.gpu.spec_decode.draft_early_exit import DraftEarlyExit
@@ -171,6 +172,9 @@ class DraftModelSpeculator(BaseSpeculator):
     # Draft prefill runs on the target's batch, so it can reuse the target
     # forward's attention metadata. Otherwise the drafter rebuilds it.
     can_reuse_target_attn_metadata: bool = True
+    # Set by the model runner, which times the drafter's eager context K/V pass
+    # for the adaptive-verification cost tables; None leaves it untimed.
+    step_timing: "StepTimingCollector | None" = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         vllm_config = get_draft_vllm_config(vllm_config)
@@ -382,6 +386,7 @@ class DraftModelSpeculator(BaseSpeculator):
                 and self.draft_watermarker is None
                 and self.supports_batch_sharded_draft_logits()
             ),
+            num_banks=self.vllm_config.pp_num_microbatches,
         )
 
     def set_eplb_state(self, eplb_state: EplbState) -> None:

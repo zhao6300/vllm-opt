@@ -7,10 +7,16 @@ import torch
 
 import vllm.envs as envs
 from vllm.config import get_current_vllm_config_or_none
+from vllm.config.compilation import CUDAGraphMode
+from vllm.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+)
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
 )
+from vllm.platforms import current_platform
 from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
@@ -116,6 +122,31 @@ class SharedExperts(torch.nn.Module):
             and parallel_config.all2all_backend not in _EPLB_OVERLAP_SAFE_BACKENDS
         ) or parallel_config.use_fi_nvl_two_sided_kernels
 
+    def _recording_full_graph(self) -> bool:
+        """Whether this forward is being recorded into a FULL CUDA graph.
+
+        The capture path passes CUDAGraphMode.NONE to the forward (so compiled
+        wrappers keep running eagerly inside the capture), so the FULL graph is
+        only visible as an active stream capture; see vllm/_aiter_ops.py.
+        FULL graphs are replayed without Python, so the decision must be made
+        while recording them.
+        """
+        if not is_forward_context_available():
+            return False
+        mode = get_forward_context().cudagraph_runtime_mode
+        if mode == CUDAGraphMode.FULL:
+            return True
+        return (
+            mode == CUDAGraphMode.NONE
+            and current_platform.is_cuda_alike()
+            and torch.cuda.is_current_stream_capturing()
+        )
+
+    def _token_threshold(self) -> int:
+        if self._recording_full_graph():
+            return envs.VLLM_SHARED_EXPERTS_STREAM_DECODE_TOKEN_THRESHOLD
+        return envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+
     def _determine_shared_experts_order(
         self,
         hidden_states: torch.Tensor,
@@ -128,8 +159,7 @@ class SharedExperts(torch.nn.Module):
 
         should_run_shared_in_aux_stream = (
             self._stream is not None
-            and hidden_states.shape[0]
-            <= envs.VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD
+            and hidden_states.shape[0] <= self._token_threshold()
         )
 
         if should_run_shared_in_aux_stream:
@@ -172,6 +202,13 @@ class SharedExperts(torch.nn.Module):
         assert self._output[self._output_idx] is not None
         output = self._output[self._output_idx]
         self._output[self._output_idx] = None
+        return output
+
+    @property
+    def pending_output(self) -> torch.Tensor:
+        """The computed output, left for `output` to take."""
+        output = self._output[self._output_idx]
+        assert output is not None
         return output
 
     def forward(

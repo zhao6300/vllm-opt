@@ -23,6 +23,7 @@ fn tool(name: &str) -> Tool {
         parameters: json!({ "type": "object", "properties": { "city": { "type": "string" } } }),
         strict: None,
         defer_loading: None,
+        definition: None,
     }
 }
 

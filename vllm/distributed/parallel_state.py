@@ -700,6 +700,9 @@ class GroupCoordinator:
         # so we don't abstract it into the base class
         maybe_ca_context = nullcontext()
         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
+        maybe_fi_pcie_ipc_sp_context: AbstractContextManager[Any] = nullcontext()
+        maybe_b12x_pcie_context: AbstractContextManager[Any] = nullcontext()
+        maybe_b12x_pcie_dma_context: AbstractContextManager[Any] = nullcontext()
         maybe_aiter_ar_context = nullcontext()
         from vllm.distributed.device_communicators.cuda_communicator import (
             CudaCommunicator,
@@ -720,6 +723,17 @@ class GroupCoordinator:
                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
                 if fi_pcie_ipc_ar_comm is not None:
                     maybe_fi_pcie_ipc_context = fi_pcie_ipc_ar_comm.capture()
+                fi_pcie_ipc_sp_comm = getattr(
+                    self.device_communicator, "fi_pcie_ipc_sp_comm", None
+                )
+                if fi_pcie_ipc_sp_comm is not None:
+                    maybe_fi_pcie_ipc_sp_context = fi_pcie_ipc_sp_comm.capture()
+                b12x_pcie_ar_comm = self.device_communicator.b12x_pcie_ar_comm
+                if b12x_pcie_ar_comm is not None:
+                    maybe_b12x_pcie_context = b12x_pcie_ar_comm.capture()
+                b12x_pcie_dma_ar_comm = self.device_communicator.b12x_pcie_dma_ar_comm
+                if b12x_pcie_dma_ar_comm is not None:
+                    maybe_b12x_pcie_dma_context = b12x_pcie_dma_ar_comm.capture()
 
             # Capture each group's own comm. A global lookup would double-capture
             aiter_ar_comm = getattr(self.device_communicator, "aiter_ar_comm", None)
@@ -736,6 +750,9 @@ class GroupCoordinator:
             torch.cuda.stream(stream),
             maybe_ca_context,
             maybe_fi_pcie_ipc_context,
+            maybe_fi_pcie_ipc_sp_context,
+            maybe_b12x_pcie_context,
+            maybe_b12x_pcie_dma_context,
             maybe_aiter_ar_context,
         ):
             yield graph_capture_context
@@ -2271,7 +2288,7 @@ def initialize_model_parallel(
     assert torch.distributed.is_initialized()
 
     from vllm.config import get_current_vllm_config
-    from vllm.config.engram import is_ple_engram_model
+    from vllm.config.engram import is_flash_engram_model, is_ple_engram_model
 
     config = get_current_vllm_config()
     data_parallel_size = config.parallel_config.data_parallel_size
@@ -2384,6 +2401,11 @@ def initialize_model_parallel(
         and config.model_config is not None
         and (
             config.model_config.architecture == "DeepseekV41ForCausalLM"
+            # HY4 Flash uses the group only to pick host_share_dir writers.
+            or (
+                is_flash_engram_model(config.model_config)
+                and engram_config.host_share_dir is not None
+            )
             # Qwen4Exp only shares its PLE table over this group. embedding_across_dp
             # spreads the table's vocab over the DP ranks, so they hold different rows.
             or (

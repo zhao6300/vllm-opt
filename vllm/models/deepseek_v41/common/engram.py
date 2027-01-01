@@ -18,15 +18,15 @@ streams tokens chunk-by-chunk:
 """
 
 import ctypes
+import math
 import mmap
 import os
-import platform
 import sys
 import tempfile
 import weakref
 from collections.abc import Callable
 from contextlib import ExitStack
-from typing import Any, BinaryIO
+from typing import TYPE_CHECKING, Any, BinaryIO
 
 import numpy as np
 import torch
@@ -45,6 +45,12 @@ from vllm.distributed import (
 from vllm.distributed.device_communicators.shm_broadcast import (
     SHM_PATH,
     check_shm_free_space,
+)
+from vllm.distributed.host_table_share import (
+    SharedHostTable,
+    allow_any_numa_node,
+    host_share_writer_group,
+    host_table_key,
 )
 from vllm.distributed.parallel_state import GroupCoordinator, in_the_same_node_as
 from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -72,6 +78,12 @@ from vllm.utils.host_memory import (
     unregister_host_range,
 )
 from vllm.utils.platform_utils import is_uva_available
+from vllm.v1.worker.ubatching import dbo_current_ubatch_token_offset
+
+if TYPE_CHECKING:
+    from vllm.models.deepseek_v41.nvidia.ops.chunked_all_reduce import (
+        ChunkedAllReduce,
+    )
 
 logger = init_logger(__name__)
 
@@ -762,29 +774,20 @@ def _shm_shortfall(num_bytes: int) -> str | None:
     return None
 
 
-def _allow_any_numa_node(address: int, num_bytes: int) -> None:
-    """Let a mapping's pages spill to any NUMA node despite --numa-bind.
+def _engram_table_layout(
+    num_rows: int, dim: int, block_size: int, packed_fp4: bool
+) -> tuple[int, Callable[[torch.Tensor], tuple[torch.Tensor, torch.Tensor]]]:
+    """One table's size in bytes, and its split into weight and scale views."""
+    row_bytes = dim // 2 if packed_fp4 else dim
+    weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn
+    weight_bytes = num_rows * row_bytes
+    scale_dim = dim // block_size
 
-    mbind(MPOL_LOCAL) overrides the task's membind for this range: pages still
-    go to the faulting CPU's node first, then to any other node.
-    """
-    sys_mbind = {"aarch64": 235, "x86_64": 237}.get(platform.machine())
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    if sys_mbind is None or libc.syscall(
-        ctypes.c_long(sys_mbind),
-        ctypes.c_void_p(address),
-        ctypes.c_ulong(num_bytes),
-        ctypes.c_int(4),  # MPOL_LOCAL
-        None,
-        ctypes.c_ulong(0),
-        ctypes.c_uint(0),
-    ):
-        logger.warning_once(
-            "Engram mbind(MPOL_LOCAL) failed; /dev/shm tables follow the "
-            "process memory policy: %s",
-            os.strerror(ctypes.get_errno()),
-        )
+    def split_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        weight = table[:weight_bytes].view(weight_dtype).view(-1, row_bytes)
+        return weight, table[weight_bytes:].view(-1, scale_dim)
+
+    return weight_bytes + num_rows * scale_dim, split_table
 
 
 class DPSharedEngramStorage:
@@ -801,14 +804,9 @@ class DPSharedEngramStorage:
         packed_fp4: bool = False,
     ) -> None:
         self.group = group
-        row_bytes = dim // 2 if packed_fp4 else dim
-        weight_dtype = torch.uint8 if packed_fp4 else torch.float8_e4m3fn
-        weight_bytes = num_rows * row_bytes
-        num_bytes = weight_bytes + num_rows * (dim // block_size)
-
-        def split_table(table: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-            weight = table[:weight_bytes].view(weight_dtype).view(-1, row_bytes)
-            return weight, table[weight_bytes:].view(-1, dim // block_size)
+        num_bytes, split_table = _engram_table_layout(
+            num_rows, dim, block_size, packed_fp4
+        )
 
         views = None
         if current_platform.is_cuda():
@@ -824,6 +822,16 @@ class DPSharedEngramStorage:
         host, gpu = views or self.share_shm_table(num_bytes, group)
         self.weight, self.weight_scale_inv = split_table(host)
         self._views = split_table(gpu)
+
+    @property
+    def description(self) -> str:
+        how = "/dev/shm"
+        if self.huge_pages:
+            how = "HIP VMM" if current_platform.is_rocm() else "cuMem"
+        return f"shared across DP replicas via {how}"
+
+    def publish(self) -> None:
+        """Nothing to publish: only this engine's replicas map the table."""
 
     @staticmethod
     def share_shm_file(
@@ -875,7 +883,7 @@ class DPSharedEngramStorage:
             try:
                 owner = np.frombuffer(mapping, dtype=np.uint8)
                 pointer = owner.ctypes.data
-                _allow_any_numa_node(pointer, num_bytes)
+                allow_any_numa_node(pointer, num_bytes)
                 tensor = torch.from_numpy(owner)
                 if (err := register_host_range(pointer, num_bytes)) != 0:
                     raise RuntimeError(
@@ -944,19 +952,115 @@ class DPSharedEngramStorage:
         return self._views
 
 
+class HostSharedEngramStorage(DPSharedEngramStorage):
+    """Engram tables in a file of `EngramConfig.host_share_dir`, which other
+    engines on the node map too.
+
+    Rank 0 of `group` (this rank without one) creates or maps the file and alone
+    loads it; the group's other ranks map the same file. The engine holds the
+    directory's `HostShareLock` while it builds and loads its tables.
+    """
+
+    huge_pages = False
+
+    def __init__(
+        self,
+        directory: str,
+        key: str,
+        num_rows: int,
+        dim: int,
+        block_size: int,
+        group: GroupCoordinator | None,
+        packed_fp4: bool = False,
+    ) -> None:
+        self._group = group
+        self.directory = directory
+        self._leader = group is None or group.rank_in_group == 0
+        self._published = False
+        self._table: SharedHostTable | None = None
+        num_bytes, split_table = _engram_table_layout(
+            num_rows, dim, block_size, packed_fp4
+        )
+        result: tuple[str | None, bool, str | None] = (None, False, None)
+        if self._leader:
+            try:
+                self._table = SharedHostTable(directory, key, num_bytes)
+                result = (self._table.file_path, self._table.published, None)
+            except Exception as exc:
+                result = (None, False, describe_error(exc))
+        if group is not None:
+            result = group.broadcast_object(result)
+        path, self._filled, error = result
+        host = None
+        if error is None:
+            try:
+                if self._table is not None:
+                    host = self._table.tensor
+                else:
+                    assert path is not None
+                    host = SharedHostTable.attach(path, num_bytes)
+            except Exception as exc:
+                error = describe_error(exc)
+        if group is not None:
+            error = gather_errors(group, error)
+        # No private fallback: a copy per DP replica would not fit in host memory.
+        if error or host is None:
+            raise RuntimeError(f"Engram host_share_dir {directory} failed: {error}")
+        self.weight, self.weight_scale_inv = split_table(host)
+        self._views = split_table(
+            current_platform.get_accelerator_view_from_cpu_tensor(host)
+        )
+
+    @property
+    def description(self) -> str:
+        return f"shared across engines through {self.directory}"
+
+    def load_weight(
+        self, param: torch.nn.Parameter, loaded_weight: torch.Tensor
+    ) -> None:
+        if self._published:
+            # Other engines map the table, so it must not change.
+            raise RuntimeError("Engram host_share_dir does not support weight reload")
+        if self._leader and not self._filled:
+            _engram_head_shard_weight_loader(param, loaded_weight)
+        if self._group is not None:
+            torch.distributed.barrier(group=self._group.cpu_group)
+
+    def publish(self) -> None:
+        if self._table is not None:
+            self._table.publish()
+        self._published = True
+
+
+def _host_share_key(
+    table: str, rows: tuple[int, int], dim: int, block_size: int, packed_fp4: bool
+) -> str:
+    """Names one head shard of one Engram table of this checkpoint."""
+    return host_table_key(
+        "vllm_dsv41_engram",
+        get_current_vllm_config().model_config,
+        table=table,
+        rows=rows,
+        format=[dim, block_size, packed_fp4],
+    )
+
+
 def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
-    """Whether co-located DP replicas exist and can hold the full tables."""
+    """Whether co-located DP replicas exist and /dev/shm can hold the full tables."""
+    num_bytes = sum(layout.num_embeddings) * (
+        layout.row_bytes + layout.head_dim // block_size
+    )
     if get_engram_dp_size() == 1:
         logger.warning_once(
-            "Engram DP replicas are not co-located on one node; "
-            "storing the offloaded tables per rank instead of sharing them."
+            "Engram DP replicas are not co-located on one node, so the %.0f GiB "
+            "of offloaded heads cannot be shared: each replica pins only its own "
+            "head slice and exchanges n-gram ids with its peers every step. Run "
+            "one replica per node to share them.",
+            num_bytes / (1 << 30),
         )
         return False
     if torch.get_default_device().type == "meta":
         return True
-    num_bytes = sum(layout.num_embeddings) * (
-        layout.row_bytes + layout.head_dim // block_size
-    )
     group = get_engram_dp_group()
     assert group is not None
     # Only the leader allocates, so every replica follows its check. /dev/shm
@@ -964,8 +1068,19 @@ def can_share_engram_tables(layout: EngramLayout, block_size: int = 32) -> bool:
     error = _shm_shortfall(num_bytes) if group.rank_in_group == 0 else None
     error = group.broadcast_object(error)
     if error is not None:
+        needed_gib = num_bytes / (1 << 30)
         logger.warning_once(
-            "Sharding the offloaded Engram tables across DP replicas: %s", error
+            "Engram heads are not shared by the %d co-located DP replicas (%s). "
+            "Each replica pins only its own head slice and exchanges n-gram ids "
+            "with its peers every step instead of reading one node-wide pool. "
+            "Give %s %d GiB free (docker --shm-size=%dg or --ipc=host) to share "
+            "the %.0f GiB of tables.",
+            get_engram_dp_size(),
+            error,
+            SHM_PATH,
+            math.ceil(needed_gib),
+            math.ceil(needed_gib) + 8,
+            needed_gib,
         )
     return error is None
 
@@ -1034,6 +1149,8 @@ class ParallelEngramEmbedding(nn.Module):
         dp_shared_memory: bool = False,
         use_thp: bool = False,
         packed_fp4: bool = False,
+        host_share_dir: str | None = None,
+        table_name: str = "",
     ) -> None:
         super().__init__()
         assert head_sizes and all(size > 0 for size in head_sizes)
@@ -1044,8 +1161,16 @@ class ParallelEngramEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         self.dp_shared_memory = dp_shared_memory
         self.use_thp = use_thp
+        self.host_share_dir = host_share_dir
+        self.table_name = table_name
         self.dp_size = get_engram_dp_size()
-        if dp_shared_memory:
+        if host_share_dir is not None:
+            if not cpu_offload:
+                raise ValueError("host_share_dir requires cpu_offload=True")
+            host_share_writer_group()
+            # Every replica maps the whole TP shard.
+            self.dp_size = 1
+        elif dp_shared_memory:
             if not cpu_offload:
                 raise ValueError("dp_shared_memory requires cpu_offload=True")
             if self.dp_size <= 1:
@@ -1140,12 +1265,7 @@ class ParallelEngramEmbedding(nn.Module):
                 / 1024**3,
                 "per rank"
                 if self._shared_memory is None
-                else "shared across DP replicas via "
-                + (
-                    ("HIP VMM" if current_platform.is_rocm() else "cuMem")
-                    if self._shared_memory.huge_pages
-                    else "/dev/shm"
-                ),
+                else self._shared_memory.description,
             )
 
     def _get_shard_info(self) -> tuple[int, int]:
@@ -1188,6 +1308,25 @@ class ParallelEngramEmbedding(nn.Module):
                 .view(rows, self.row_bytes),
                 buffer[values : values + rows * scale_dim].view(rows, scale_dim),
             )
+        if self.host_share_dir is not None:
+            host_storage = HostSharedEngramStorage(
+                self.host_share_dir,
+                _host_share_key(
+                    self.table_name,
+                    (self.vocab_start_idx, self.vocab_end_idx),
+                    self.dim,
+                    self.block_size,
+                    self.packed_fp4,
+                ),
+                self.part_num_embeddings,
+                self.dim,
+                self.block_size,
+                get_engram_dp_group(),
+                self.packed_fp4,
+            )
+            self._shared_memory = host_storage
+            self._weight_loader = host_storage.load_weight
+            return host_storage.weight, host_storage.weight_scale_inv
         if self.dp_shared_memory:
             group = get_engram_dp_group()
             assert group is not None
@@ -1231,8 +1370,10 @@ class ParallelEngramEmbedding(nn.Module):
         )
 
     def process_weights_after_loading(self) -> None:
-        """Peers read this table's rows directly, so serve only once every GPU
-        of the group has finished loading its own."""
+        """Publish a shared table, now loaded. Peers read a peer table's rows
+        directly, so serve only once every GPU of the group has loaded its own."""
+        if self._shared_memory is not None:
+            self._shared_memory.publish()
         if not self.peer_rows:
             return
         if self._symm_handle is None:
@@ -1578,6 +1719,16 @@ def _engram_unpack_fp8_kernel(
     tl.store(scales + layer * scales_stride + offset, scale)
 
 
+def _same_view(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether `a` and `b` view the same elements of the same storage."""
+    return (
+        a.data_ptr() == b.data_ptr()
+        and a.shape == b.shape
+        and a.stride() == b.stride()
+        and a.dtype == b.dtype
+    )
+
+
 class EngramBatch:
     """Stage every Engram layer's WKV input as MXFP8 with one exchange."""
 
@@ -1721,6 +1872,13 @@ class Engram(nn.Module):
     _prefetch_stream: torch.cuda.Stream | None = None
     _prefetch_done: torch.cuda.Event | None = None
     _batch: EngramBatch | None = None
+    # `start_kv`'s result: (hash_ids, wkv input, wkv output, done event, whether
+    # the output is gathered).
+    _early_kv: tuple[torch.Tensor, Any, torch.Tensor, torch.cuda.Event, bool] | None = (
+        None
+    )
+    # Set by the NVIDIA model (VLLM_DSV41_CHUNKED_AR_TOKENS).
+    chunked_all_reduce: "ChunkedAllReduce | None" = None
 
     def __init__(
         self,
@@ -1792,6 +1950,8 @@ class Engram(nn.Module):
             dp_shared_memory=bool(engram_config.dp_shared_memory),
             use_thp=engram_config.use_thp,
             packed_fp4=layout.packed_fp4,
+            host_share_dir=engram_config.host_share_dir,
+            table_name=f"layer{layer_hash_index}",
         )
 
     def _init_staging(self, max_tokens: int, head_dim: int) -> None:
@@ -1821,7 +1981,8 @@ class Engram(nn.Module):
     def prepare_embeddings(self, hash_ids: torch.Tensor) -> None:
         """Look up, or prefetch from host memory, rows before the decoder layers
         consume them; DP-sharded tables take the group's gathered hash IDs."""
-        rows = self.staged_rows[: hash_ids.shape[0]]
+        start = dbo_current_ubatch_token_offset()
+        rows = self.staged_rows[start : start + hash_ids.shape[0]]
         assert rows.shape[0] == hash_ids.shape[0], "engram staging buffer too small"
         if self._prefetch_stream is None:
             self.embed_tokens.lookup(hash_ids, rows)
@@ -1864,7 +2025,9 @@ class Engram(nn.Module):
             slot = engram_gathered_num_tokens()
             staged = self.staged_rows[: slot * self.embed_tokens.dp_size]
             return _gather_engram_rows(staged, num_tokens)
-        return self.staged_rows[:num_tokens]
+        # Microbatches stage their rows at their own token offset.
+        start = dbo_current_ubatch_token_offset()
+        return self.staged_rows[start : start + num_tokens]
 
     def embed(self, hash_ids: torch.Tensor) -> torch.Tensor:
         """Gather heads, returning only local tokens when SP is enabled."""
@@ -1897,10 +2060,22 @@ class Engram(nn.Module):
         """hidden_states: [T, hc_mult, dim]; hash_ids: [T, n_hash_cols] (all
         tokens, pre sequence-parallel shard); token_mask: [T], False shuts
         the gate so those positions pass through untouched."""
-        if self._batch is not None:
-            kv = self.wkv(self._batch.wkv_input(self, hash_ids.shape[0]))
+        early, self._early_kv = self._early_kv, None
+        if early is not None:
+            # Join even a result for other rows, so the side stream never
+            # stays forked from a capture.
+            torch.cuda.current_stream().wait_event(early[3])
+        if early is not None and _same_view(early[0], hash_ids):
+            kv = early[2]
+            if not early[4] and self.wkv.gather_output and self.wkv.tp_size > 1:
+                kv = tensor_model_parallel_all_gather(kv)
         else:
-            kv = self.wkv(self.embed(hash_ids).flatten(-2))
+            chunked_kv = self._chunked_kv(hash_ids)
+            kv = (
+                self.wkv(self._wkv_input(hash_ids))
+                if chunked_kv is None
+                else chunked_kv
+            )
         num_kv_tokens = hash_ids.shape[0]
         assert token_mask is None or token_mask.shape == (num_kv_tokens,)
         if self.use_sequence_parallel:
@@ -1914,6 +2089,95 @@ class Engram(nn.Module):
                 token_mask = token_mask[start : start + num_kv_tokens]
 
         return self._post_wkv(hidden_states, kv, token_mask, num_kv_tokens)
+
+    def _wkv_input(self, hash_ids: torch.Tensor) -> Any:
+        if self._batch is not None:
+            return self._batch.wkv_input(self, hash_ids.shape[0])
+        return self.embed(hash_ids).flatten(-2)
+
+    def start_kv(
+        self,
+        hash_ids: torch.Tensor,
+        stream: torch.cuda.Stream,
+        done: torch.cuda.Event,
+        gather: bool = False,
+    ) -> None:
+        """Run this layer's wkv for `hash_ids` on `stream`, ahead of its
+        `forward` with the same `hash_ids` tensor (VLLM_DSV41_ENGRAM_KV_LOOKAHEAD).
+
+        Without `gather`, the row gather and its collectives run here on the
+        current stream, in layer order; only the local GEMM moves to `stream`,
+        and `forward` runs the output all-gather `wkv` would have. With
+        `gather`, everything runs on `stream`, whose collectives must have a
+        communicator of their own (`PyNcclCommunicator.bind_stream`).
+        """
+        wkv_input = None if gather else self._wkv_input(hash_ids)
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            if gather:
+                wkv_input = self._wkv_input(hash_ids)
+            kv = self.wkv(wkv_input) if gather else self._wkv_local(wkv_input)
+            done.record()
+        # The input stays referenced until `forward` has joined the GEMM.
+        self._early_kv = (hash_ids, wkv_input, kv, done, gather)
+
+    def _wkv_local(self, wkv_input: Any) -> torch.Tensor:
+        """`wkv` without its output all-gather: this rank's columns."""
+        gather_output, self.wkv.gather_output = self.wkv.gather_output, False
+        try:
+            return self.wkv(wkv_input)
+        finally:
+            self.wkv.gather_output = gather_output
+
+    def _chunked_kv(self, hash_ids: torch.Tensor) -> torch.Tensor | None:
+        """`self.wkv(self._wkv_input(hash_ids))` with both TP all-gathers (the
+        heads, then the wkv output) run chunk by chunk on the chunked stream,
+        each beside another chunk's GEMM; None where that does not apply."""
+        chunked = self.chunked_all_reduce
+        num_tokens = hash_ids.shape[0]
+        if (
+            chunked is None
+            or not chunked.applies(num_tokens)
+            or self.embed_tokens.tp_size == 1
+            or self.embed_tokens.dp_size > 1
+            or self.use_sequence_parallel
+            or self._batch is not None
+            or not self.wkv.gather_output
+        ):
+            return None
+        rows = self._ready_rows(num_tokens)
+        main, side = torch.cuda.current_stream(), chunked.stream
+        bounds = chunked.chunks(num_tokens)
+        out = rows.new_empty((num_tokens, self.wkv.output_size))
+        side.wait_stream(main)
+        # Side-stream inputs and outputs stay referenced until the join.
+        heads: list[tuple[torch.Tensor, torch.cuda.Event]] = []
+        partials = []
+
+        def gather_heads(start: int, stop: int) -> None:
+            with torch.cuda.stream(side):
+                gathered = tensor_model_parallel_all_gather(rows[start:stop], dim=1)
+                ready = torch.cuda.Event()
+                ready.record()
+            heads.append((gathered[:, : self.embed_tokens.n_hash_cols], ready))
+
+        # The side stream gathers chunk i + 1's heads before chunk i's output,
+        # so the GEMM of chunk i + 1 does not wait for that output gather.
+        gather_heads(*bounds[0])
+        for i, (start, stop) in enumerate(bounds):
+            if i + 1 < len(bounds):
+                gather_heads(*bounds[i + 1])
+            gathered, ready = heads[i]
+            main.wait_event(ready)
+            partial = self._wkv_local(gathered.flatten(-2))
+            done = torch.cuda.Event()
+            done.record()
+            side.wait_event(done)
+            with torch.cuda.stream(side):
+                out[start:stop].copy_(tensor_model_parallel_all_gather(partial))
+            partials.append(partial)
+        main.wait_stream(side)
+        return out
 
     def _post_wkv(
         self,

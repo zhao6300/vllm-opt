@@ -25,6 +25,7 @@ from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tenso
     CompressedTensorsConfig,
 )
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.modelopt import ModelOptQuantConfigBase
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -359,7 +360,14 @@ class HYV4DFlyModel(nn.Module):
             else config.attn_post_proj_norm is not False
         )
         quant_config = vllm_config.quant_config
-        if isinstance(quant_config, CompressedTensorsConfig):
+        if isinstance(quant_config, ModelOptQuantConfigBase):
+            # The checkpoint keeps the draft BF16 by excluding model.dfly_layers.
+            if not any("dfly_layers" in name for name in quant_config.exclude_modules):
+                raise ValueError(
+                    "DFly requires a ModelOpt checkpoint excluding model.dfly_layers"
+                )
+            quant_config = None
+        elif isinstance(quant_config, CompressedTensorsConfig):
             quant_config = HYV4DFlyQuantizationConfig.for_model(quant_config, prefix)
         elif isinstance(quant_config, Fp8Config):
             quant_config = deepcopy(quant_config)

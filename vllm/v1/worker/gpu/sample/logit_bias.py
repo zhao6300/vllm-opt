@@ -115,6 +115,14 @@ class LogitBiasState(LogitsProcessor):
         self.use_logit_bias[req_idx] = use_logit_bias
         return use_logit_bias
 
+    def only_bans_stop_tokens(self, req_idx: int) -> bool:
+        """Whether the min_tokens ban is all an active request's bias does."""
+        return not (
+            self.num_allowed_token_ids.np[req_idx]
+            or self.num_logit_bias.np[req_idx]
+            or self.restore_when_all_masked.np[req_idx]
+        )
+
     def apply_staged_writes(self) -> None:
         self.num_allowed_token_ids.copy_to_uva()
         self.allowed_token_ids.apply_write()

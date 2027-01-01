@@ -51,11 +51,13 @@ The environment variables:
 | Variable                         | Description                                                           |
 | -------------------------------- | --------------------------------------------------------------------- |
 | `ANTHROPIC_BASE_URL`             | Points to your vLLM server (default port is 8000)                     |
-| `ANTHROPIC_API_KEY`              | Can be any value since vLLM doesn't require authentication by default |
-| `ANTHROPIC_AUTH_TOKEN`           | Is required. Can be any value.                                        |
+| `ANTHROPIC_API_KEY`              | Sent as `x-api-key`. Can be any value unless the server sets `--api-key` |
+| `ANTHROPIC_AUTH_TOKEN`           | Is required. Sent as `Authorization: Bearer`. Can be any value unless the server sets `--api-key` |
 | `ANTHROPIC_DEFAULT_OPUS_MODEL`   | Model name for Opus-tier requests                                     |
 | `ANTHROPIC_DEFAULT_SONNET_MODEL` | Model name for Sonnet-tier requests                                   |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL`  | Model name for Haiku-tier requests                                    |
+
+If the server is started with `--api-key` (or `VLLM_API_KEY`), set either `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` to that key; vLLM accepts a request when either header carries a valid key. Without a valid key, `/v1/messages` answers 401 with an Anthropic `authentication_error`. vLLM does not check the `anthropic-version` header.
 
 !!! tip
     You can add these environment variables to your shell profile (e.g., `.bashrc`, `.zshrc`), Claude Code configuration file (`~/.claude/settings.json`), or create a wrapper script for convenience.

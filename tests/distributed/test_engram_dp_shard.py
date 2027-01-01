@@ -37,9 +37,11 @@ from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed import cleanup_dist_env_and_memory, parallel_state
 from vllm.distributed.engram_pool import EngramPool, rdma, verbs
 from vllm.distributed.engram_pool.group import PeerGroup
+from vllm.distributed.host_table_share import HostShareLock
 from vllm.distributed.parallel_state import (
     get_engram_dp_group,
     get_engram_dp_size,
+    get_world_group,
     init_distributed_environment,
     initialize_model_parallel,
 )
@@ -59,6 +61,7 @@ from vllm.models.deepseek_v41.common.engram import (
     engram_head_shard_rank,
     gather_engram_hashes,
 )
+from vllm.models.hy_v4_flash.common.engram import FlashEmbedding, FlashTableShare
 from vllm.models.qwen4_exp.common import ngram_embedding as ple_ops
 from vllm.platforms import current_platform
 from vllm.utils import host_memory
@@ -152,6 +155,15 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
             [0, 1, 2, 3],
         ),
         ("Qwen4ExpForConditionalGeneration", {}, 2, None, [0, 1]),
+        # HY4 Flash replicas keep private tables unless host_share_dir shares them.
+        ("HYV4FlashForCausalLM", {}, 2, None, [0, 1]),
+        (
+            "HYV4FlashVLForConditionalGeneration",
+            {"host_share_dir": "/dev/shm/engram"},
+            2,
+            [0, 2],
+            [0, 1],
+        ),
     ],
 )
 def test_engram_group_creation_honors_model_and_options(
@@ -251,6 +263,10 @@ def _worker(rank: int, tp_size: int, port: int, store_dir: str) -> None:
             _check_cumem_host_table(failure, packed_fp4)
         for shm_fits in (True, False):
             _check_ple_shared_table(shm_fits)
+        if current_platform.is_cuda():
+            _check_host_shared_table()
+            for dtype in (torch.float8_e4m3fn, torch.bfloat16):
+                _check_flash_host_shared_table(vllm_config, dtype)
         if tp_size == 1:
             _check_pool_tables(store_dir)
 
@@ -699,6 +715,72 @@ def _check_ple_shared_table(shm_fits):
     assert embedding.weight.is_pinned()
     assert torch.all(embedding.weight == expected)
     group.barrier()
+
+
+def _check_host_shared_table():
+    """Two engines in turn map one host_share_dir file per TP shard: the first
+    one's EDP leader loads it, and the second one copies nothing into it."""
+    group = get_engram_dp_group()
+    assert group is not None
+    key = f"table_tp{engram_ops.get_tensor_model_parallel_rank()}"
+    with TemporaryDirectory(dir="/dev/shm") as own_directory:
+        directory = get_world_group().broadcast_object(own_directory)
+        lock = HostShareLock.get(directory, get_world_group())
+        for engine in range(2):
+            lock.enter()
+            storage = engram_ops.HostSharedEngramStorage(
+                directory, key, 8, DIM, BLOCK, group, packed_fp4=True
+            )
+            weight = torch.nn.Parameter(storage.weight, requires_grad=False)
+            weight.engram_vocab_start = 0
+            # Every rank of each engine offers different rows.
+            offered = 10 * engine + group.rank_in_group + 1
+            storage.load_weight(weight, torch.full_like(weight, offered))
+            storage.publish()
+            lock.leave()
+            assert torch.all(weight == 1)
+            views = storage.get_views(weight, storage.weight_scale_inv)
+            assert torch.all(views[0] == 1)
+            with pytest.raises(RuntimeError, match="weight reload"):
+                storage.load_weight(weight, torch.zeros_like(weight))
+        get_world_group().barrier()
+
+
+def _check_flash_host_shared_table(vllm_config, dtype):
+    """Two HY4 Flash engines in turn: DP replicas keep one file per tensor, the
+    writer alone fills it, and the others may load the tensors in any order."""
+    group = get_engram_dp_group()
+    assert group is not None
+    rows = sum(HEAD_SIZES)
+    model_config = SimpleNamespace(model="org/flash", model_weights="", revision=None)
+    with TemporaryDirectory(dir="/dev/shm") as own_directory:
+        directory = get_world_group().broadcast_object(own_directory)
+        lock = HostShareLock.get(directory, get_world_group())
+        for engine in range(2):
+            lock.enter()
+            with set_current_vllm_config(vllm_config):
+                share = FlashTableShare(directory, model_config, 1)
+            embedding = FlashEmbedding(HEAD_SIZES, DIM, None, True, share)
+            # Every rank of each engine offers different rows.
+            offered = 10 * engine + group.rank_in_group + 1
+            weights = [("embedding.weight", torch.full((rows, DIM), offered * 1.0))]
+            weights[0] = (weights[0][0], weights[0][1].to(dtype))
+            if dtype == torch.float8_e4m3fn:
+                scales = torch.full((rows,), offered * 1.0, dtype=torch.bfloat16)
+                weights.append(("embedding.weight_scale_inv", scales))
+            if group.rank_in_group % 2:
+                weights.reverse()
+            embedding.load_weights(weights)
+            embedding.process_weights_after_loading()
+            lock.leave()
+            table, table_scales = embedding.tables()
+            assert table.shape == (embedding.vocab_end - embedding.vocab_start, DIM)
+            assert table.dtype == dtype
+            assert torch.all(table.float() == 1)
+            assert table_scales is None or torch.all(table_scales == 1)
+            with pytest.raises(RuntimeError, match="weight reload"):
+                embedding.load_weights(weights)
+        get_world_group().barrier()
 
 
 def _check_cumem_host_table(failure, packed_fp4):
@@ -1224,17 +1306,29 @@ def test_engram_tables_too_large_for_shm_are_not_shared(monkeypatch, query_fails
     def query(*args, **kwargs):
         raise OSError("statvfs failed")
 
+    warnings: list[str] = []
+
+    def capture(msg, *args):
+        warnings.append(msg % args)
+
     monkeypatch.setattr(engram_ops, "get_engram_dp_size", lambda: 2)
     monkeypatch.setattr(
         engram_ops,
         "get_engram_dp_group",
         lambda: SimpleNamespace(rank_in_group=0, broadcast_object=broadcast),
     )
+    monkeypatch.setattr(engram_ops.logger, "warning_once", capture)
     if query_fails:
         monkeypatch.setattr(engram_ops, "check_shm_free_space", query)
     layout = SimpleNamespace(num_embeddings=(1 << 50,), head_dim=DIM, row_bytes=DIM)
     assert not engram_ops.can_share_engram_tables(layout)
     assert len(broadcasts) == 1 and broadcasts[0] is not None
+    # The fallback must state what it costs and how to unblock the shared pool,
+    # not just repeat that /dev/shm is too small.
+    assert len(warnings) == 1
+    assert "2 co-located DP replicas" in warnings[0]
+    assert "exchanges n-gram ids" in warnings[0]
+    assert "--shm-size=" in warnings[0] and "--ipc=host" in warnings[0]
 
 
 @pytest.mark.parametrize(

@@ -299,6 +299,14 @@ class PyNcclCommunicator:
         assert self.group is not None
         self._stream_comms[stream_handle] = PyNcclCommunicator(self.group, self.device)
 
+    def on_bound_stream(self) -> bool:
+        """Whether the current stream has its own communicator (`bind_stream`)."""
+        return (
+            not self.disabled
+            and bool(self._stream_comms)
+            and self._stream_handle(current_stream()) in self._stream_comms
+        )
+
     def _resolve_stream(
         self, stream: torch.Stream | None
     ) -> tuple[ncclComm_t, cudaStream_t]:

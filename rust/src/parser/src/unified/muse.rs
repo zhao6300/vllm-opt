@@ -1065,6 +1065,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         for value in [
             "25",
@@ -1168,6 +1169,7 @@ mod tests {
             }),
             strict: None,
             defer_loading: None,
+            definition: None,
         }
     }
 
@@ -1804,6 +1806,7 @@ mod tests {
             parameters: json!({"type": "object"}),
             strict: None,
             defer_loading: None,
+            definition: None,
         });
         let mut parser = MuseUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
         let emitted = [
@@ -1859,6 +1862,7 @@ mod tests {
                 "command": {"type": "string"}, "n": {"type": "integer"}}}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let mut parser = MuseUnifiedParser::new(&tools, Arc::new(tokenizer())).unwrap();
         let text = format!(

@@ -23,6 +23,7 @@ Engram layers are declared by the checkpoint, not chosen at serve time:
 | `DeepseekV41ForCausalLM` | `engram_layer_ids` | e.g. `deepseek-ai/DeepSeek-V4.1-Flash` |
 | `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration` | `ple_layer_ids` | same mechanism, called PLE |
 | `Qwen4MoeForConditionalGeneration` | `ple_layer_ids` | same as Qwen4Exp |
+| `HYV4FlashForCausalLM` / `HYV4FlashVLForConditionalGeneration` | `engram_layer_ids` | HY4 Flash and HY4.1 Flash; no `dp_shared_memory`, share with `host_share_dir` |
 
 Passing `--engram-config` for a model without n-gram embedding layers fails at
 startup. Engram runs on CUDA-alike platforms, and on XPU for the Qwen4Exp and
@@ -197,6 +198,56 @@ on affected amdgpu drivers (for example 6.16.6) the tables' host memory is not
 freed after the replicas exit, until reboot
 ([ROCm/rocm-systems#13573](https://github.com/ROCm/rocm-systems/issues/13573)).
 Any HIP VMM failure falls back to `/dev/shm` on every replica.
+
+## Sharing host tables across engines (Qwen4Exp, DeepSeek V4.1, HY4 Flash)
+
+`dp_shared_memory` shares tables only within one engine, whose DP replicas of
+an MoE model step in lockstep. To share Qwen4Exp PLE, DeepSeek V4.1 Engram or
+HY4 Flash Engram tables between engines that run independently on one node,
+such as two instances behind a load balancer, give each of them the same
+`host_share_dir` on a tmpfs:
+
+```bash
+# Every engine of the node:
+vllm serve <checkpoint> --engram-config '{"host_share_dir": "/dev/shm/vllm-engram"}'
+```
+
+Each table becomes one file in the directory, keyed by the checkpoint and the
+table's rows. An engine holds the directory's lock from building its first
+table until all its ranks have published their tables after loading: it maps
+the tables whose file exists and fills the others. Engines that start
+meanwhile wait for the lock at model construction, then map the files and
+skip loading those tables, so a cold start of several engines loads one after
+the other. The wait is bounded by `--cpu-distributed-timeout-seconds`
+(30 minutes by default). Lookups then run as with `cpu_offload`, with no
+collective between the engines. Host memory drops from one table copy per
+engine to one per node (per TP shard: engines with the same TP size share each
+rank's shard, whatever their DP size).
+
+- The files stay after the engines exit, so a restart maps them again instead
+  of loading. Delete the directory, with every engine stopped, to free the
+  memory.
+- The key covers the checkpoint path, `--revision`, the sizes and modification
+  times of a local checkpoint's safetensors files, and the table's shape and
+  rows. For a Hub model without a pinned `--revision`, empty the directory
+  when its weights change.
+- A writer that crashes releases the lock and leaves no published file. Its
+  temporary files keep their memory until the next engine removes them and
+  fills the table again.
+- In containers, the engines need a shared IPC namespace (`--ipc=host`) or a
+  shared tmpfs mount, and `/dev/shm` must hold the tables.
+- Requires an engine on a single node, CUDA with UVA, `cpu_offload`, and
+  `--load-format` `auto`, `safetensors` or `pt`. It replaces
+  `dp_shared_memory` and cannot be combined with `disk_offload`, `use_thp` or
+  `peer_group_size`. Weight reload is unsupported.
+- A DeepSeek V4.1 or HY4 Flash engine with several DP replicas needs no other
+  setting: one replica loads each file and the others map it, so HY4 Flash
+  replicas stop holding a private copy each. Prefill context parallelism is
+  unsupported.
+- If the directory cannot hold a table, or registering it fails, a Qwen4Exp
+  engine logs a warning and keeps a private table. A DeepSeek V4.1 or HY4
+  Flash engine fails to start, since a private copy per DP replica may exhaust
+  host memory.
 
 ## Splitting tables across engines (DeepSeek V4.1)
 

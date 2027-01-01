@@ -124,3 +124,15 @@ def test_cutedsl_mxfp8_autotune_small_m(m: int, k: int, backend: str) -> None:
         backend=backend,
     )
     torch.testing.assert_close(kernel.apply_weights(layer, x), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("backend", ["cutlass", "auto"])
+@pytest.mark.parametrize("m", [1, 64])
+@torch.inference_mode()
+def test_mxfp8_linear_numerics_by_backend(
+    backend: str, m: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`VLLM_MXFP8_GEMM_BACKEND` must stay numerically valid, not just run."""
+    monkeypatch.setattr("vllm.envs.VLLM_MXFP8_GEMM_BACKEND", backend)
+    config = Mxfp8LinearLayerConfig(weight_shape=(1792, 5120))
+    _check_linear_numerics(FlashInferCutlassMxfp8LinearKernel(config), m)

@@ -30,6 +30,7 @@ from ..common.ngram_embedding import (
     Qwen4ExpPLEEmbedding,
     Qwen4ExpPLEEmbeddingMethod,
     Qwen4ExpPLEFp8EmbeddingMethod,
+    Qwen4ExpPLEHostShareEmbedding,
     Qwen4ExpPLENvFp4EmbeddingMethod,
     Qwen4ExpPLEPinnedHostEmbedding,
     Qwen4ExpPLESharedHostEmbedding,
@@ -50,6 +51,7 @@ __all__ = [
     "Qwen4ExpPLEDiskOffloadEmbedding",
     "Qwen4ExpPLEFp8EmbeddingMethod",
     "Qwen4ExpPLEHostMemoryEmbedding",
+    "Qwen4ExpPLEHostShareEmbedding",
     "Qwen4ExpPLEHostStagedEmbedding",
     "Qwen4ExpPLENvFp4EmbeddingMethod",
     "Qwen4ExpPLEPinnedHostEmbedding",
@@ -439,6 +441,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if engram_config is not None and engram_config.peer_group_size
             else Qwen4ExpPLEDiskOffloadEmbedding
             if engram_config is not None and engram_config.disk_offload
+            else Qwen4ExpPLEHostShareEmbedding
+            if engram_config is not None and engram_config.host_share_dir is not None
             else Qwen4ExpPLESharedHostEmbedding
             if engram_config is not None
             and engram_config.dp_shared_memory
@@ -447,6 +451,8 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if engram_config is not None and engram_config.cpu_offload
             else Qwen4ExpPLEDeviceEmbedding
         )
+        if embedding_cls is Qwen4ExpPLEHostShareEmbedding and not is_uva_available():
+            raise RuntimeError("Engram host_share_dir requires UVA support")
         if (
             issubclass(embedding_cls, Qwen4ExpPLEPinnedHostEmbedding)
             and not is_uva_available()

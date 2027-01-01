@@ -5,7 +5,7 @@ use vllm_tokenizer::DecodedText;
 use xgrammar_structural_tag::Model;
 use xgrammar_structural_tag::format::Format;
 
-use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig};
+use super::qwen_coder::{Qwen3CoderToolParser, QwenCoderConfig, SCHEMA_ARGUMENTS};
 use super::{Result, ToolParser, ToolParserContext, ToolParserOutput};
 use crate::output_grammar::{self, OutputGrammarContext};
 
@@ -17,6 +17,8 @@ const STEP5_CONFIG: QwenCoderConfig = QwenCoderConfig {
     tool_call_end: "</tool_call>",
     trim_parameter_newlines: true,
     structural_tag_builder: Some(&Model::Qwen3Coder),
+    drop_text_after_calls: false,
+    convert_arguments: SCHEMA_ARGUMENTS,
 };
 
 /// Step-5 uses Qwen Coder's inner XML grammar with bare tool-call boundaries.
@@ -89,6 +91,7 @@ mod tests {
             }}),
             strict: None,
             defer_loading: None,
+            definition: None,
         }];
         let call = "<tool_call>\n<function=convert>\n<parameter=flag>\nTrue\n</parameter>\n<parameter=empty>\nNone\n</parameter>\n<parameter=text>\nNone\n</parameter>\n<parameter=payload>\n{\"city\":\"杭州\"}\n</parameter>\n</function>\n</tool_call>";
         let input = format!("answer\n\n{call}{call}");

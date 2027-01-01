@@ -367,9 +367,10 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
         if str(target.dtype) != "torch.bfloat16":
             raise ValueError("DFly requires a BF16 target dtype")
         checkpoint_quantized = target.quantization in ("fp8", "compressed-tensors")
+        modelopt = target.quantization == "modelopt_fp4"
         if checkpoint_quantized:
             _validate_dfly_quantization(target.model_arch_config.quantization_config)
-        elif target.quantization == "modelopt_fp4":
+        elif modelopt:
             # ModelOpt NVFP4 target; its exclude list keeps the draft layers BF16
             pass
         elif target.quantization is not None:
@@ -396,8 +397,11 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
             ):
                 raise ValueError("DFly must use the checkpoint's quantization")
             _validate_dfly_quantization(draft.model_arch_config.quantization_config)
-        elif draft.quantization is not None or spec.quantization is not None:
-            raise ValueError("DFly does not support quantized draft weights")
+        else:
+            # A ModelOpt draft reads the target's config; the model builds it BF16.
+            allowed = {None, target.quantization} if modelopt else {None}
+            if draft.quantization not in allowed or spec.quantization not in allowed:
+                raise ValueError("DFly does not support quantized draft weights")
         parallel = spec.target_parallel_config
         cls.verify_target_parallel_config(spec)
         if spec.draft_tensor_parallel_size not in (None, parallel.tensor_parallel_size):

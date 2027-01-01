@@ -15,9 +15,32 @@ from vllm.parser.deepseek_v4 import (
 from vllm.parser.engine.parser_engine_config import ParserEngineConfig
 
 DSML_TOOL_START = "<｜DSML｜ calls>"
-# V4's ``tool_calls`` wrapper name with V4.1's spacing (#62051).
-DSML_TOOL_START_VARIANTS: tuple[str, ...] = ("<｜DSML｜ tool_calls>",)
+# Wrapper spellings the model emits when it drifts between checkpoints: V4's
+# unspaced names (#56141, #62051), V3.2's ``function_calls``, and V4.1's
+# canonical name without the space.
+DSML_TOOL_START_VARIANTS: tuple[str, ...] = (
+    "<｜DSML｜ tool_calls>",
+    "<｜DSML｜tool_calls>",
+    "<｜DSML｜ toolcalls>",
+    "<｜DSML｜toolcalls>",
+    "<｜DSML｜ tool>",
+    "<｜DSML｜tool>",
+    "<｜DSML｜ function_calls>",
+    "<｜DSML｜function_calls>",
+    "<｜DSML｜calls>",
+)
 DSML_TOOL_END = "</｜DSML｜ calls>"
+DSML_TOOL_END_VARIANTS: tuple[str, ...] = (
+    "</｜DSML｜ tool_calls>",
+    "</｜DSML｜tool_calls>",
+    "</｜DSML｜ toolcalls>",
+    "</｜DSML｜toolcalls>",
+    "</｜DSML｜ tool>",
+    "</｜DSML｜tool>",
+    "</｜DSML｜ function_calls>",
+    "</｜DSML｜function_calls>",
+    "</｜DSML｜calls>",
+)
 DSML_INVOKE_PREFIX = '<｜DSML｜ invoke name="'
 DSML_INVOKE_END = "</｜DSML｜ invoke>"
 DSML_PARAM_START = "<｜DSML｜ parameter"
@@ -47,9 +70,10 @@ def deepseek_v41_config(thinking: bool = False) -> ParserEngineConfig:
         terminals={
             **config.terminals,
             **terminal_overrides,
-            # terminal_overrides keeps a single TOOL_START spelling because
+            # terminal_overrides keeps a single spelling because
             # token_id_terminals below reuses it; add the variants only here.
             "TOOL_START": (DSML_TOOL_START, *DSML_TOOL_START_VARIANTS),
+            "TOOL_END": (DSML_TOOL_END, *DSML_TOOL_END_VARIANTS),
         },
         token_id_terminals={
             key: terminal_overrides.get(key, value)

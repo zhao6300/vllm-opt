@@ -24,13 +24,17 @@ backbone forward AND the sequential Markov sampling.
 
 Under batch-sharded sampling, draft steps also shard the sequential sampling
 across TP ranks: each rank runs the Markov loop only for the requests it owns
-(the same owners as verification), see `_sample_sequential_sharded`.
+(the same owners as verification), see `_sample_sequential_sharded`. Under
+vocabulary-sharded sampling (vocab_shard.py), every rank runs the loop for every
+request over its own columns of the vocabulary.
 """
 
 from typing import Any
 
 import torch
+import torch.nn.functional as F
 
+import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed.device_communicators.base_device_communicator import (
@@ -40,19 +44,29 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
 from vllm.utils.math_utils import cdiv
 from vllm.v1.worker.gpu.sample.batch_shard import (
+    all_gather_dim0,
     all_to_all_vocab_shards,
     batch_sharded_sampling_enabled,
 )
 from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
 from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.draft_logits import DraftLogitsCache
 from vllm.v1.worker.gpu.spec_decode.dspark.utils import load_dspark_model
+from vllm.v1.worker.gpu.vocab_shard import (
+    VocabShard,
+    plain_vocab_shard,
+    shard_gumbel_sample,
+    vocab_sharded_sampling_shard,
+)
 
 logger = init_logger(__name__)
 
 
 class DSparkSpeculator(DFlashSpeculator):
     _speculator_name = "DSpark"
+    # Set when drafting is vocabulary-sharded.
+    vocab_shard: VocabShard | None = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
@@ -93,17 +107,55 @@ class DSparkSpeculator(DFlashSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         super().load_model(target_model)
         tp_size = get_tp_group().world_size
-        if tp_size > 1 and batch_sharded_sampling_enabled(
-            self.vllm_config, target_model
+        if (
+            self.vocab_shard is None
+            and tp_size > 1
+            and batch_sharded_sampling_enabled(self.vllm_config, target_model)
         ):
             self._try_enable_sharded_sequential_sampling()
 
         self._fuse_markov_bias = (
             self.draft_logits is not None
+            and (self.vocab_shard is None or envs.VLLM_VOCAB_SHARDED_SAMPLING_OPT)
             and self._d2t_scatter_index is None
             and self.draft_watermarker is None
             and self.acceptance_estimator is None
             and not hasattr(self.model, "apply_output_logit_transform")
+        )
+
+    def _init_draft_logits(self, target_model: torch.nn.Module) -> None:
+        shard = vocab_sharded_sampling_shard(self.vllm_config, target_model)
+        # These read or write full-vocabulary draft logits.
+        model_hooks = (
+            "sample_sequential",
+            "sample_markov_chain",
+            "apply_output_logit_transform",
+        )
+        if shard is not None and (
+            self.use_acceptance_estimator
+            or self._draft_topk is not None
+            or self._d2t_scatter_index is not None
+            or any(hasattr(self.model, hook) for hook in model_hooks)
+            or not hasattr(self.model, "compute_draft_logits_local")
+            or plain_vocab_shard(self.model, self.vocab_size) != shard
+        ):
+            logger.warning_once(
+                "VLLM_VOCAB_SHARDED_SAMPLING is off: this DSpark configuration "
+                "needs full-vocabulary draft logits."
+            )
+            shard = None
+        if shard is None:
+            super()._init_draft_logits(target_model)
+            return
+        self.vocab_shard = shard
+        dtype, fill = self.draft_logits_spec(self.vllm_config)
+        self.draft_logits = DraftLogitsCache(
+            self.max_num_reqs,
+            self.num_speculative_steps,
+            shard.width,
+            dtype=dtype,
+            fill=fill,
+            device=self.device,
         )
 
     def _try_enable_sharded_sequential_sampling(self) -> None:
@@ -228,6 +280,20 @@ class DSparkSpeculator(DFlashSpeculator):
                 logits_cache_col=self._step_cols[step],
                 use_fp64=self.use_fp64_gumbel,
             )
+        if self.vocab_shard is not None:
+            return shard_gumbel_sample(
+                logits,
+                idx_map,
+                self.temperature,
+                self.seeds,
+                sample_pos - 1,
+                self.vocab_shard,
+                is_drafting=True,
+                use_fp64=self.use_fp64_gumbel,
+                logits_cache=self.draft_logits.values,
+                logits_cache_col=self._step_cols[step],
+                bias=bias,
+            )
         return gumbel_sample(
             logits,
             idx_map,
@@ -258,6 +324,17 @@ class DSparkSpeculator(DFlashSpeculator):
             return self.model.markov_step(prev, draft_hidden, state)
         return self.model.markov_embed(prev), None
 
+    def _markov_bias(self, markov_embed: torch.Tensor) -> torch.Tensor:
+        """`model.markov_bias` over the columns this rank samples."""
+        shard = self.vocab_shard
+        if shard is None:
+            return self.model.markov_bias(markov_embed)
+        columns = slice(shard.start, shard.start + shard.width)
+        weight = getattr(self.model, "markov_bias_weight", lambda: None)()
+        if weight is None:
+            return self.model.markov_bias(markov_embed)[:, columns]
+        return F.linear(markov_embed.to(weight.dtype), weight[columns])
+
     def _model_sample_sequential(
         self, num_reqs: int, head_hidden: torch.Tensor
     ) -> bool:
@@ -284,7 +361,12 @@ class DSparkSpeculator(DFlashSpeculator):
         # Per-(req, position) head hidden, ordered (req, step).
         sample_hidden = head_hidden[self.sample_indices[:num_sample]]
         # Draft-vocab logits; sampled ids are remapped to target vocab below.
-        base_logits = self.model.compute_draft_logits(sample_hidden)
+        compute_logits = (
+            self.model.compute_draft_logits
+            if self.vocab_shard is None
+            else self.model.compute_draft_logits_local
+        )
+        base_logits = compute_logits(sample_hidden)
         vocab_size = base_logits.shape[-1]
         base_logits = base_logits.view(num_reqs, n_spec, vocab_size)
 
@@ -345,7 +427,7 @@ class DSparkSpeculator(DFlashSpeculator):
             markov_embed, state = self._markov_step(prev, hidden_by_step[:, i], state)
             if self.use_confidence_head:
                 markov_embeds.append(markov_embed)
-            bias = self.model.markov_bias(markov_embed)
+            bias = self._markov_bias(markov_embed)
             logits_i = base_logits[:, i]
             # The kernel rounds the sum to the logits dtype, as `logits + bias`
             # does only when the dtypes match.
@@ -386,11 +468,11 @@ class DSparkSpeculator(DFlashSpeculator):
 
         Request i is owned by rank shard_owner(i), as in DraftLogitsCache, so no
         rank owns more than cdiv(num_reqs, tp_size) requests. Each rank computes
-        vocab-shard base logits for every request, in owner-sorted order. An
-        all-to-all then gives each rank the full-vocab rows of the requests it
-        owns, the Markov loop runs on just those rows, and an all-gather returns
-        the drafts in batch order. All shapes depend only on num_reqs, so the
-        step can be captured.
+        vocab-shard base logits for every request, in owner-sorted order. The
+        logits are then redistributed so each rank has the full-vocab rows of
+        the requests it owns, the Markov loop runs on just those rows, and an
+        all-gather returns the drafts in batch order. All shapes depend only on
+        num_reqs, so the step can be captured.
         """
         assert self._sharded_sequential_comm is not None
         tp_group = get_tp_group()
@@ -398,56 +480,62 @@ class DSparkSpeculator(DFlashSpeculator):
         n_spec = self.num_speculative_steps
         capacity = cdiv(num_reqs, tp_size)
         # Rank r owns requests r, r + tp_size, r + 2 * tp_size, ...
-        send_reqs = torch.arange(capacity, device=self.device) * tp_size + torch.arange(
-            tp_size, device=self.device
-        ).unsqueeze(-1)
-        # Mark padding slots with -1.
-        send_reqs = torch.where(send_reqs < num_reqs, send_reqs, -1)
+        counts = [(num_reqs - r + tp_size - 1) // tp_size for r in range(tp_size)]
         req_idxs = torch.arange(num_reqs, device=self.device)
-        # Inverse of send_reqs (ignoring padding), used for restoring the
-        # all-gathered drafts/confidences into the original request order.
-        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
+        # Owner-sorted order: rank r's requests, in batch order.
+        send_reqs = torch.cat(
+            [
+                torch.arange(r, num_reqs, tp_size, device=self.device)
+                for r in range(min(tp_size, num_reqs))
+            ]
+        )
+        send_rows = send_reqs.unsqueeze(-1) * n_spec + self._step_cols
 
         # Re-shard the draft logits from the vocab dimension to the batch dimension.
         # Afterwards, each rank holds the full-vocab logits of its own requests.
-        # Padding slots read request 0's rows, and their results are discarded.
-        send_rows = send_reqs.clamp(min=0).unsqueeze(-1) * n_spec + self._step_cols
         send_hidden = head_hidden[self.sample_indices[send_rows.flatten()]]
         local_logits = self.model.compute_draft_logits_local(send_hidden)
-        num_local_rows = capacity * n_spec
+        num_local_rows = counts[tp_rank] * n_spec
         base_logits = all_to_all_vocab_shards(
-            local_logits, [num_local_rows] * tp_size, num_local_rows
-        ).view(capacity, n_spec, -1)[..., : self.model.logits_processor.org_vocab_size]
+            local_logits,
+            [count * n_spec for count in counts],
+            num_local_rows,
+        ).view(counts[tp_rank], n_spec, local_logits.shape[-1] * tp_size)[
+            ..., : self.model.logits_processor.org_vocab_size
+        ]
 
         # Sample draft tokens for the locally assigned requests.
-        local_reqs = send_reqs[tp_rank]
-        local_rows = send_rows[tp_rank]
+        local_reqs = req_idxs[tp_rank::tp_size]
+        local_rows = local_reqs.unsqueeze(-1) * n_spec + self._step_cols
         local_tokens = self.draft_tokens.new_empty(capacity, n_spec)
-        local_hidden = send_hidden.view(tp_size, capacity * n_spec, -1)[tp_rank]
-        confidence = self._sample_markov_chain(
-            base_logits,
-            local_hidden,
-            self.input_buffers.input_ids[self._anchor_idx[local_reqs.clamp(min=0)]],
-            # Empty slots are inert: no draft logits cache writes.
-            torch.where(
-                local_reqs.view(-1, 1) >= 0, self.sample_idx_mapping[local_rows], -1
-            ),
-            self.sample_pos[local_rows],
-            local_tokens,
-        )
+        confidence: torch.Tensor | None = None
+        if num_local_rows > 0:
+            start = sum(counts[:tp_rank]) * n_spec
+            confidence = self._sample_markov_chain(
+                base_logits,
+                send_hidden[start : start + num_local_rows],
+                self.input_buffers.input_ids[self._anchor_idx[local_reqs]],
+                self.sample_idx_mapping[local_rows],
+                self.sample_pos[local_rows],
+                local_tokens[: counts[tp_rank]],
+            )
 
         # Gather the draft tokens and confidences sampled by each rank.
         packed = local_tokens
-        if confidence is not None:
-            packed = torch.cat(
-                [local_tokens, confidence.float().view(torch.int32).long()], dim=1
+        if self.use_confidence_head:
+            conf = torch.zeros(
+                capacity, n_spec, dtype=torch.float32, device=self.device
             )
-        gathered = self._sharded_sequential_comm.all_gather(packed.contiguous(), dim=0)
+            if confidence is not None:
+                conf[: counts[tp_rank]] = confidence.float()
+            packed = torch.cat([local_tokens, conf.view(torch.int32).long()], dim=1)
+        gathered = all_gather_dim0(packed.contiguous())
 
         # Write the output draft tokens and confidences.
+        gathered_src_idxs = (req_idxs % tp_size) * capacity + req_idxs // tp_size
         packed = gathered[gathered_src_idxs]
         self.draft_tokens[:num_reqs] = packed[:, :n_spec]
-        if confidence is not None:
+        if self.use_confidence_head:
             self.draft_token_confidence_probs[:num_reqs] = (
                 packed[:, n_spec:].int().view(torch.float32)
             )

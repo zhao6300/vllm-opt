@@ -305,6 +305,7 @@ async fn run_mm_processor_with_engine(
         model_name: args.model.clone(),
         client_index: 0,
         engine_stats_enabled: true,
+        expose_deployment_info: false,
         assign_kv_event_addresses: false,
     })
     .await
@@ -699,6 +700,7 @@ mod tests {
         .unwrap();
         let ChatMessage::User {
             content: ChatContent::Parts(parts),
+            ..
         } = &req.messages[0]
         else {
             panic!("expected multipart user message");

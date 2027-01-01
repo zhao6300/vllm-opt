@@ -18,6 +18,8 @@ from vllm.model_executor.layers.fusion.quant_activation import (
 from vllm.model_executor.layers.quantization.utils.quant_utils import kMxfp8Dynamic
 from vllm.platforms import current_platform
 
+from .b12x_wo import b12x_wo_projection
+
 
 def _fused_wo_a_max_tokens(layer: nn.Module) -> int:
     max_tokens = getattr(layer, "_fused_wo_a_token_limit", None)
@@ -94,9 +96,15 @@ def dsv41_o_proj(
     `wo_b_proj` replaces `layer._wo_b_proj`. With `early_trigger`, the
     fused WO-A launches `wo_b_proj` (PDL) right after its TMEM allocation,
     for a `wo_b_proj` that loads its weights before its grid wait."""
-    wo_b_proj = wo_b_proj or layer._wo_b_proj
     o = attn_out[:, : layer.n_local_heads, :]
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
+    if wo_b_proj is None and isinstance(o, torch.Tensor):
+        # SM12x opt-in (VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ); None falls
+        # back. A caller's own wo_b_proj keeps the stock path.
+        out = b12x_wo_projection(layer, o, positions, cos_sin_cache)
+        if out is not None:
+            return out
+    wo_b_proj = wo_b_proj or layer._wo_b_proj
     if 1 <= o.shape[0] <= _fused_wo_a_max_tokens(layer) and _can_fuse_wo_a(layer):
         from .fused_wo_a import _FUSED_WO_A_KERNEL
 
