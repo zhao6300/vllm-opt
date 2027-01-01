@@ -40,8 +40,8 @@ def git(*args: str) -> str:
 
 
 def exists(ref: str, path: str) -> bool:
-    check = subprocess.run(["git", "cat-file", "-e", f"{ref}:{path}"], capture_output=True)
-    return check.returncode == 0
+    check = ["git", "cat-file", "-e", f"{ref}:{path}"]
+    return subprocess.run(check, capture_output=True).returncode == 0
 
 
 def show(ref: str, path: str) -> str | None:
@@ -166,8 +166,13 @@ def main() -> int:
     for name in fork_vars:
         before, after = uses(prev, name), uses(merged, name)
         if name not in defined or after < before:
-            env_issues.append(f"  {name}: defined={name in defined}, uses {before} -> {after}")
-    print(f"\n== fork env vars: {len(fork_vars)}, undefined or used less: {len(env_issues)}")
+            env_issues.append(
+                f"  {name}: defined={name in defined}, uses {before} -> {after}"
+            )
+    print(
+        f"\n== fork env vars: {len(fork_vars)},"
+        f" undefined or used less: {len(env_issues)}"
+    )
     print("\n".join(env_issues))
 
     listed = missing or revived_files or lost or revived or env_issues
