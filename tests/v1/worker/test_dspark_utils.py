@@ -437,6 +437,7 @@ def test_dspark_draft_logits_stay_replicated_under_pcp(monkeypatch, pcp_size: in
         parallel_config=target_parallel,
         speculative_config=speculative_config,
         model_config=SimpleNamespace(head_dtype=torch.float32),
+        pp_num_microbatches=1,
     )
 
     class _StopInit(Exception):

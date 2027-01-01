@@ -157,6 +157,7 @@ fn request_level_tools_are_lowered_as_synthetic_leading_system_message() {
         }),
         strict: None,
         defer_loading: None,
+        definition: None,
     }];
     let mut request = ChatRequest {
         request_id: "deepseek-v32-tools".to_string(),
@@ -195,6 +196,7 @@ fn developer_turn_may_carry_only_tools() {
         parameters: json!({"type": "object"}),
         strict: None,
         defer_loading: None,
+        definition: None,
     };
     let request = thinking_request(vec![ChatMessage::tool_declaration(vec![tool])]);
 

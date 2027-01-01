@@ -164,6 +164,7 @@ fn server_config(model_dir: &Path, socket: &Path) -> ServerConfig {
         max_logprobs: None,
         api_server_options: ApiServerOptions {
             server_dev_mode: true,
+            expose_deployment_info: true,
             ..ApiServerOptions::default()
         },
         fingerprint_mode: Default::default(),

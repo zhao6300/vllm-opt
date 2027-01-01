@@ -1,0 +1,4 @@
+interface:
+  display_name: "Port Onto Upstream"
+  short_description: "Port the DSv4.1 SM120 fork branch onto the latest upstream vLLM main."
+  default_prompt: "Use $port-onto-upstream to port the newest port branch onto the latest upstream main."

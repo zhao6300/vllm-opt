@@ -15,6 +15,7 @@ use crate::tool::{Result, ToolParserError};
 pub(crate) mod marker;
 pub(crate) mod recursion;
 
+pub(crate) use marker::parse_any_marker;
 pub use marker::{
     Attributed, AttributedExt, Marker, MarkerLike, MarkerStream, MarkerToken,
     attributed_with_markers,
@@ -102,24 +103,6 @@ pub(crate) fn scan_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
         from = at + 1;
     }
     Ok(Scan::Clear(start + input.eof_offset()))
-}
-
-/// Match any of `markers` at the cursor without consuming it.
-///
-/// Markers are tried in order like an `alt` over them: the first that matches
-/// or needs more input decides, and an empty list never matches.
-pub fn peek_markers<'i, I: MarkerStream<'i>, M: MarkerLike>(
-    input: &I,
-    markers: &[M],
-) -> ModalResult<()> {
-    for marker in markers {
-        match marker.as_marker().parse_next(&mut input.clone()) {
-            Ok(_) => return Ok(()),
-            Err(ErrMode::Backtrack(_)) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(ErrMode::Backtrack(ContextError::new()))
 }
 
 /// Parse a safe text run before the next marker.

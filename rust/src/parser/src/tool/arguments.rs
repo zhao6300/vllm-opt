@@ -164,10 +164,9 @@ impl ArgumentsWriter {
     }
 
     /// Start a streamed argument whose fragments are JSON text appended
-    /// unchanged, which nothing checks. No parser uses it: JSON the model
-    /// writes may be malformed, so parsers buffer it for
-    /// [`write_json`](Self::write_json).
-    #[allow(dead_code)]
+    /// unchanged, which nothing checks. JSON the model writes may be
+    /// malformed, so parsers buffer it for [`write_json`](Self::write_json);
+    /// a stream cut inside a value appends the buffered part through this.
     pub(crate) fn open_raw_json(&mut self, key: &str) {
         self.open(key, ValueSyntax::Json);
     }

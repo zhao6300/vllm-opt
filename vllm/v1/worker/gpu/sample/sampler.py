@@ -65,13 +65,13 @@ class Sampler:
 
         lp_req_state = LogitsProcRequestState.from_request_state(req_states)
         self.penalties_state = PenaltiesState(vllm_config, lp_req_state)
-        logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
+        self.logit_bias_state = LogitBiasState(vllm_config, lp_req_state)
         bad_words_state = BadWordsState(vllm_config, lp_req_state)
 
         # List order is pipeline order: bias adds, penalties scale, so the
         # two do not commute.
         self.logits_processors: list[LogitsProcessor] = [
-            logit_bias_state,
+            self.logit_bias_state,
             self.penalties_state,
             bad_words_state,
             *custom_logits_processors,
@@ -88,6 +88,8 @@ class Sampler:
         # Whether processing may leave -inf in a request's logits (filters,
         # forcing, logits processors) rather than only scale them.
         self.may_mask_logits = np.zeros(max_num_reqs, dtype=bool)
+        # Whether the min_tokens ban on stop tokens is all that may mask them.
+        self.masks_only_stop_tokens = np.zeros(max_num_reqs, dtype=bool)
         self.num_speculative_tokens = num_speculative_tokens
         self.return_sampling_mask = return_sampling_mask
         self.use_flashinfer = (
@@ -102,8 +104,17 @@ class Sampler:
         needs_processing = self.sampling_states.add_request(req_idx, sampling_params)
         may_mask = self.sampling_states.masks_logits(req_idx)
         may_mask |= self.thinking_budget_state.add_request(req_idx, sampling_params)
-        for processor in self.logits_processors:
-            may_mask |= processor.add_request(req_idx, sampling_params)
+        active = [
+            processor
+            for processor in self.logits_processors
+            if processor.add_request(req_idx, sampling_params)
+        ]
+        self.masks_only_stop_tokens[req_idx] = (
+            not may_mask
+            and active == [self.logit_bias_state]
+            and self.logit_bias_state.only_bans_stop_tokens(req_idx)
+        )
+        may_mask |= bool(active)
         self.needs_logits_processing[req_idx] = needs_processing or may_mask
         self.may_mask_logits[req_idx] = may_mask
 

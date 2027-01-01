@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Flash frozen n-gram embeddings with TP head sharding and V2 lookback."""
 
+import math
 from collections.abc import Iterable
 
 import numpy as np
@@ -14,6 +15,11 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
+)
+from vllm.distributed.host_table_share import (
+    SharedHostTable,
+    host_share_writer_group,
+    host_table_key,
 )
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
@@ -198,9 +204,70 @@ class FlashNgramHashState(nn.Module):
         )
 
 
+class FlashTableShare:
+    """One Engram layer's table files in `EngramConfig.host_share_dir`.
+
+    The writer group's rank 0 creates and fills each file as its tensor streams
+    in. Its other ranks skip loading and map the files in `finish`: a tensor may
+    arrive at a different point on each rank, so loading runs no collective.
+    """
+
+    def __init__(self, directory, model_config, layer_id):
+        self.directory = directory
+        self.model_config = model_config
+        self.layer_id = layer_id
+        self.group = host_share_writer_group()
+        self.is_writer = self.group is None or self.group.rank_in_group == 0
+        self.finished = False
+        self._tables: dict[str, SharedHostTable] = {}
+
+    def load(self, module, name, rows, row_range):
+        """Fill `module.<name>` with this rank's rows, through the shared file."""
+        if self.finished:
+            # Other engines map the table, so it must not change.
+            raise RuntimeError("Engram host_share_dir does not support weight reload")
+        if not self.is_writer:
+            return
+        key = host_table_key(
+            "vllm_hy4_engram",
+            self.model_config,
+            layer=self.layer_id,
+            tensor=name,
+            rows=row_range,
+            shape=list(rows.shape),
+            dtype=str(rows.dtype),
+        )
+        table = SharedHostTable(self.directory, key, rows.nbytes)
+        parameter = getattr(module, name)
+        parameter.data = table.tensor.view(rows.dtype).view(rows.shape)
+        if not table.published:
+            default_weight_loader(parameter, rows)
+        self._tables[name] = table
+
+    def finish(self, module):
+        """Publish the writer's files and map them on the group's other ranks."""
+        if self.finished:
+            return
+        self.finished = True
+        layouts = {}
+        for name, table in self._tables.items():
+            table.publish()
+            parameter = getattr(module, name)
+            layouts[name] = (table.path, parameter.shape, parameter.dtype)
+        if self.group is None:
+            return
+        layouts = self.group.broadcast_object(layouts)
+        if self.is_writer:
+            return
+        for name, (path, shape, dtype) in layouts.items():
+            table = SharedHostTable.attach(path, math.prod(shape) * dtype.itemsize)
+            getattr(module, name).data = table.view(dtype).view(shape)
+
+
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload):
+    def __init__(self, sizes, dim, dtype, cpu_offload, share=None):
         super().__init__()
+        self._share: FlashTableShare | None = share
         self.tp_size = get_tensor_model_parallel_world_size()
         self.head_start, self.head_end = head_range(
             sizes, self.tp_size, get_tensor_model_parallel_rank()
@@ -282,14 +349,23 @@ class FlashEmbedding(nn.Module):
                 raise ValueError("BF16 Engram table must not have FP8 row scales")
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
-        if parameter.numel() == 0:
-            parameter.data = torch.empty(
-                (self.vocab_end - self.vocab_start, *expected[1:]),
-                dtype=value.dtype,
-                device=parameter.device,
-                pin_memory=self.cpu_offload,
+        rows = value[self.vocab_start : self.vocab_end]
+        if self._share is not None:
+            self._share.load(
+                self.embedding,
+                "weight" if is_weight else "weight_scale_inv",
+                rows,
+                (self.vocab_start, self.vocab_end),
             )
-        default_weight_loader(parameter, value[self.vocab_start : self.vocab_end])
+        else:
+            if parameter.numel() == 0:
+                parameter.data = torch.empty(
+                    (self.vocab_end - self.vocab_start, *expected[1:]),
+                    dtype=value.dtype,
+                    device=parameter.device,
+                    pin_memory=self.cpu_offload,
+                )
+            default_weight_loader(parameter, rows)
         if is_weight:
             self.fp8 = value.dtype == torch.float8_e4m3fn
         if is_weight and self.fp8 and self.embedding.weight_scale_inv is None:
@@ -301,6 +377,12 @@ class FlashEmbedding(nn.Module):
             )
         self._uva_weight = None
         self._uva_scale = None
+
+    def process_weights_after_loading(self) -> None:
+        if self._share is not None:
+            self._share.finish(self.embedding)
+            self._uva_weight = None
+            self._uva_scale = None
 
     def tables(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA views of the local table rows and their FP8 row scales."""
@@ -358,8 +440,13 @@ class FlashEngram(nn.Module):
             dtype = (
                 torch.float8_e4m3fn if config.engram_fp8_embedding else torch.bfloat16
             )
+        share = None
+        if storage.host_share_dir is not None:
+            share = FlashTableShare(
+                storage.host_share_dir, vllm_config.model_config, layer_id
+            )
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload
+            sizes, layout.head_dim, dtype, storage.cpu_offload, share
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding

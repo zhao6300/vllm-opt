@@ -431,6 +431,7 @@ mod tests {
                 None,
             ),
             lora_modules: Vec::new(),
+            anthropic: Default::default(),
         }
     }
 

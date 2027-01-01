@@ -92,6 +92,10 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
         self.backend_cls = backend_cls or DeepseekSparseSWABackend
         # DeepseekV4.1 SWA bounded replay.
         self.bounded_replay = bounded_replay
+        # Set by DeepseekV41ModelState on the decoder replay layers, whose
+        # window rows in a prompt are not all computed: their own group, which
+        # the replay rebuilds and no prefix store restores.
+        self.rebuilt_by_replay = False
         self.kv_cache = torch.tensor([])
         self.head_dim = head_dim
         self.window_size = window_size
@@ -144,7 +148,10 @@ class DeepseekV4SWACache(torch.nn.Module, AttentionLayerBase):
             kv_quant_mode=get_kv_quant_mode(self.cache_config.cache_dtype),
         )
         return SlidingWindowManager.layer_config(
-            spec, sliding_window=self.window_size, bounded_replay=self.bounded_replay
+            spec,
+            sliding_window=self.window_size,
+            bounded_replay=self.bounded_replay and not self.rebuilt_by_replay,
+            rebuilt_by_replay=self.rebuilt_by_replay,
         )
 
     def forward(self): ...

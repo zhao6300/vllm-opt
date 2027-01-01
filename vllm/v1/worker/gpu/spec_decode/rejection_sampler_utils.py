@@ -259,6 +259,7 @@ def _compute_local_logits_stats_kernel(
     BLOCK_SIZE: tl.constexpr,
     HAS_DRAFT_LOGITS: tl.constexpr,
     draft_temp_ptr,
+    APPLY_TARGET_TEMP: tl.constexpr,
 ):
     logit_idx = tl.program_id(0).to(tl.int64)
 
@@ -302,6 +303,8 @@ def _compute_local_logits_stats_kernel(
             mask=target_mask,
             other=float("-inf"),
         ).to(tl.float32)
+        if APPLY_TARGET_TEMP:
+            target_logits = target_logits / temp
         target_max, target_sumexp = _compute_max_and_sumexp(target_logits)
         tl.store(
             target_local_max_ptr + logit_idx * target_local_max_stride + block_idx,
@@ -1331,6 +1334,7 @@ def rejection_sample(
         BLOCK_SIZE=VOCAB_BLOCK_SIZE,
         HAS_DRAFT_LOGITS=has_draft_logits,
         draft_temp_ptr=draft_temperature,
+        APPLY_TARGET_TEMP=False,
     )
 
     # Precompute the running joint ratio and residual mass for block

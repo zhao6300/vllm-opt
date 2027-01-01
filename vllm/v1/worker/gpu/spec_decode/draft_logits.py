@@ -6,7 +6,6 @@ import torch
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
-from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.sample.batch_shard import (
     shard_owner,
     shard_owners,
@@ -37,6 +36,7 @@ def _assign_rows_kernel(
     row_mapping_ptr,
     inverse_row_mapping_ptr,
     num_reqs,
+    row_offset,
     NUM_SHARDS: tl.constexpr,
     SHARD_IDX: tl.constexpr,
     BLOCK_SIZE: tl.constexpr,
@@ -46,7 +46,7 @@ def _assign_rows_kernel(
     mask = req_block < num_reqs
     req_state_block = tl.load(idx_mapping_ptr + req_block, mask=mask, other=0)
     owners = shard_owner(req_block, NUM_SHARDS)
-    rows = shard_row(req_block, NUM_SHARDS)
+    rows = row_offset + shard_row(req_block, NUM_SHARDS)
     is_local = owners == SHARD_IDX
     tl.store(shard_mapping_ptr + req_state_block, owners, mask=mask)
     tl.store(row_mapping_ptr + req_state_block, tl.where(is_local, rows, -1), mask=mask)
@@ -89,7 +89,9 @@ class DraftLogitsCache:
     position i to rank i % tp, at row i // tp of its cache, so no rank caches
     more than cdiv(num_reqs, tp) requests however the request slots are spread.
 
-    Rows are reused every step. A request that the scheduler skips for a step
+    Each draft step takes the next of `num_banks` banks of rows, one per PP
+    microbatch, so the other microbatches' draft steps leave a request's rows
+    alone until it is verified. A request that the scheduler skips for a step
     keeps its drafts, but its row may since have been given to another
     request. `inverse_row_mapping` detects this, and `stale_drafts` marks those
     drafts invalid, so verification rejects them and samples from the target.
@@ -105,6 +107,7 @@ class DraftLogitsCache:
         fill: float,
         device: torch.device | str,
         sharded: bool = False,
+        num_banks: int = 1,
     ):
         num_rows = max_num_reqs
         # [max_num_reqs] Each request's row in values, -1 if another rank
@@ -114,7 +117,10 @@ class DraftLogitsCache:
             tp_group = get_tp_group()
             self._num_shards = tp_group.world_size
             self._shard_idx = tp_group.rank_in_group
-            num_rows = cdiv(max_num_reqs, self._num_shards)
+            self._bank_rows = cdiv(max_num_reqs, self._num_shards)
+            self._num_banks = num_banks
+            self._num_assigns = 0
+            num_rows = num_banks * self._bank_rows
             # Requests never drafted keep a slot-based owner. They have no
             # drafts, so any owner works as long as every rank agrees.
             slots = np.arange(max_num_reqs, dtype=np.int32)
@@ -143,6 +149,8 @@ class DraftLogitsCache:
         if self.row_mapping is None or num_reqs == 0:
             return
         self.shard_mapping_np[idx_mapping_np] = shard_owners(num_reqs, self._num_shards)
+        row_offset = self._num_assigns % self._num_banks * self._bank_rows
+        self._num_assigns += 1
         block_size = 1024
         _assign_rows_kernel[(triton.cdiv(num_reqs, block_size),)](
             idx_mapping,
@@ -150,6 +158,7 @@ class DraftLogitsCache:
             self.row_mapping,
             self.inverse_row_mapping,
             num_reqs,
+            row_offset,
             NUM_SHARDS=self._num_shards,
             SHARD_IDX=self._shard_idx,
             BLOCK_SIZE=block_size,
@@ -172,7 +181,9 @@ class DraftLogitsCache:
             return shard_owners(num_reqs, get_tp_group().world_size), None
         return self.shard_mapping_np[idx_mapping_np], self.shard_mapping
 
-    def stale_drafts(self, input_batch: InputBatch) -> torch.Tensor | None:
+    def stale_drafts(
+        self, expanded_idx_mapping: torch.Tensor, expanded_local_pos: torch.Tensor
+    ) -> torch.Tensor | None:
         """Mark the drafts whose draft logits were overwritten since drafting.
         Only valid for requests this rank owns.
 
@@ -183,7 +194,6 @@ class DraftLogitsCache:
         """
         if self.row_mapping is None:
             return None
-        expanded_idx_mapping = input_batch.expanded_idx_mapping
         num_logits = expanded_idx_mapping.shape[0]
         stale = expanded_idx_mapping.new_empty(num_logits, dtype=torch.bool)
         if num_logits == 0:
@@ -192,7 +202,7 @@ class DraftLogitsCache:
         _stale_drafts_kernel[(triton.cdiv(num_logits, block_size),)](
             stale,
             expanded_idx_mapping,
-            input_batch.expanded_local_pos,
+            expanded_local_pos,
             self.row_mapping,
             self.inverse_row_mapping,
             num_logits,

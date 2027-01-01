@@ -201,6 +201,7 @@ mod tests {
                 parameters: json!({ "type": "object", "properties": {} }),
                 strict: None,
                 defer_loading: None,
+                definition: None,
             })
             .into()
     }

@@ -60,8 +60,12 @@ impl ToolDeclarations {
             .zip(message_tools)
             .map(|(message, tools)| match message {
                 message if tools.is_empty() => message,
-                ChatMessage::Developer { content } => {
+                ChatMessage::Developer {
+                    content,
+                    response_format,
+                } => {
                     ChatMessage::tool_declaration_with_text(tools, OperatorRole::Developer, content)
+                        .with_response_format(response_format)
                 }
                 _ => unreachable!("only developer messages declare tools"),
             })

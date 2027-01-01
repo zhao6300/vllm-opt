@@ -7,6 +7,7 @@ import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
 from vllm.distributed import get_ep_group
+from vllm.model_executor.layers.fused_moe.chunk_pipeline import get_moe_chunk_pipeline
 from vllm.model_executor.layers.fused_moe.config import FusedMoEQuantConfig
 from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
     TopKWeightAndReduceContiguous,
@@ -133,6 +134,9 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         dtype: torch.dtype,
         device: torch.device,
     ) -> torch.Tensor | None:
+        if (pipeline := get_moe_chunk_pipeline()) is not None:
+            # The group's buffer would be reused by the next chunk.
+            return pipeline.allocate(shape, dtype, device)
         return get_ep_group().allocate_combine_input(
             shape,
             dtype,
@@ -166,8 +170,13 @@ class MoEPrepareAndFinalizeNaiveDPEPModular(mk.FusedMoEPrepareAndFinalizeModular
         runs on the comm stream so the peer ubatch can compute while it is in
         flight, using the same compute/comm handoff as DeepEP-HT. Graph
         capture keeps every collective on the capture stream, so overlap is
-        limited to eager steps (prefill).
+        limited to eager steps (prefill). A chunk pipeline runs it on its
+        side stream instead, in graph captures too.
         """
+        if (pipeline := get_moe_chunk_pipeline()) is not None:
+            with pipeline.comm_region():
+                yield
+            return
         if not dbo_enabled() or torch.cuda.is_current_stream_capturing():
             yield
             return

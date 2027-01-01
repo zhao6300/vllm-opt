@@ -151,6 +151,9 @@ class Mxfp4MoeBackend(Enum):
     # FlashInfer MoE-EP megakernels: routing outside, dispatch/GEMMs/combine fused.
     FLASHINFER_MOE_EP_CUTEDSL = "FLASHINFER_MOE_EP_CUTEDSL"
     FLASHINFER_MOE_EP_DEEP_GEMM = "FLASHINFER_MOE_EP_DEEP_GEMM"
+    # FlashInfer unified API local-expert MXFP4 x MXFP8 backends on SM120.
+    FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8 = "FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8"
+    FLASHINFER_CUTILE_MXFP4_MXFP8 = "FLASHINFER_CUTILE_MXFP4_MXFP8"
 
 
 # Backends that share the same TRTLLM weight format
@@ -387,6 +390,20 @@ def backend_to_kernel_cls(
 
         return [FlashInferMoeEpExperts]
 
+    elif backend == Mxfp4MoeBackend.FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_unified_mxfp4_moe import (  # noqa: E501
+            FlashInferSm12xMxfp4Experts,
+        )
+
+        return [FlashInferSm12xMxfp4Experts]
+
+    elif backend == Mxfp4MoeBackend.FLASHINFER_CUTILE_MXFP4_MXFP8:
+        from vllm.model_executor.layers.fused_moe.experts.flashinfer_unified_mxfp4_moe import (  # noqa: E501
+            FlashInferCutileMxfp4Experts,
+        )
+
+        return [FlashInferCutileMxfp4Experts]
+
     else:
         raise ValueError(f"Unknown MXFP4 MoE backend: {backend.value}")
 
@@ -416,6 +433,10 @@ def map_mxfp4_backend(runner_backend: MoEBackend) -> list[Mxfp4MoeBackend]:
         "flashinfer_moe_ep_mega_deep_gemm": [
             Mxfp4MoeBackend.FLASHINFER_MOE_EP_DEEP_GEMM
         ],
+        "flashinfer_sm12x_cutedsl": [
+            Mxfp4MoeBackend.FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8
+        ],
+        "flashinfer_cutile": [Mxfp4MoeBackend.FLASHINFER_CUTILE_MXFP4_MXFP8],
         "triton": [Mxfp4MoeBackend.TRITON],
         "triton_unfused": [Mxfp4MoeBackend.TRITON_UNFUSED],
         "humming": [Mxfp4MoeBackend.HUMMING],
@@ -544,6 +565,8 @@ def _backend_activation_key(backend: Mxfp4MoeBackend) -> QuantKey | None:
         Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
         Mxfp4MoeBackend.AITER_TRITON_MXFP4_MXFP8,
         Mxfp4MoeBackend.FLASHINFER_CUTEDSL_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTILE_MXFP4_MXFP8,
     ):
         return kMxfp8Dynamic
     if backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
@@ -987,8 +1010,16 @@ def select_deepseek_v4_mxfp4_moe_backend(
     # Honor explicit moe_backend (e.g. "marlin", "triton_unfused") before
     # falling back to the auto priority list.
     runner_backend = config.moe_backend
+    # Opt-in b12x replicated-input EP (W4A16 only); off leaves selection as is.
+    b12x_ep = False
+    if envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE:
+        from vllm.model_executor.layers.fused_moe.b12x import b12x_ep_moe_requested
+
+        b12x_ep = b12x_ep_moe_requested(config.moe_parallel_config)
     if runner_backend != "auto":
-        if runner_backend == "b12x":
+        if runner_backend == "b12x" and b12x_ep:
+            requested_backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16]
+        elif runner_backend == "b12x":
             requested_backends = _get_requested_backends(runner_backend, None)
         else:
             # Try every variant of the alias in priority order. Narrowing to
@@ -1033,6 +1064,34 @@ def select_deepseek_v4_mxfp4_moe_backend(
         ]
     else:
         priority_backends = _get_priority_backends()
+
+    # Opt-in SM12x CUTLASS grouped GEMM (MXFP4 weights x MXFP8 activations);
+    # an explicit --moe-backend flashinfer_cutlass already selects it.
+    if (
+        envs.VLLM_FLASHINFER_DSV41_SM120_CUTLASS_MOE
+        and current_platform.is_device_capability_family(120)
+    ):
+        priority_backends = [
+            Mxfp4MoeBackend.FLASHINFER_CUTLASS_MXFP4_MXFP8,
+            *priority_backends,
+        ]
+    # Opt-in SM120 local-expert MXFP4 x MXFP8 backend from FlashInfer's
+    # unified MoE API (non-EP only).
+    unified_moe = envs.VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE.strip().lower()
+    if unified_moe and not config.moe_parallel_config.use_ep:
+        unified_backends = {
+            "sm12x_cutedsl": Mxfp4MoeBackend.FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8,
+            "cutile": Mxfp4MoeBackend.FLASHINFER_CUTILE_MXFP4_MXFP8,
+        }
+        if unified_moe not in unified_backends:
+            raise ValueError(
+                "VLLM_FLASHINFER_DSV41_SM120_UNIFIED_MOE must be sm12x_cutedsl "
+                f"or cutile, got {unified_moe!r}"
+            )
+        priority_backends = [unified_backends[unified_moe], *priority_backends]
+    # Prepended last so it wins when both opt-in switches are set.
+    if b12x_ep:
+        priority_backends = [Mxfp4MoeBackend.B12X_MXFP4_BF16, *priority_backends]
 
     # Iterate priority backends: TRTLLM MXFP8, then Triton.
     oracle = Mxfp4MoEKernelOracle(config, kMxfp4Static, None)
@@ -1999,6 +2058,23 @@ def make_mxfp4_moe_quant_config(
             gemm1_beta=gemm1_beta,
             gemm1_clamp_limit=swiglu_limit,
             is_scale_swizzled=True,
+        )
+    elif mxfp4_backend in (
+        Mxfp4MoeBackend.FLASHINFER_SM12X_CUTEDSL_MXFP4_MXFP8,
+        Mxfp4MoeBackend.FLASHINFER_CUTILE_MXFP4_MXFP8,
+    ):
+        # These runners quantize BF16 inputs themselves (deferred by
+        # expects_unquantized_inputs); the activation format still selects the
+        # MXFP4 x MXFP8 recipe.
+        return mxfp4_mxfp8_moe_quant_config(
+            w1_bias=w1_bias,
+            w2_bias=w2_bias,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            gemm1_alpha=gemm1_alpha,
+            gemm1_beta=gemm1_beta,
+            gemm1_clamp_limit=swiglu_limit,
+            is_scale_swizzled=False,
         )
     elif mxfp4_backend == Mxfp4MoeBackend.AITER_MXFP4_FP8:
         # W4A8: MXFP4 weights + static FP8 activations

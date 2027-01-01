@@ -3,13 +3,15 @@
 """The copy-engine PP transport (CUDA copy engines, or SDMA engines on ROCm
 gfx950) carries every step's tensors intact through a PP chain (one per TP
 rank), with varying sizes and stages that take turns lagging behind, the last
-stage's broadcast reaches every other stage intact (CUDA), and every rank makes
-the same transport choice when one rank cannot set it up. A receiving stage that
-pads the batch differently re-splits each TP rank's sequence-parallel rows, and
-both transports carry sequence-parallel and whole tensors side by side. Without
-copy engines, the broadcast runs on the PP broadcast group. The MoRI-IO
-transport (ROCm) carries the same chains, and a setup failure on one TP chain
-fails every chain.
+stage's broadcasts reach every other stage intact (CUDA), and every rank makes
+the same transport choice when one rank cannot set it up. Over PCIe, its CUDA
+events carry the same chains, with whole tensors chunked across TP ranks, and
+under DP > 1 the broadcasts. A
+receiving stage that pads the batch differently re-splits each TP rank's
+sequence-parallel rows, and both transports carry sequence-parallel and whole
+tensors side by side. Without copy engines, the broadcast runs on the PP
+broadcast group. The MoRI-IO transport (ROCm) carries the same chains, and a
+setup failure on one TP chain fails every chain.
 
 Every scenario runs on one shared set of Ray workers (one per GPU): a worker
 keeps its vLLM import and CUDA context across scenarios and only
@@ -22,6 +24,7 @@ instead of `multi_gpu_test`, which starts a new process per test.
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import ray
@@ -59,7 +62,7 @@ from ..utils import (
 
 MAX_ROWS, WIDTH, STEPS = 4096, 1024, 40
 KEYS = ("hidden_states", "residual")
-BROADCASTS = {"tokens": {"tokens": (torch.int64, MAX_ROWS)}}
+BROADCASTS = {name: {name: (torch.int64, MAX_ROWS)} for name in ("tokens", "drafts")}
 # (tokens, the previous stage's padded batch, this stage's, received in place)
 COPY_RECEIVED_CASES = [
     (5, 8, 8, False),
@@ -75,10 +78,12 @@ def _rows(step: int) -> int:
     return [MAX_ROWS, 1, 1337, 512][step % 4]
 
 
-def _config(tp_size: int = 1) -> SimpleNamespace:
+def _config(tp_size: int = 1, dp_size: int = 1) -> SimpleNamespace:
     return SimpleNamespace(
         parallel_config=SimpleNamespace(
-            tensor_parallel_size=tp_size, prefill_context_parallel_size=1
+            tensor_parallel_size=tp_size,
+            prefill_context_parallel_size=1,
+            data_parallel_size=dp_size,
         ),
     )
 
@@ -110,6 +115,10 @@ class PPTransportWorker:
         tp_size: int = 1,
         fabric: bool = False,
         transport: str = "copy_engine",
+        recv_side_stream: bool = False,
+        pcie: bool = False,
+        tp_gather: bool = False,
+        dp_size: int = 1,
     ) -> None:
         """Every step's tensors flow through the chain with varying row
         counts and stages that take turns lagging; the last stage checks
@@ -117,8 +126,12 @@ class PPTransportWorker:
         hidden states are sequence parallel: each TP rank sends its own rows and
         values, so crossed chains would show. The residual is whole and the same
         on every TP rank (NCCL splits it across them when its size allows).
+        `dp_size` is the DP size the transport is configured with.
         `fabric` makes the chain look multi-node, so it shares buffers through
-        FABRIC handles."""
+        FABRIC handles. `recv_side_stream` receives NCCL tensors on a side
+        stream. `pcie` makes the copy engines take the path without NVLink,
+        and `tp_gather` also all-gathers the TP chunks on them for the larger of
+        the step sizes, leaving the smaller to NCCL."""
         if self.rank >= pp_size * tp_size:
             return
         pp_group = self._init(pp_size, port, tp_size)
@@ -130,6 +143,9 @@ class PPTransportWorker:
         from vllm.utils.math_utils import cdiv
 
         in_the_same_node_as = parallel_state.in_the_same_node_as
+        is_fully_connected = current_platform.is_fully_connected
+        if pcie:
+            current_platform.is_fully_connected = lambda ids: False
         if fabric:
             parallel_state.in_the_same_node_as = lambda *args, **kwargs: [
                 rank == 0 for rank in range(pp_size)
@@ -150,19 +166,44 @@ class PPTransportWorker:
             specs = intermediate_tensor_specs(persistent, frozenset({"hidden_states"}))
             chain: PPTransport
             if transport == "nccl":
-                chain = NcclTransport(pp_group, specs)
-                broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
+                with patch.dict(
+                    os.environ,
+                    {"VLLM_PP_RECV_SIDE_STREAM": str(int(recv_side_stream))},
+                ):
+                    chain = NcclTransport(pp_group, specs)
+                assert (chain.recv_stream is None) == (first or not recv_side_stream)
+                broadcasts = [
+                    NcclBroadcast(specs_, torch.device("cuda"))
+                    for specs_ in BROADCASTS.values()
+                ]
             elif transport == "mori_io":
                 # MoRI-IO carries no broadcasts; they stay on the PP broadcast
                 # group, as in the model runner.
                 chain = MoriIOTransport(pp_group, persistent, specs)
-                broadcast = NcclBroadcast(BROADCASTS["tokens"], torch.device("cuda"))
+                broadcasts = [
+                    NcclBroadcast(specs_, torch.device("cuda"))
+                    for specs_ in BROADCASTS.values()
+                ]
             else:
-                engines = CopyEngineTransport(
-                    _config(tp_size), pp_group, persistent, specs, BROADCASTS
-                )
-                # ROCm's SDMA transport carries no broadcasts.
-                broadcast = engines.broadcasts.get("tokens")
+                with patch.dict(
+                    os.environ,
+                    {"VLLM_PP_COPY_ENGINE_TP_GATHER": str(int(tp_gather))},
+                ):
+                    engines = CopyEngineTransport(
+                        _config(tp_size, dp_size),
+                        pp_group,
+                        persistent,
+                        specs,
+                        BROADCASTS,
+                        allow_events=pcie,
+                    )
+                assert engines.use_events == pcie
+                assert (engines.gather is not None) == (tp_gather and not first)
+                # SDMA carries no broadcasts, and events only under DP > 1.
+                broadcasts = list(engines.broadcasts.values())
+                if pcie:
+                    assert bool(broadcasts) == (dp_size > 1)
+                    assert all(b.can_defer_recv() for b in broadcasts)
                 chain = engines
 
             lag = torch.randn(4096, 4096, device="cuda")
@@ -174,15 +215,15 @@ class PPTransportWorker:
                     for _ in range(20):
                         lag @ lag
                 rows, sent = _rows(step), step % 100
-                if broadcast is not None:
+                for i, (name, broadcast) in enumerate(zip(BROADCASTS, broadcasts)):
                     tokens = torch.full(
-                        (rows,), base + step, dtype=torch.int64, device="cuda"
+                        (rows,), base + step + i, dtype=torch.int64, device="cuda"
                     )
                     if last:
-                        broadcast.send({"tokens": tokens})
+                        broadcast.send({name: tokens})
                     else:
-                        got = broadcast.recv({"tokens": (rows,)})["tokens"]
-                        assert torch.equal(got, tokens), step
+                        got = broadcast.recv({name: (rows,)})[name]
+                        assert torch.equal(got, tokens), (step, name)
                 if first:
                     h = torch.full(
                         (cdiv(rows, tp_size), WIDTH),
@@ -213,6 +254,7 @@ class PPTransportWorker:
             torch.distributed.barrier(group=pp_group.cpu_group)
         finally:
             parallel_state.in_the_same_node_as = in_the_same_node_as
+            current_platform.is_fully_connected = is_fully_connected
             self._teardown()
 
     def run_one_rank_failing(
@@ -496,9 +538,48 @@ def test_copy_engine_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2)
 
 
+@pytest.mark.parametrize(
+    ("pp_size", "tp_size", "tp_gather", "dp_size"),
+    [
+        (2, 1, False, 1),
+        (2, 2, False, 2),
+        (4, 1, False, 2),
+        (2, 2, True, 2),
+    ],
+)
+@_multi_gpu(num_gpus=4)
+def test_copy_engine_pcie(pp_size: int, tp_size: int, tp_gather: bool, dp_size: int):
+    if not current_platform.is_cuda():
+        pytest.skip("the PCIe path needs CUDA")
+    _run_scenario(
+        "run_chain",
+        pp_size,
+        tp_size=tp_size,
+        copy_engines=False,
+        pcie=True,
+        tp_gather=tp_gather,
+        dp_size=dp_size,
+    )
+
+
 @_multi_gpu(num_gpus=4)
 def test_nccl_tp2_pp2():
     _run_scenario("run_chain", 2, tp_size=2, copy_engines=False, transport="nccl")
+
+
+@pytest.mark.parametrize(("pp_size", "tp_size"), [(2, 2), (4, 1)])
+@_multi_gpu(num_gpus=4)
+def test_nccl_recv_side_stream(pp_size: int, tp_size: int):
+    """Receiving (and, with TP, all-gathering) on a side stream delivers every
+    step's values, also to a middle stage that sends them on."""
+    _run_scenario(
+        "run_chain",
+        pp_size,
+        tp_size=tp_size,
+        copy_engines=False,
+        transport="nccl",
+        recv_side_stream=True,
+    )
 
 
 @_multi_gpu(num_gpus=4)

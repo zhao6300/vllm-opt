@@ -7,6 +7,7 @@ sub-batch, the all-to-all send/recv layout, and the padded result gather must
 compose to a bit-exact round trip of the replicated computation.
 """
 
+import contextlib
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -15,6 +16,7 @@ import numpy as np
 import pytest
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import GrammarOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -294,14 +296,20 @@ def test_local_batch_partition(tp_size: int, seed: int):
 
 
 @requires_gpu
+@pytest.mark.parametrize("num_reqs", [1, 11])
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_all_to_all_reassembly_simulated(tp_size: int):
+@pytest.mark.parametrize("fast_comm", [False, True])
+def test_all_to_all_vocab_shards_reassembly(
+    num_reqs: int, tp_size: int, fast_comm: bool, monkeypatch
+):
     """Vocab shards computed from owner-sorted hidden states and routed
-    through the simulated all-to-all reassemble into exactly the full-vocab
-    logits of each rank's owned rows."""
+    through all_to_all_vocab_shards reassemble into exactly the full-vocab
+    logits of each rank's owned rows, for both the all-to-all and the
+    all-gather-and-slice paths."""
+    monkeypatch.setattr(envs, "VLLM_BATCH_SHARDED_COMM_OPT", fast_comm)
     rng = np.random.default_rng(7)
     max_num_reqs = 32
-    batch = _make_batch(rng, num_reqs=11, max_num_reqs=max_num_reqs, max_spec=4)
+    batch = _make_batch(rng, num_reqs=num_reqs, max_num_reqs=max_num_reqs, max_spec=4)
     vocab = 64 * tp_size
     shard_w = vocab // tp_size
     token_logits = torch.randn(batch.num_tokens, vocab, device=DEVICE)
@@ -314,23 +322,73 @@ def test_all_to_all_reassembly_simulated(tp_size: int):
 
     # send_r = rank r's vocab shard of the owner-sorted rows, with no further
     # permute; chunk d of send_r goes to rank d.
+    full_logits = token_logits[sorted_logits_indices]
     sends = [
-        token_logits[sorted_logits_indices][:, r * shard_w : (r + 1) * shard_w]
+        full_logits[:, r * shard_w : (r + 1) * shard_w].contiguous()
         for r in range(tp_size)
     ]
-    for rank, (local, _, metadata) in enumerate(results):
-        recv = torch.cat(
-            [sends[src][bounds[rank] : bounds[rank + 1]] for src in range(tp_size)]
+    a2a_in: list[torch.Tensor | None] = [None] * tp_size
+    ag_in: list[torch.Tensor | None] = [None] * tp_size
+    a2a_out: list[torch.Tensor | None] = [None] * tp_size
+    ag_out: list[torch.Tensor | None] = [None]
+    current_rank = [0]
+
+    def fake_a2a(out, inp, recv_splits, send_splits):
+        r = current_rank[0]
+        a2a_in[r] = inp.clone()
+        if a2a_out[r] is not None:
+            out.copy_(a2a_out[r])
+
+    def fake_ag(t):
+        r = current_rank[0]
+        ag_in[r] = t.clone()
+        if ag_out[0] is not None:
+            return ag_out[0]
+        return torch.zeros(
+            tp_size * t.shape[0], t.shape[1], dtype=t.dtype, device=t.device
         )
-        # Reassemble source-rank-major chunks into full-vocab rows, mirroring
-        # all_to_all_vocab_shards (source-rank order is vocab-shard order).
-        reassembled = (
-            recv.view(tp_size, metadata.num_local_logits, shard_w)
-            .permute(1, 0, 2)
-            .reshape(metadata.num_local_logits, vocab)
-        )
-        expected = token_logits[local.logits_indices]
-        assert torch.equal(reassembled, expected)
+
+    def fake_tp_group():
+        return SimpleNamespace(rank_in_group=current_rank[0], world_size=tp_size)
+
+    def run_rank(r):
+        current_rank[0] = r
+        patches = [mock.patch.object(batch_shard, "get_tp_group", fake_tp_group)]
+        if fast_comm:
+            patches.append(mock.patch.object(batch_shard, "all_gather_dim0", fake_ag))
+        else:
+            patches.append(
+                mock.patch.object(
+                    batch_shard,
+                    "get_tp_pynccl_comm",
+                    return_value=SimpleNamespace(all_to_all_single=fake_a2a),
+                )
+            )
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            return batch_shard.all_to_all_vocab_shards(
+                sends[r], num_logits_per_rank, results[r][2].num_local_logits
+            )
+
+    for r in range(tp_size):
+        run_rank(r)
+    if fast_comm:
+        ag_out[0] = torch.cat(ag_in)
+    else:
+        for r in range(tp_size):
+            rows = num_logits_per_rank[r]
+            out = torch.empty(
+                tp_size * rows, shard_w, dtype=full_logits.dtype, device=DEVICE
+            )
+            for src in range(tp_size):
+                out[src * rows : (src + 1) * rows] = a2a_in[src][
+                    bounds[r] : bounds[r + 1]
+                ]
+            a2a_out[r] = out
+    for r in range(tp_size):
+        out = run_rank(r)
+        assert torch.equal(out, full_logits[bounds[r] : bounds[r + 1]])
 
 
 @requires_gpu
@@ -434,14 +492,17 @@ def test_gather_src_indices_round_trip(tp_size: int):
 
 @requires_gpu
 @pytest.mark.parametrize("tp_size", [2, 4])
-def test_gather_sampler_output_kernels(tp_size: int):
+@pytest.mark.parametrize("fast_comm", [False, True])
+def test_gather_sampler_output_kernels(tp_size: int, fast_comm: bool, monkeypatch):
     """The fused pack/unpack kernels round-trip per-rank sampler results
     into batch order: token ids zero-filled past the local width, counts
-    cast back to int32, identical on every rank."""
+    cast back to int32, identical on every rank. `fast_comm` packs into
+    int32 and gathers through PyNCCL."""
     from dataclasses import replace as dc_replace
 
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_SHARDED_COMM_OPT", fast_comm)
     rng = np.random.default_rng(9)
     max_num_reqs = 32
     batch = _make_batch(rng, num_reqs=13, max_num_reqs=max_num_reqs, max_spec=3)
@@ -499,9 +560,28 @@ def test_gather_sampler_output_kernels(tp_size: int):
                 tp_size * x.shape[0], x.shape[1], dtype=x.dtype, device=x.device
             )
 
-        with mock.patch.object(
-            batch_shard, "tensor_model_parallel_all_gather", fake_all_gather
-        ):
+        def fake_pynccl_all_gather(
+            out: torch.Tensor, inp: torch.Tensor, stream=None
+        ) -> None:
+            out.copy_(fake_all_gather(inp))
+
+        fake_group = SimpleNamespace(rank_in_group=rank, world_size=tp_size)
+        fake_comm = SimpleNamespace(all_gather=fake_pynccl_all_gather)
+        patches = [
+            mock.patch.object(
+                batch_shard, "tensor_model_parallel_all_gather", fake_all_gather
+            )
+        ]
+        if fast_comm:
+            patches += [
+                mock.patch.object(batch_shard, "get_tp_group", return_value=fake_group),
+                mock.patch.object(
+                    batch_shard, "get_tp_pynccl_comm", return_value=fake_comm
+                ),
+            ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
             return batch_shard.gather_sampler_output(
                 local_outputs[rank],
                 metadata,
@@ -515,6 +595,7 @@ def test_gather_sampler_output_kernels(tp_size: int):
     # Zero the uninitialized padding rows so the comparison is deterministic;
     # the real path never reads them (gathered_src_indices skips padding).
     for rank, (_, _, metadata) in enumerate(results):
+        assert packed_blocks[rank].dtype == (torch.int32 if fast_comm else torch.int64)
         packed_blocks[rank][metadata.num_local_reqs :] = 0
     gathered_full.append(torch.cat([packed_blocks[r] for r in range(tp_size)]))
 
@@ -532,15 +613,20 @@ def test_gather_sampler_output_kernels(tp_size: int):
 # (num_logprobs, max_token_ids): top-k only, `logprob_token_ids` only (what a
 # request gets from a speculative-decoding batch), and token ids wider than top-k.
 @pytest.mark.parametrize("logprobs_dims", [(2, 0), (0, 2), (1, 2)])
-def test_gather_sampler_output_logprobs_and_nans(logprobs_dims: tuple[int, int]):
+@pytest.mark.parametrize("fast_comm", [False, True])
+def test_gather_sampler_output_logprobs_and_nans(
+    logprobs_dims: tuple[int, int], fast_comm: bool, monkeypatch
+):
     """Per-request num_nans is gathered; LogprobsTensors are packed into
     fixed per-request blocks, width-aligned across ranks (pad and truncate
-    paths), and restored to global row order."""
+    paths), and restored to global row order. `fast_comm` fuses the ids and
+    logprobs gathers into one int32 PyNCCL all-gather."""
     from dataclasses import replace as dc_replace
 
     from vllm.v1.outputs import LogprobsTensors
     from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_SHARDED_COMM_OPT", fast_comm)
     tp_size = 2
     rng = np.random.default_rng(21)
     max_num_reqs = 32
@@ -629,9 +715,28 @@ def test_gather_sampler_output_logprobs_and_nans(logprobs_dims: tuple[int, int])
                 tp_size * x.shape[0], *x.shape[1:], dtype=x.dtype, device=x.device
             )
 
-        with mock.patch.object(
-            batch_shard, "tensor_model_parallel_all_gather", fake_all_gather
-        ):
+        def fake_pynccl_all_gather(
+            out: torch.Tensor, inp: torch.Tensor, stream=None
+        ) -> None:
+            out.copy_(fake_all_gather(inp))
+
+        fake_group = SimpleNamespace(rank_in_group=rank, world_size=tp_size)
+        fake_comm = SimpleNamespace(all_gather=fake_pynccl_all_gather)
+        patches = [
+            mock.patch.object(
+                batch_shard, "tensor_model_parallel_all_gather", fake_all_gather
+            )
+        ]
+        if fast_comm:
+            patches += [
+                mock.patch.object(batch_shard, "get_tp_group", return_value=fake_group),
+                mock.patch.object(
+                    batch_shard, "get_tp_pynccl_comm", return_value=fake_comm
+                ),
+            ]
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
             return batch_shard.gather_sampler_output(
                 local_outputs[rank],
                 metadata,
@@ -642,10 +747,15 @@ def test_gather_sampler_output_logprobs_and_nans(logprobs_dims: tuple[int, int])
                 logprobs_dims=logprobs_dims,
             )
 
+    num_gathers = 2 if fast_comm else 3
     for rank in range(tp_size):
         run(rank)
+    if fast_comm:
+        for rank in range(tp_size):
+            assert recorded[rank][0].dtype == torch.int32
+            assert recorded[rank][1].dtype == torch.int32
     gathered_full.extend(
-        torch.cat([recorded[r][i] for r in range(tp_size)]) for i in range(3)
+        torch.cat([recorded[r][i] for r in range(tp_size)]) for i in range(num_gathers)
     )
 
     for rank in range(tp_size):
@@ -682,7 +792,9 @@ def test_finish_requests_frees_slots_in_sorted_order():
     assert set(removed) == {"req-a", "req-b", "req-c", "req-d", "req-e"}
 
 
-def _make_sharded_draft_logits(tp_size: int, max_num_reqs: int) -> list:
+def _make_sharded_draft_logits(
+    tp_size: int, max_num_reqs: int, num_banks: int = 1
+) -> list:
     """One sharded DraftLogitsCache per simulated TP rank."""
     caches = []
     for rank in range(tp_size):
@@ -699,6 +811,7 @@ def _make_sharded_draft_logits(tp_size: int, max_num_reqs: int) -> list:
                     fill=0.0,
                     device=torch.device(DEVICE),
                     sharded=True,
+                    num_banks=num_banks,
                 )
             )
     return caches
@@ -717,6 +830,42 @@ def _draft_batch(slots: list[int], num_logits_per_req: int) -> SimpleNamespace:
             len(slots)
         ),
     )
+
+
+def _stale_drafts(cache, batch: SimpleNamespace) -> torch.Tensor:
+    return cache.stale_drafts(batch.expanded_idx_mapping, batch.expanded_local_pos)
+
+
+@requires_gpu
+def test_sharded_draft_logits_banks_keep_pp_microbatches_apart():
+    """With one bank per PP microbatch, the other microbatch's draft step
+    leaves a request's rows alone; a request skipped past its microbatch's next
+    draft step is stale."""
+    tp_size, num_logits_per_req = 2, 2
+    owners = _make_sharded_draft_logits(tp_size, max_num_reqs=16, num_banks=2)
+    group_a, group_b, group_c = [0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11]
+    for group in (group_a, group_b):
+        batch = _draft_batch(group, num_logits_per_req)
+        for o in owners:
+            o.assign(batch.idx_mapping, batch.idx_mapping_np)
+
+    def stale_of(slots):
+        stale = []
+        for o in owners:
+            owned = [s for s in slots if o.shard_mapping_np[s] == o._shard_idx]
+            batch = _draft_batch(owned, num_logits_per_req)
+            stale += _np(_stale_drafts(o, batch)).tolist()
+        return stale
+
+    assert not any(stale_of(group_a))
+    assert not any(stale_of(group_b))
+
+    # Group A is skipped and group C drafts in its bank instead.
+    batch = _draft_batch(group_c, num_logits_per_req)
+    for o in owners:
+        o.assign(batch.idx_mapping, batch.idx_mapping_np)
+    assert stale_of(group_a) == [False, True] * len(group_a)
+    assert not any(stale_of(group_b))
 
 
 @requires_gpu
@@ -749,7 +898,7 @@ def test_sharded_draft_logits_balance_and_stale_rows(tp_size: int):
     # Every drafted request verifies against its own row.
     for rank, o in enumerate(owners):
         owned = [s for s in step0 if o.shard_mapping_np[s] == rank]
-        stale = _np(o.stale_drafts(_draft_batch(owned, num_logits_per_req)))
+        stale = _np(_stale_drafts(o, _draft_batch(owned, num_logits_per_req)))
         assert not stale.any()
 
     # Step 1 skips the request at position 1 and puts a new request there.
@@ -763,7 +912,7 @@ def test_sharded_draft_logits_balance_and_stale_rows(tp_size: int):
     owner_of_skipped = 1 % tp_size
     o = owners[owner_of_skipped]
     assert o.shard_mapping_np[skipped] == owner_of_skipped
-    stale = _np(o.stale_drafts(_draft_batch([skipped, new], num_logits_per_req)))
+    stale = _np(_stale_drafts(o, _draft_batch([skipped, new], num_logits_per_req)))
     stale = stale.reshape(2, num_logits_per_req)
     # Only draft rows (local position > 0) of the skipped request are stale.
     assert stale[0].tolist() == [False] + [True] * (num_logits_per_req - 1)
@@ -778,7 +927,8 @@ def test_draft_logits_stay_replicated_under_pcp(pcp_size: int):
 
     speculator = SimpleNamespace(
         vllm_config=SimpleNamespace(
-            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size)
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=pcp_size),
+            pp_num_microbatches=1,
         ),
         max_num_reqs=8,
         num_speculative_steps=2,

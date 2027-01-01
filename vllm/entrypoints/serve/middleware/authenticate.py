@@ -11,10 +11,22 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 GUARDED_PREFIX = ("/v1", "/v2", "/inference", "/cohere")
 
+# Routes of the Anthropic Messages API, whose 401 uses Anthropic's error shape.
+ANTHROPIC_PREFIX = "/v1/messages"
+
+
+def _is_anthropic_path(path: str) -> bool:
+    return path == ANTHROPIC_PREFIX or path.startswith(ANTHROPIC_PREFIX + "/")
+
 
 class AuthenticationMiddleware:
     """Pure ASGI middleware that authenticates each request by checking
-    if the Authorization Bearer token exists and equals anyof "{api_key}".
+    that a presented API key equals any of "{api_key}".
+
+    A key is presented as `Authorization: Bearer <key>` or, as the Anthropic
+    API also accepts, `x-api-key: <key>`. A request passes when either header
+    carries a valid key: clients such as Claude Code send both, with one of
+    them set to a placeholder.
 
     Note:
         There are two cases in which authentication is skipped:
@@ -28,22 +40,24 @@ class AuthenticationMiddleware:
         self.app = app
         self.api_tokens = [hashlib.sha256(t.encode("utf-8")).digest() for t in tokens]
 
-    def verify_token(self, headers: Headers) -> bool:
-        authorization_header_value = headers.get("Authorization")
-        if not authorization_header_value:
-            return False
-
-        scheme, _, param = authorization_header_value.partition(" ")
-        if scheme.lower() != "bearer":
-            return False
-
-        param_hash = hashlib.sha256(param.encode("utf-8")).digest()
-
+    def _matches(self, key: str) -> bool:
+        key_hash = hashlib.sha256(key.encode("utf-8")).digest()
         token_match = False
         for token_hash in self.api_tokens:
-            token_match |= secrets.compare_digest(param_hash, token_hash)
-
+            token_match |= secrets.compare_digest(key_hash, token_hash)
         return token_match
+
+    def verify_token(self, headers: Headers) -> bool:
+        bearer_match = False
+        if authorization_header_value := headers.get("Authorization"):
+            scheme, _, param = authorization_header_value.partition(" ")
+            bearer_match = scheme.lower() == "bearer" and self._matches(param)
+
+        api_key_match = False
+        if (api_key := headers.get("x-api-key")) is not None:
+            api_key_match = self._matches(api_key)
+
+        return bearer_match or api_key_match
 
     def __call__(self, scope: Scope, receive: Receive, send: Send) -> Awaitable[None]:
         if (
@@ -59,6 +73,17 @@ class AuthenticationMiddleware:
         headers = Headers(scope=scope)
         # Type narrow to satisfy mypy.
         if url_path.startswith(GUARDED_PREFIX) and not self.verify_token(headers):
-            response = JSONResponse(content={"error": "Unauthorized"}, status_code=401)
+            if _is_anthropic_path(url_path):
+                # Anthropic SDKs dispatch on `error.type`.
+                content = {
+                    "type": "error",
+                    "error": {
+                        "type": "authentication_error",
+                        "message": "Unauthorized",
+                    },
+                }
+            else:
+                content = {"error": "Unauthorized"}
+            response = JSONResponse(content=content, status_code=401)
             return response(scope, receive, send)
         return self.app(scope, receive, send)

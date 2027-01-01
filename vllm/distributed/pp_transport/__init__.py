@@ -6,7 +6,7 @@ last stage's per-step broadcasts to the earlier stages."""
 
 import weakref
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -19,9 +19,24 @@ from vllm.sequence import IntermediateTensors
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.distributed.parallel_state import GroupCoordinator, Handle
+    from vllm.v1.worker.gpu.pp_send_ring import PPSendRing
     from vllm.v1.worker.gpu.pp_utils import PPHandler
 
 logger = init_logger(__name__)
+
+
+def uses_cooperative_kernels() -> bool:
+    """Whether the model may run kernels that launch only once every SM is free
+    (SM100 DeepGEMM mega mHC, or SM120 mega mHC, MoE-EP or b12x EP MoE), which
+    an NCCL kernel in flight on another stream would block."""
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(100)
+        or envs.VLLM_FLASHINFER_DSV41_SM120_MEGA_MHC
+        or envs.VLLM_FLASHINFER_MOE_EP_SM120
+        or envs.VLLM_FLASHINFER_DSV41_SM120_B12X_EP_MOE
+    )
 
 
 @dataclass(frozen=True)
@@ -114,12 +129,18 @@ class PPTransport(ABC):
 class NcclTransport(PPTransport):
     """`PPTransport` over the PP group's own send and receive. Each TP rank
     sends its rows of a sequence-parallel tensor, and a slice of any other
-    tensor, which the next stage all-gathers."""
+    tensor, which the next stage all-gathers. Tensors named in `whole_keys`
+    (model-owned state, not token slices) go between matching TP ranks whole.
+
+    With a `send_ring`, each send is copied into the ring's next slot, so the
+    next forward may overwrite its outputs at once and only reusing a slot
+    waits."""
 
     def __init__(
         self,
         pp_group: "GroupCoordinator",
         recv_specs: dict[str, IntermediateTensorSpec],
+        whole_keys: Iterable[str] = (),
     ):
         # Every stage's intermediate tensors, as its model declares them.
         specs: list[dict[str, IntermediateTensorSpec]] = [{}] * pp_group.world_size
@@ -127,15 +148,43 @@ class NcclTransport(PPTransport):
         rank = pp_group.rank_in_group
         self.send_specs = {} if pp_group.is_last_rank else specs[rank + 1]
         # Sequence-parallel tensors go between matching TP ranks whole.
+        whole_keys = frozenset(whole_keys)
         self.send_all_gather = {
-            k: False for k, s in self.send_specs.items() if s.sequence_parallel
+            k: False
+            for k, s in self.send_specs.items()
+            if s.sequence_parallel or k in whole_keys
         }
         self.recv_all_gather = {
-            k: False for k, s in specs[rank].items() if s.sequence_parallel
+            k: False
+            for k, s in specs[rank].items()
+            if s.sequence_parallel or k in whole_keys
         }
         # Device handles of the last send; the GroupCoordinator reaps its
         # metadata handle.
         self.send_work: list[Handle] = []
+        self.send_ring: PPSendRing | None = None
+        self.recv_stream: torch.cuda.Stream | None = None
+        if envs.VLLM_PP_RECV_SIDE_STREAM and not pp_group.is_first_rank:
+            self._init_recv_stream()
+
+    def _init_recv_stream(self) -> None:
+        """Collective over the TP group (the side stream's communicator)."""
+        from vllm.distributed.parallel_state import get_tp_group
+        from vllm.platforms import current_platform
+
+        if not current_platform.is_cuda():
+            return
+        if uses_cooperative_kernels():
+            logger.warning_once(
+                "VLLM_PP_RECV_SIDE_STREAM is ignored: a cooperative kernel (SM100 "
+                "DeepGEMM mega mHC, or SM120 mega mHC, MoE-EP or b12x EP MoE) "
+                "cannot launch while the receive holds SMs."
+            )
+            return
+        self.recv_stream = torch.cuda.Stream()
+        comm = get_tp_group().device_communicator
+        if (pynccl_comm := getattr(comm, "pynccl_comm", None)) is not None:
+            pynccl_comm.bind_stream(self.recv_stream)
 
     def wait_sends(self) -> None:
         for handle in self.send_work:
@@ -146,14 +195,40 @@ class NcclTransport(PPTransport):
         from vllm.distributed.parallel_state import get_tp_group
 
         check_intermediate_tensors(tensors, self.send_specs)
-        handles = pp_group.isend_tensor_dict(
-            tensors,
-            all_gather_group=get_tp_group(),
-            all_gather_tensors=self.send_all_gather,
-        )
-        self.send_work = handles[1:]
+
+        def send(tensors: dict) -> "list[Handle]":
+            return pp_group.isend_tensor_dict(
+                tensors,
+                all_gather_group=get_tp_group(),
+                all_gather_tensors=self.send_all_gather,
+            )
+
+        if self.send_ring is not None:
+            # The ring guards its slots' buffers; nothing waits at the next step.
+            self.send_ring.send(tensors, send)
+            self.send_work = []
+        else:
+            self.send_work = send(tensors)[1:]
 
     def recv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
+        if (stream := self.recv_stream) is None:
+            return self._irecv(pp_group)
+        main = torch.cuda.current_stream()
+        # c10d and PyNccl order their kernels after the current stream, so the
+        # receive and all-gather start without waiting for the main stream.
+        with torch.cuda.stream(stream):
+            received = self._irecv(pp_group)
+            tensors = received.tensors
+            for tensor in tensors.values():
+                if tensor.is_cuda:
+                    tensor.record_stream(main)
+        done = stream.record_event()
+        return AsyncIntermediateTensors(
+            tensors,
+            comm_postprocess=[lambda: torch.cuda.current_stream().wait_event(done)],
+        )
+
+    def _irecv(self, pp_group: "GroupCoordinator") -> IntermediateTensors:
         from vllm.distributed.parallel_state import get_tp_group
 
         tensors, handles, postprocess = pp_group.irecv_tensor_dict(
@@ -233,6 +308,7 @@ def create_pp_transport(
     vllm_config: "VllmConfig",
     persistent: IntermediateTensors | None,
     pp_handler: "PPHandler | None" = None,
+    whole_keys: Iterable[str] = (),
 ) -> PPTransport | None:
     """Collective over the PP group. Returns None without PP, and NCCL under
     "nccl", under "auto" on ROCm, or under "auto" when copy engines are not
@@ -246,6 +322,7 @@ def create_pp_transport(
         pp_handler: The model runner's PP handler, which knows which of them are
             sequence parallel, and whose broadcasts are moved to the transport
             where it can carry them.
+        whole_keys: Intermediate tensors the NCCL transport sends whole.
 
     """
     from vllm.distributed.parallel_state import get_pp_group
@@ -253,13 +330,14 @@ def create_pp_transport(
     pp_group = get_pp_group()
     if pp_group.world_size == 1:
         return None
+    whole_keys = frozenset(whole_keys)
     # The standalone CPU runner's PP handler has neither a layout nor broadcasts.
     specs = intermediate_tensor_specs(
         persistent, getattr(pp_handler, "sequence_parallel", frozenset())
     )
     mode = envs.VLLM_PP_TRANSPORT
     if mode == "nccl":
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
     if mode == "mori_io":
         from vllm.distributed.pp_transport.mori_io import MoriIOTransport
 
@@ -275,7 +353,7 @@ def create_pp_transport(
             "PP transport: NCCL (SDMA copy engines on ROCm are opt-in: "
             "VLLM_PP_TRANSPORT=copy_engine)"
         )
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
 
     try:
         transport = CopyEngineTransport(
@@ -284,16 +362,26 @@ def create_pp_transport(
             persistent,
             specs,
             getattr(pp_handler, "broadcast_specs", {}),
+            whole_keys,
+            # Under "auto", GPUs without NVLink stay on NCCL.
+            allow_events=mode == "copy_engine",
         )
     except CopyEngineUnavailable as e:
         if mode == "copy_engine":
             raise
         logger.info_once("PP transport: NCCL (%s)", e)
-        return NcclTransport(pp_group, specs)
+        return NcclTransport(pp_group, specs, whole_keys)
     if pp_handler is not None:
         pp_handler.broadcasts.update(transport.broadcasts)
     logger.info_once(
-        "PP transport: copy engines (broadcasts: %s)",
+        "PP transport: copy engines%s%s (broadcasts: %s)",
+        " over PCIe with CUDA events" if transport.use_events else "",
+        (
+            ", TP gather included from "
+            f"{envs.VLLM_PP_COPY_ENGINE_TP_GATHER_MIN_TOKENS} tokens"
+            if transport.gather or transport.gather_next
+            else ""
+        ),
         ", ".join(transport.broadcasts) or "none",
     )
     return transport

@@ -151,7 +151,8 @@ def is_fused_allreduce_wide_residual_enabled(
         return False
     if not torch.cuda.is_available():
         return False
-    if torch.cuda.get_device_capability()[0] < 10:
+    # Needs NVLink multicast, which no supported non-SM100 Blackwell GPU has.
+    if not current_platform.is_device_capability_family(100):
         return False
     return _cutedsl_deps_available()
 

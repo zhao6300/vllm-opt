@@ -1,0 +1,4 @@
+interface:
+  display_name: "DSv4.1 SM120 Tuning"
+  short_description: "Benchmark a DSv4.1 SM120 device and recommend optimal vLLM/FlashInfer parameters."
+  default_prompt: "Use $dsv41-sm120-tuning to benchmark this DSv4.1 SM120 device and recommend the best parameter configuration."

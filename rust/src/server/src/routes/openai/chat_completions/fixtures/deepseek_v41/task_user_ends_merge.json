@@ -1,0 +1,30 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash",
+  "chat_template_kwargs": {
+    "thinking": false
+  },
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are an assistant."
+    },
+    {
+      "role": "latest_reminder",
+      "content": "2026-12-07,Monday"
+    },
+    {
+      "role": "user",
+      "content": "is this a news question?",
+      "task": "domain"
+    },
+    {
+      "role": "user",
+      "content": "What happened today?"
+    },
+    {
+      "role": "system",
+      "content": "Answer briefly.",
+      "response_format": {}
+    }
+  ]
+}
