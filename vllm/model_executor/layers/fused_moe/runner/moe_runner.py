@@ -283,6 +283,7 @@ class MoERunner(MoERunnerInterface):
         self.shared_expert_gate = shared_expert_gate
         self.routed_experts = routed_experts
         self.enable_dbo = enable_dbo
+        self._gate_skipped = False
 
         # When both gates are present and FSE is enabled, fuse their
         # weight matrices into [num_experts + num_shared, hidden] so one
@@ -303,9 +304,9 @@ class MoERunner(MoERunnerInterface):
             )
 
         # An SM12x fused-gate router computes the gate itself, so drop the
-        # runner's copy to avoid a redundant GEMM. Only where the runner's
-        # router logits are not consumed elsewhere (naive dispatch, PCP) and
-        # routing sees the unquantized activations.
+        # runner's copy to avoid a redundant GEMM. Only where routing sees the
+        # unquantized activations; naive dispatch gathers input_ids alongside
+        # hidden states so the fused router still has the rows it routes.
         if envs.VLLM_FLASHINFER_DSV41_SM120_MEGA_GATE:
             from vllm.model_executor.layers.fused_moe.router.sm12x_mega_gate_router import (  # noqa: E501
                 Sm12xMegaGateRouter,
@@ -314,7 +315,6 @@ class MoERunner(MoERunnerInterface):
             if isinstance(router, Sm12xMegaGateRouter) and gate is not None:
                 skip_gate = (
                     not self._fse_fuse_gate
-                    and not self.do_naive_dispatch_combine
                     and moe_config.pcp_size == 1
                     and not routed_experts.quant_method.accepts_quantized_input
                     and not routed_experts.quant_method.is_monolithic
@@ -322,6 +322,7 @@ class MoERunner(MoERunnerInterface):
                 router.attach_gate(gate, skipped=skip_gate)
                 if skip_gate:
                     self.gate = None
+                    self._gate_skipped = True
 
         # Needed for string -> MoERunner layer lookup in custom ops.
         self.layer_name = layer_name
@@ -911,19 +912,39 @@ class MoERunner(MoERunnerInterface):
         self,
         hidden_states: torch.Tensor,
         router_logits: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        input_ids: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         # For naive dispatch/combine Dp/Ep, dispatch the hidden states and
-        # router logits to all experts.
+        # router logits to all experts. Input ids follow them so routers that
+        # condition on tokens (vision/hash routing) see the same rows.
         # NOTE: this will be removed once all kernels are migrated into the
         # MoEKernel framework.
         if self.do_naive_dispatch_combine:
-            result = get_ep_group().dispatch_router_logits(
-                hidden_states,
-                router_logits,
-                self.moe_config.is_sequence_parallel,
-            )
-            assert len(result) == 2
-            hidden_states, router_logits = result
+            if self._gate_skipped and input_ids is not None:
+                # A skipped gate leaves router_logits unused; carry input_ids
+                # in its slot so the dispatch does not gather a duplicate copy
+                # of hidden_states.
+                hidden_states, input_ids = get_ep_group().dispatch_router_logits(
+                    hidden_states,
+                    input_ids,
+                    self.moe_config.is_sequence_parallel,
+                )
+                router_logits = input_ids
+            else:
+                extra_tensors = [input_ids] if input_ids is not None else None
+                result = get_ep_group().dispatch_router_logits(
+                    hidden_states,
+                    router_logits,
+                    self.moe_config.is_sequence_parallel,
+                    extra_tensors=extra_tensors,
+                )
+                if extra_tensors is None:
+                    assert len(result) == 2
+                    hidden_states, router_logits = result
+                else:
+                    assert len(result) == 3
+                    hidden_states, router_logits, gathered = result
+                    input_ids = gathered[0]
 
         hidden_states_scale = None
         if (
@@ -941,7 +962,7 @@ class MoERunner(MoERunnerInterface):
                 hidden_states_scale = pcp_group.all_gather(hidden_states_scale, dim=0)
             router_logits = pcp_group.all_gather(router_logits, dim=0)
 
-        return hidden_states, router_logits, hidden_states_scale
+        return hidden_states, router_logits, hidden_states_scale, input_ids
 
     def _maybe_combine(
         self,
@@ -1029,10 +1050,12 @@ class MoERunner(MoERunnerInterface):
             # TODO(bnell): parts of the dispatch/combine steps will go away once
             # #32567 lands and the remaining kernels are made MKs.  The PCP
             # code will probably remain
-            hidden_states, router_logits, hidden_states_scale = self._maybe_dispatch(
+            (
                 hidden_states,
                 router_logits,
-            )
+                hidden_states_scale,
+                input_ids,
+            ) = self._maybe_dispatch(hidden_states, router_logits, input_ids)
 
             shared_output, hidden_states = self._apply_quant_method(
                 hidden_states=hidden_states,
