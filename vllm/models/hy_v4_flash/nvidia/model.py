@@ -270,8 +270,8 @@ class HYV4FlashForCausalLM(HYV4FlashForCausalLMMixin, HYV4ForCausalLM, SupportsM
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         validate_platform()
-        parallel = vllm_config.parallel_config
-        if parallel.enable_eplb:
-            vllm_config.model_config.hf_text_config.verify_parallel_config(parallel)
+        vllm_config.model_config.hf_text_config.verify_parallel_config(
+            vllm_config.parallel_config
+        )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)

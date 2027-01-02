@@ -50,7 +50,7 @@ class HYV4FlashDFlySpeculatorConfig(HYV4DFlySpeculatorConfig):
             for index in indices:
                 if (
                     type(index) is not int
-                    or not 1 <= index < target_text_config.num_hidden_layers
+                    or not 0 <= index < target_text_config.num_hidden_layers
                 ):
                     raise ValueError(
                         f"DFly {field} has an invalid target layer: {index}"

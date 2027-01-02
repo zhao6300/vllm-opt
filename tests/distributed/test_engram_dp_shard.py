@@ -155,8 +155,11 @@ def _reference(weight, scale_inv, ids) -> torch.Tensor:
             [0, 1, 2, 3],
         ),
         ("Qwen4ExpForConditionalGeneration", {}, 2, None, [0, 1]),
-        # HY4 Flash replicas keep private tables unless host_share_dir shares them.
+        # VllmConfig resolves the default; this test passes explicit settings.
         ("HYV4FlashForCausalLM", {}, 2, None, [0, 1]),
+        ("HYV4FlashForCausalLM", {"dp_shared_memory": True}, 2, [0, 2], [0, 1]),
+        ("HYV4FlashForCausalLM", {"dp_shared_memory": False}, 2, None, [0, 1]),
+        # host_share_dir also needs the group to choose its writer.
         (
             "HYV4FlashVLForConditionalGeneration",
             {"host_share_dir": "/dev/shm/engram"},
@@ -170,7 +173,13 @@ def test_engram_group_creation_honors_model_and_options(
     monkeypatch, architecture, options, tp_size, edp_ranks, etp_ranks
 ):
     config = SimpleNamespace(
-        model_config=SimpleNamespace(architecture=architecture, is_moe=False),
+        model_config=SimpleNamespace(
+            architecture=architecture,
+            is_moe=False,
+            hf_text_config=SimpleNamespace(
+                engram_layer_ids=[1], ple_layer_ids=[1]
+            ),
+        ),
         parallel_config=ParallelConfig(
             tensor_parallel_size=tp_size,
             data_parallel_size=4 // tp_size,
@@ -1239,6 +1248,96 @@ def test_engram_table_shared_across_dp_replicas(tp_size, monkeypatch, tmp_path):
         pytest.skip(f"Need {WORLD_SIZE} GPUs to run the test.")
     monkeypatch.setenv("VLLM_USE_BREAKABLE_CUDAGRAPH", "1")
     mp.spawn(_worker, args=(tp_size, get_open_port(), str(tmp_path)), nprocs=WORLD_SIZE)
+    cleanup_dist_env_and_memory()
+
+
+def _flash_shared_worker(rank: int, port: int, path: str) -> None:
+    torch.accelerator.set_device_index(rank)
+    update_environment_variables(
+        {
+            "RANK": str(rank),
+            "LOCAL_RANK": str(rank),
+            "WORLD_SIZE": "2",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": str(port),
+        }
+    )
+    vllm_config = VllmConfig(
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=1,
+            data_parallel_size=2,
+            data_parallel_rank=rank,
+            distributed_executor_backend="mp",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=8,
+            is_encoder_decoder=False,
+            max_num_batched_tokens=8,
+            max_num_seqs=8,
+        ),
+    )
+    vllm_config.engram_config = EngramConfig(cpu_offload=True, dp_shared_memory=True)
+    vllm_config.model_config = SimpleNamespace(
+        architecture="HYV4FlashForCausalLM",
+        is_moe=True,
+        sleep_mode_offload_cudagraph=False,
+        hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+    )
+    try:
+        init_distributed_environment(
+            world_size=2,
+            rank=rank,
+            distributed_init_method=f"file://{path}",
+            local_rank=rank,
+            backend=current_platform.dist_backend,
+        )
+        with set_current_vllm_config(vllm_config):
+            initialize_model_parallel(tensor_model_parallel_size=1)
+            from vllm.models.hy_v4_flash.common.engram import FlashEmbedding
+
+            sizes = [7, 11]
+            torch.manual_seed(0)
+            full = torch.randn(sum(sizes), 16).bfloat16()
+            for fp8 in (False, True):
+                emb = FlashEmbedding(sizes, 16, None, True, dp_shared_memory=True)
+                if fp8:
+                    weight = (full.float() * 10).to(torch.float8_e4m3fn)
+                    scales = torch.rand(sum(sizes)).bfloat16() + 0.5
+                    emb.load_weights(
+                        [
+                            ("embedding.weight", weight),
+                            ("embedding.weight_scale_inv", scales),
+                        ]
+                    )
+                else:
+                    weight, scales = full, None
+                    emb.load_weights([("embedding.weight", weight)])
+                got_weight, got_scales = emb.tables()
+                assert emb.dp_shared_memory
+                torch.testing.assert_close(
+                    got_weight.cpu().float(), weight.float(), atol=0, rtol=0
+                )
+                if fp8:
+                    assert got_scales is not None
+                    torch.testing.assert_close(got_scales.cpu(), scales, atol=0, rtol=0)
+                else:
+                    assert got_scales is None
+    finally:
+        cleanup_dist_env_and_memory()
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="CUDA or ROCm required"
+)
+def test_flash_engram_table_shared_across_dp_replicas(tmp_path):
+    """Flash Engram tables are mapped once per node across DP replicas."""
+    if torch.accelerator.device_count() < 2:
+        pytest.skip("Need 2 GPUs to run the test.")
+    mp.spawn(
+        _flash_shared_worker,
+        args=(get_open_port(), str(tmp_path / "dist")),
+        nprocs=2,
+    )
     cleanup_dist_env_and_memory()
 
 

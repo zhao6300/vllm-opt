@@ -12,6 +12,7 @@ from torch import nn
 
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
 from vllm.distributed import (
+    get_engram_dp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
     tensor_model_parallel_all_reduce,
@@ -28,11 +29,13 @@ from vllm.model_executor.model_loader.dummy_loader import DummyModelLoader
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter, sp_shard
+from vllm.models.deepseek_v41.common.engram import DPSharedEngramStorage
 from vllm.models.hy_v4_flash.common.engram_ops import (
     gated_update,
     lookup_norm,
     ngram_hashes,
 )
+from vllm.platforms import current_platform
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import get_accelerator_view_from_cpu_tensor
 
@@ -265,7 +268,9 @@ class FlashTableShare:
 
 
 class FlashEmbedding(nn.Module):
-    def __init__(self, sizes, dim, dtype, cpu_offload, share=None):
+    def __init__(
+        self, sizes, dim, dtype, cpu_offload, share=None, dp_shared_memory=False
+    ):
         super().__init__()
         self._share: FlashTableShare | None = share
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -280,6 +285,21 @@ class FlashEmbedding(nn.Module):
         self.cpu_offload = cpu_offload
         if cpu_offload and not is_uva_available():
             raise RuntimeError("Flash Engram CPU offload requires UVA")
+        self.dp_shared_memory = (
+            bool(dp_shared_memory) and cpu_offload and share is None
+        )
+        self._shared_group = get_engram_dp_group() if self.dp_shared_memory else None
+        if self.dp_shared_memory and (
+            self._shared_group is None or self._shared_group.world_size <= 1
+        ):
+            logger.warning_once(
+                "Flash Engram DP replicas cannot share a node-local table; "
+                "keeping one table per replica"
+            )
+            self.dp_shared_memory = False
+        self._shared_backing = None
+        self._shared_weight = None
+        self._shared_scale = None
         rows = self.vocab_end - self.vocab_start
         storage = {"device": "cpu", "pin_memory": True} if cpu_offload else {}
         self.embedding = nn.Module()
@@ -307,6 +327,56 @@ class FlashEmbedding(nn.Module):
             dim,
             dtype,
             cpu_offload,
+        )
+
+    def _allocate_shared(self, fp8: bool) -> None:
+        group = self._shared_group
+        assert group is not None
+        rows = self.vocab_end - self.vocab_start
+        weight_dtype = torch.float8_e4m3fn if fp8 else torch.bfloat16
+        weight_bytes = rows * self.dim * weight_dtype.itemsize
+        scale_bytes = rows * 2 if fp8 else 0
+        num_bytes = weight_bytes + scale_bytes
+        try:
+            views = None
+            if current_platform.is_cuda():
+                from vllm.models.deepseek_v41.nvidia.ops import engram_fabric_table
+
+                views = engram_fabric_table.share_host_table(num_bytes, group)
+            if views is not None:
+                host, gpu = views
+                backing = None
+            else:
+                host, gpu, backing = DPSharedEngramStorage.share_shm_file(
+                    num_bytes, group
+                )
+        except (RuntimeError, ImportError) as exc:
+            logger.warning_once(
+                "Flash Engram tables stay private to each DP replica: %s", exc
+            )
+            self.dp_shared_memory = False
+            return
+        self._shared_backing = backing
+        weight = host[:weight_bytes].view(weight_dtype).view(rows, self.dim)
+        self._shared_weight = gpu[:weight_bytes].view(weight_dtype).view(rows, self.dim)
+        self.embedding.weight = nn.Parameter(weight, requires_grad=False)
+        set_weight_attrs(self.embedding.weight, {"weight_loader": self._load_shard})
+        if fp8:
+            scale = host[weight_bytes:].view(torch.bfloat16)
+            self._shared_scale = gpu[weight_bytes:].view(torch.bfloat16)
+            self.embedding.weight_scale_inv = nn.Parameter(scale, requires_grad=False)
+            set_weight_attrs(
+                self.embedding.weight_scale_inv, {"weight_loader": self._load_shard}
+            )
+        self.fp8 = fp8
+        logger.info(
+            "Flash Engram table shared across %d DP replicas via %s: "
+            "%d rows x %d, dtype=%s",
+            group.world_size,
+            "/dev/shm" if backing is not None else "cuMem",
+            rows,
+            self.dim,
+            weight_dtype,
         )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -350,6 +420,20 @@ class FlashEmbedding(nn.Module):
         elif self.embedding.weight.numel() and not self.fp8:
             raise ValueError("BF16 Engram table must not have FP8 row scales")
         rows = value[self.vocab_start : self.vocab_end]
+        if self.dp_shared_memory and self._shared_weight is None:
+            self._allocate_shared(
+                value.dtype == torch.float8_e4m3fn if is_weight else True
+            )
+        if self.dp_shared_memory:
+            group = self._shared_group
+            assert group is not None
+            parameter = (
+                self.embedding.weight if is_weight else self.embedding.weight_scale_inv
+            )
+            if group.rank_in_group == 0:
+                default_weight_loader(parameter, rows)
+            torch.distributed.barrier(group=group.cpu_group)
+            return
         if self._share is not None:
             self._share.load(
                 self.embedding,
@@ -386,6 +470,9 @@ class FlashEmbedding(nn.Module):
 
     def tables(self) -> tuple[torch.Tensor, torch.Tensor | None]:
         """CUDA views of the local table rows and their FP8 row scales."""
+        if self.dp_shared_memory:
+            assert self._shared_weight is not None
+            return self._shared_weight, self._shared_scale
         if self._uva_weight is None:
             view = (
                 get_accelerator_view_from_cpu_tensor
@@ -426,14 +513,9 @@ class FlashEngram(nn.Module):
         index = layout.layer_ids.index(layer_id)
         sizes = [p for order in layout.primes[index] for p in order]
         storage = vllm_config.engram_config
-        if (
-            storage.disk_offload
-            or storage.embedding_across_dp
-            or storage.dp_shared_memory
-        ):
+        if storage.disk_offload or storage.embedding_across_dp:
             raise ValueError(
-                "Flash Engram requires private DP replicas with TP-local tables; "
-                "DP sharing, cross-DP sharding and disk offload are unsupported"
+                "Flash Engram does not support disk offload or cross-DP sharding"
             )
         dtype = None
         if loads_dummy_weights(vllm_config):
@@ -446,7 +528,12 @@ class FlashEngram(nn.Module):
                 storage.host_share_dir, vllm_config.model_config, layer_id
             )
         self.multi_head_embedding = FlashEmbedding(
-            sizes, layout.head_dim, dtype, storage.cpu_offload, share
+            sizes,
+            layout.head_dim,
+            dtype,
+            storage.cpu_offload,
+            share=share,
+            dp_shared_memory=storage.dp_shared_memory,
         )
         self.hidden_size, self.hc_mult = config.hidden_size, config.hc_mult
         local = self.multi_head_embedding

@@ -455,7 +455,7 @@ class HYV4DFlySpeculatorConfig(DFlySpeculatorConfig):
             if (
                 not isinstance(selected, list)
                 or len(selected) != config.num_hidden_layers
-                or any(type(i) is not int or not 1 <= i < layers for i in selected)
+                or any(type(i) is not int or not 0 <= i < layers for i in selected)
             ):
                 raise ValueError(
                     f"DFly {name} needs one valid target layer per draft layer"

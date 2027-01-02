@@ -3140,6 +3140,31 @@ def test_engram_dp_shared_memory_defaults_when_supported(
 
 
 @pytest.mark.skip_global_cleanup
+def test_flash_engram_shares_dp_host_tables_by_default():
+    """Flash DP shares one TP-sharded table per node instead of one per replica."""
+    model = SimpleNamespace(
+        architecture="HYV4FlashForCausalLM",
+        hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+    )
+    config = EngramConfig()
+    config.verify_model_config(model)
+    parallel = ParallelConfig(data_parallel_size=2)
+    config.resolve_dp_shared_memory(parallel)
+    assert config.dp_shared_memory is True
+    config.verify_parallel_config(parallel)
+
+
+@pytest.mark.parametrize("option", ["embedding_across_dp", "disk_offload"])
+def test_flash_engram_rejects_unsupported_dp_options(option):
+    model = SimpleNamespace(
+        architecture="HYV4FlashForCausalLM",
+        hf_text_config=SimpleNamespace(engram_layer_ids=[1]),
+    )
+    with pytest.raises(ValueError, match=f"Flash Engram does not support {option}"):
+        EngramConfig(**{option: True}).verify_model_config(model)
+
+
+@pytest.mark.skip_global_cleanup
 def test_engram_thp_rejects_explicit_shared_memory():
     with pytest.raises(
         ValueError, match="use_thp requires cpu_offload=True and dp_shared_memory=False"
@@ -3302,7 +3327,7 @@ _HOST_SHARED = {"host_share_dir": "/dev/shm/engram"}
         (_DSV41, 1, "auto", False, _HOST_SHARED, None),
         (_DSV41, 2, "auto", False, _HOST_SHARED, None),
         (_DSV41, 1, "dummy", False, _HOST_SHARED, "host_share_dir requires"),
-        (_HY4_FLASH, 2, "auto", False, _DP_SHARED, "does not support dp_shared"),
+        (_HY4_FLASH, 2, "auto", False, _DP_SHARED, None),
         (_HY4_FLASH, 2, "auto", False, _HOST_SHARED, None),
     ],
 )

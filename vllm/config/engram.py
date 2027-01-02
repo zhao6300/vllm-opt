@@ -81,9 +81,9 @@ class EngramConfig:
     memory without per-step Engram DP collectives. Uses host-NUMA cuMem shared
     by FABRIC handle where supported (on ROCm, HIP VMM host memory with
     VLLM_ROCM_ENGRAM_HIP_VMM=1), else /dev/shm (which then needs capacity and a
-    shared IPC namespace). Defaults to enabled when the model and other settings
-    allow it; Flash uses private replicas. Falls back to per-replica tables when
-    DP replicas are not co-located on one node or the host cannot hold them."""
+    shared IPC namespace). Defaults to enabled when the other settings allow it.
+    Falls back to per-replica tables when DP replicas are not co-located on one
+    node or the host cannot hold them."""
 
     host_share_dir: str | None = None
     """Directory, on a tmpfs such as /dev/shm, where independent engines on one
@@ -199,7 +199,7 @@ class EngramConfig:
                 "embeddings and non-empty n-gram layer ids."
             )
         if model_config.architecture in _FLASH_ENGRAM_ARCHITECTURES:
-            for option in ("dp_shared_memory", "embedding_across_dp", "disk_offload"):
+            for option in ("embedding_across_dp", "disk_offload"):
                 if getattr(self, option):
                     raise ValueError(f"Flash Engram does not support {option}")
         if self.disk_offload:
@@ -231,12 +231,8 @@ class EngramConfig:
                     "and embedding_across_dp"
                 )
 
-    def resolve_dp_shared_memory(
-        self,
-        parallel_config: "ParallelConfig",
-        model_config: "ModelConfig | None" = None,
-    ) -> None:
-        """Share host tables by default wherever the model supports them."""
+    def resolve_dp_shared_memory(self, parallel_config: "ParallelConfig") -> None:
+        """Share host tables by default wherever the configuration permits."""
         if self.dp_shared_memory is None:
             self.dp_shared_memory = (
                 self.cpu_offload
@@ -245,10 +241,6 @@ class EngramConfig:
                 and self.host_share_dir is None
                 and parallel_config.data_parallel_size > 1
                 and not parallel_config.enable_elastic_ep
-                and (
-                    model_config is None
-                    or model_config.architecture not in _FLASH_ENGRAM_ARCHITECTURES
-                )
             )
 
     def verify_parallel_config(self, parallel_config: "ParallelConfig") -> None:

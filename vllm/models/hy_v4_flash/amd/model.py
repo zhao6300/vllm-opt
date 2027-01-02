@@ -153,5 +153,8 @@ class HYV4FlashForCausalLM(  # unref: ignore[unused-class]
         # TODO: Wire up and validate EPLB for the ROCm MoE path before enabling it.
         if vllm_config.parallel_config.enable_eplb:
             raise ValueError("HYV4 Flash does not support EPLB on ROCm")
+        vllm_config.model_config.hf_text_config.verify_parallel_config(
+            vllm_config.parallel_config
+        )
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.init_weight_loading(vllm_config)

@@ -115,6 +115,52 @@ def _write_minimal_safetensors(path, tensors_meta):
     path.write_bytes(len(raw).to_bytes(8, "little") + raw)
 
 
+def test_hyv4_flash_dfly_accepts_zero_based_target_layer():
+    """DFly target layer indices are 0-based, so layer 0 is a valid target."""
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    target = HYV4FlashConfig(
+        num_hidden_layers=2,
+        hidden_size=256,
+        vocab_size=1024,
+        intermediate_size=512,
+        moe_intermediate_size=256,
+        num_attention_heads=8,
+        swa_num_attention_heads=8,
+        q_lora_rank=128,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        swa_qk_rope_head_dim=64,
+        v_head_dim=128,
+        swa_v_head_dim=128,
+        compressed_indexer_num_attention_heads=16,
+        layer_types=["indexed_attention", "indexed_attention"],
+        mlp_layer_types=["dense", "sparse"],
+        indexer_types=["full", "full"],
+        n_routed_experts=8,
+        num_experts_per_tok=2,
+        n_shared_experts=1,
+        rope_parameters={
+            "indexed_attention": {
+                "rope_type": "default",
+                "rope_theta": 10000.0,
+                "mrope_section": [12, 10, 10],
+                "mrope_interleaved": True,
+            }
+        },
+        dfly_num_hidden_layers=1,
+        dfly_target_index_layer=[0],
+        dfly_target_kv_layers=[0],
+        dfly_block_size=4,
+        dfly_mask_token_id=9,
+    )
+    draft = HYV4FlashDFlySpeculatorConfig.derive_draft_hf_config(
+        target, target_config=target
+    )
+    assert draft.target_index_layer == [0]
+    assert draft.target_kv_layers == [0]
+
+
 def test_hyv4_dfly_config_legacy_and_v2_derivation(tmp_path):
     from vllm.transformers_utils.configs.hy_v4 import HYV4Config
 
