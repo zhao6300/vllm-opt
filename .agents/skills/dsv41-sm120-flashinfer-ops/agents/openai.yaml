@@ -1,0 +1,4 @@
+interface:
+  display_name: "DSv4.1 SM120 FlashInfer Op Adoption"
+  short_description: "Survey the whole FlashInfer package, integrate, benchmark, and tune DSv4.1 SM120 ops."
+  default_prompt: "Use $dsv41-sm120-flashinfer-ops to survey all installed FlashInfer/b12x ops for DSv4.1 SM120, integrate profitable ones, benchmark them offline, and recommend real deployment parameters."
