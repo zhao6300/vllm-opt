@@ -19,7 +19,8 @@ Plans: exact token counts 1..8 (b12x's decode specializations, including
 the fused WO-B tile) and dynamic power-of-two buckets from 16 up to
 `VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS`, all prepared on the
 first eager call because b12x cannot prepare under CUDA graph capture.
-Anything outside that keeps the stock path.
+A bucket that cannot be prepared is skipped; batches above the largest
+prepared bucket keep the stock path.
 """
 
 from functools import cache
@@ -99,13 +100,14 @@ def _buckets() -> tuple[int, ...]:
     return tuple(buckets)
 
 
-def _bucket(tokens: int) -> int:
+def _bucket(tokens: int, buckets: tuple[int, ...] | None = None) -> int | None:
+    available = _buckets() if buckets is None else buckets
     if tokens <= _EXACT_MAX_TOKENS:
-        return tokens
-    for bucket in _buckets():
+        return tokens if tokens in available else None
+    for bucket in sorted(available):
         if bucket > _EXACT_MAX_TOKENS and tokens <= bucket:
             return bucket
-    raise AssertionError("tokens exceed the b12x WO cap")
+    return None
 
 
 def _geometry(layer: nn.Module) -> tuple[int, int, int, int, int, int, int]:
@@ -285,11 +287,12 @@ def _plan(
             )
             return None
         plans = _prepare(wo, key, device)
-        if plans is None:
+        if not plans:
             _FAILED.add(key)
             return None
         _PLANS[key] = plans
-    return plans[_bucket(tokens)]
+    bucket = _bucket(tokens, tuple(plans))
+    return None if bucket is None else plans[bucket]
 
 
 def _prepare(wo: Any, key: tuple, device: torch.device) -> dict[int, Any] | None:
@@ -308,8 +311,8 @@ def _prepare(wo: Any, key: tuple, device: torch.device) -> dict[int, Any] | None
         cos_sin_dtype,
     ) = key
     plans: dict[int, Any] = {}
-    try:
-        for bucket in _buckets():
+    for bucket in _buckets():
+        try:
             plan = wo.plan(
                 wo.Caps(
                     device=device,
@@ -338,16 +341,20 @@ def _prepare(wo: Any, key: tuple, device: torch.device) -> dict[int, Any] | None
                 int(spec.nbytes) for spec in plan.scratch_specs()
             )
             plans[bucket] = plan
-    except Exception as e:  # noqa: BLE001 - keep serving on the stock path
-        logger.warning(
-            "b12x WO projection (groups=%d, group_width=%d, rank=%d, "
-            "hidden=%d) could not be prepared, keeping the stock path: %s",
-            groups,
-            group_width,
-            rank,
-            hidden,
-            e,
-        )
+        except Exception as e:  # noqa: BLE001 - keep serving on the stock path
+            logger.warning(
+                "b12x WO projection (groups=%d, group_width=%d, rank=%d, "
+                "hidden=%d) token bucket %d could not be prepared, keeping "
+                "the stock path from there on: %s",
+                groups,
+                group_width,
+                rank,
+                hidden,
+                bucket,
+                e,
+            )
+            break
+    if not plans:
         return None
     logger.info("Prepared b12x WO projection plans for token counts %s.", list(plans))
     return plans

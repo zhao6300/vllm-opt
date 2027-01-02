@@ -31,7 +31,7 @@ class _Gate(torch.nn.Module):
         return F.linear(x.float(), self.weight.float()), None
 
 
-def _routers(monkeypatch):
+def _routers(monkeypatch, *, bias_vl=None, image_sentinel_lo=0):
     import vllm.model_executor.layers.fused_moe.router.sm12x_mega_gate_router as mg
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
         FusedTopKBiasRouter,
@@ -53,6 +53,8 @@ def _routers(monkeypatch):
         renormalize=True,
         routed_scaling_factor=1.5,
         scoring_func="sqrtsoftplus",
+        bias_vl=bias_vl,
+        image_sentinel_lo=image_sentinel_lo,
     )
     fused = Sm12xMegaGateRouter(**kwargs)
     stock = FusedTopKBiasRouter(**kwargs)
@@ -60,13 +62,15 @@ def _routers(monkeypatch):
     return mg, fused, stock
 
 
-def _stock_routing(stock, gate, x):
+def _stock_routing(stock, gate, x, input_ids=None):
     from vllm.model_executor.layers.fused_moe.router.fused_topk_bias_router import (
         FusedTopKBiasRouter,
     )
 
     logits, _ = gate(x)
-    return FusedTopKBiasRouter._compute_routing(stock, x, logits, None)
+    return FusedTopKBiasRouter._compute_routing(
+        stock, x, logits, None, input_ids=input_ids
+    )
 
 
 @pytest.mark.parametrize("rows", [1, 8, 64, 512])
@@ -84,6 +88,78 @@ def test_mega_gate_matches_fused_topk_bias(monkeypatch, rows):
     assert fused.uses_fused_gate
     assert torch.equal(ids.long(), ref_ids.long())
     torch.testing.assert_close(weights, ref_weights, atol=1e-6, rtol=1e-5)
+
+
+def test_mega_gate_routes_image_tokens_with_bias_vl(monkeypatch):
+    generator = torch.Generator(device="cuda").manual_seed(2)
+    bias_vl = (
+        torch.randn(EXPERTS, generator=generator, device="cuda") * 0.02
+    ).contiguous()
+    _, fused, stock = _routers(monkeypatch, bias_vl=bias_vl, image_sentinel_lo=129264)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.router."
+        "sm12x_mega_gate_router.get_moe_padding_mask",
+        lambda _: None,
+    )
+    gate = fused._gate()
+    rows = 16
+    x = (torch.randn(rows, HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
+    input_ids = torch.randint(0, 1000, (rows,), dtype=torch.int64, device="cuda")
+    input_ids[::3] = 129264
+    input_ids[1::5] = 129268
+    input_ids[2] = 129269
+    input_ids[4] = 129263
+    ref_weights, ref_ids = _stock_routing(stock, gate, x, input_ids)
+    weights, ids = fused._compute_routing(x, None, None, input_ids=input_ids)
+    assert fused.uses_fused_gate
+    assert fused._eager_plans
+    assert torch.equal(ids.long(), ref_ids.long())
+    torch.testing.assert_close(weights, ref_weights, atol=1e-6, rtol=1e-5)
+
+
+def test_mega_gate_captured_graph_updates_image_mask(monkeypatch):
+    generator = torch.Generator(device="cuda").manual_seed(3)
+    bias_vl = (
+        torch.randn(EXPERTS, generator=generator, device="cuda") * 0.02
+    ).contiguous()
+    _, fused, stock = _routers(monkeypatch, bias_vl=bias_vl, image_sentinel_lo=129264)
+    monkeypatch.setattr(
+        "vllm.model_executor.layers.fused_moe.router."
+        "sm12x_mega_gate_router.get_moe_padding_mask",
+        lambda _: None,
+    )
+    gate = fused._gate()
+    rows = 16
+    x = (torch.randn(rows, HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
+    input_ids = torch.randint(0, 1000, (rows,), dtype=torch.int64, device="cuda")
+    input_ids[::2] = 129264
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        weights, ids = fused._compute_routing(x, None, None, input_ids=input_ids)
+    for ids_value in (None, 7):
+        if ids_value is not None:
+            input_ids.fill_(ids_value)
+        graph.replay()
+        torch.cuda.synchronize()
+        ref_weights, ref_ids = _stock_routing(stock, gate, x, input_ids)
+        assert torch.equal(ids.long(), ref_ids.long())
+        torch.testing.assert_close(weights, ref_weights, atol=1e-6, rtol=1e-5)
+
+
+def test_b12x_wo_buckets_cover_prefill(monkeypatch):
+    from vllm.models.deepseek_v41.nvidia.ops import b12x_wo
+
+    monkeypatch.setenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "8192")
+    buckets = b12x_wo._buckets()
+    assert buckets[:8] == tuple(range(1, 9))
+    assert buckets[-1] == 8192
+    assert b12x_wo._bucket(8) == 8
+    assert b12x_wo._bucket(9) == 16
+    assert b12x_wo._bucket(513) == 1024
+    assert b12x_wo._bucket(8192) == 8192
+    assert b12x_wo._bucket(8193) is None
+    assert b12x_wo._bucket(300, (1, 2, 512)) == 512
+    assert b12x_wo._bucket(513, (1, 2, 512)) is None
 
 
 def test_mega_gate_masks_padded_rows(monkeypatch):

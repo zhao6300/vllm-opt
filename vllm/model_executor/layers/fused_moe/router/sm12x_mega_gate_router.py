@@ -39,6 +39,28 @@ _MAX_PLANS = 32
 _EAGER_MAX_TOKENS = 1024
 _MAX_EAGER_PLANS = 8
 
+# Captured steps share one image-token mask across layers: the first router
+# captured fills it, and every later layer in the same graph reads the filled
+# buffer. A capture-start epoch keeps each graph's masks separate; eager calls
+# drop the previous captures' entries.
+_CAPTURE_IMAGE_MASKS: dict[tuple[int, int, int, int, int], torch.Tensor] = {}
+_CAPTURE_EPOCH = 0
+_CAPTURE_MASK_CACHE_ENABLED = False
+
+
+def _on_capture_start(_graph: Any) -> None:
+    global _CAPTURE_EPOCH
+    _CAPTURE_EPOCH += 1
+
+
+try:
+    from torch.cuda.graphs import register_graph_capture_start_hook
+
+    register_graph_capture_start_hook(_on_capture_start)
+    _CAPTURE_MASK_CACHE_ENABLED = True
+except (ImportError, AttributeError):
+    pass
+
 
 @dataclass
 class _PlanEntry:
@@ -49,6 +71,7 @@ class _PlanEntry:
     barriers: torch.Tensor
     x: torch.Tensor
     mask: torch.Tensor | None
+    image_mask: torch.Tensor | None
 
 
 class Sm12xMegaGateRouter(FusedTopKBiasRouter):
@@ -64,6 +87,8 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         routed_scaling_factor: float,
         scoring_func: str,
         eplb_state: Any = None,
+        bias_vl: torch.Tensor | None = None,
+        image_sentinel_lo: int = 0,
     ) -> None:
         super().__init__(
             top_k=top_k,
@@ -73,6 +98,8 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
             routed_scaling_factor=routed_scaling_factor,
             scoring_func=scoring_func,
             eplb_state=eplb_state,
+            bias_vl=bias_vl,
+            image_sentinel_lo=image_sentinel_lo,
         )
         # Held in a plain dict: assigning the module directly would register it
         # again and duplicate its parameters in the model.
@@ -83,6 +110,7 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         self._eager_plans: OrderedDict[tuple, _PlanEntry] = OrderedDict()
         self._buffers: dict[int, tuple[torch.Tensor, ...]] = {}
         self._route_masks: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
+        self._image_masks: OrderedDict[tuple[int, int], torch.Tensor] = OrderedDict()
 
     def attach_gate(self, gate: torch.nn.Module, *, skipped: bool) -> None:
         """Bind the gate module; `skipped` means the runner no longer runs it."""
@@ -122,9 +150,11 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         indices_type: torch.dtype | None,
         input_ids: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        if _CAPTURE_IMAGE_MASKS and not torch.cuda.is_current_stream_capturing():
+            _CAPTURE_IMAGE_MASKS.clear()
         if input_ids is not None and self._hash_indices_table is not None:
             return None
-        if self.eplb_state is not None or self.bias_vl is not None:
+        if self.eplb_state is not None:
             return None
         if self.num_fused_shared_experts > 0:
             return None
@@ -164,8 +194,28 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
             or bias.data_ptr() % 16
         ):
             return None
+        image_bias = None
+        if self.bias_vl is not None and self.image_sentinel_lo > 0:
+            if (
+                input_ids is None
+                or input_ids.dim() != 1
+                or input_ids.shape[0] != x.shape[0]
+                or input_ids.device != x.device
+                or not input_ids.is_contiguous()
+            ):
+                return None
+            image_bias = self.bias_vl.data
+            if (
+                image_bias.dtype != torch.float32
+                or not image_bias.is_contiguous()
+                or image_bias.numel() != self.global_num_experts
+                or image_bias.data_ptr() % 16
+            ):
+                return None
 
-        entry = self._entry(x, weight, bias, get_moe_padding_mask(x.shape[0]))
+        entry = self._entry(
+            x, weight, bias, image_bias, input_ids, get_moe_padding_mask(x.shape[0])
+        )
         if entry is None:
             return None
         ids, weights = entry.plan.run()
@@ -177,6 +227,8 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        image_bias: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
         padding: torch.Tensor | None,
     ) -> _PlanEntry | None:
         """The plan for this batch, bound to operands that outlive the call.
@@ -191,20 +243,27 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         if not torch.cuda.is_current_stream_capturing() and (
             x.shape[0] <= _EAGER_MAX_TOKENS
         ):
-            return self._eager_entry(x, weight, bias, padding)
+            return self._eager_entry(x, weight, bias, image_bias, input_ids, padding)
 
         mask = None if padding is None else self._route_mask(padding)
+        if image_bias is None:
+            image_mask = None
+        elif torch.cuda.is_current_stream_capturing() and _CAPTURE_MASK_CACHE_ENABLED:
+            image_mask = self._capture_image_mask(input_ids, self.image_sentinel_lo)
+        else:
+            image_mask = self._image_mask(input_ids, self.image_sentinel_lo)
         key = (
             x.shape[0],
             x.shape[1],
             x.data_ptr(),
             0 if mask is None else mask.data_ptr(),
+            0 if image_mask is None else image_mask.data_ptr(),
         )
         entry = self._plans.get(key)
         if entry is not None:
             self._plans.move_to_end(key)
             return entry
-        entry = self._build(x, weight, bias, mask)
+        entry = self._build(x, weight, bias, mask, image_bias, image_mask)
         if entry is None:
             return None
         self._plans[key] = entry
@@ -217,9 +276,16 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         x: torch.Tensor,
         weight: torch.Tensor,
         bias: torch.Tensor | None,
+        image_bias: torch.Tensor | None,
+        input_ids: torch.Tensor | None,
         padding: torch.Tensor | None,
     ) -> _PlanEntry | None:
-        key = (x.shape[0], x.shape[1], padding is not None)
+        key = (
+            x.shape[0],
+            x.shape[1],
+            padding is not None,
+            image_bias is not None,
+        )
         entry = self._eager_plans.get(key)
         if entry is None:
             operand = torch.empty_like(x)
@@ -228,7 +294,12 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
                 if padding is not None
                 else None
             )
-            entry = self._build(operand, weight, bias, mask)
+            image_mask = (
+                torch.empty(x.shape[0], dtype=torch.bool, device=x.device)
+                if image_bias is not None
+                else None
+            )
+            entry = self._build(operand, weight, bias, mask, image_bias, image_mask)
             if entry is None:
                 return None
             self._eager_plans[key] = entry
@@ -239,6 +310,11 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         if padding is not None:
             # FlashInfer's mask marks the rows to route; vLLM's marks padding.
             torch.logical_not(padding, out=entry.mask)
+        if entry.image_mask is not None:
+            assert input_ids is not None
+            self._fill_image_mask(
+                entry.image_mask, input_ids, self.image_sentinel_lo
+            )
         return entry
 
     def _build(
@@ -247,6 +323,8 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
         weight: torch.Tensor,
         bias: torch.Tensor | None,
         mask: torch.Tensor | None,
+        image_bias: torch.Tensor | None,
+        image_mask: torch.Tensor | None,
     ) -> _PlanEntry | None:
         from vllm.utils.flashinfer import flashinfer_sm12x_mega_gate_plan
 
@@ -269,6 +347,8 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
                 self.top_k,
                 scoring_func=self.scoring_func,
                 bias=bias,
+                image_bias=image_bias,
+                image_token_mask=image_mask,
                 mask=mask,
                 routed_scaling_factor=self.routed_scaling_factor,
                 ep_rank=0,
@@ -285,7 +365,53 @@ class Sm12xMegaGateRouter(FusedTopKBiasRouter):
             self._unavailable = str(e)
             return None
 
-        return _PlanEntry(plan, ids, weights, scratch, barriers, x, mask)
+        return _PlanEntry(plan, ids, weights, scratch, barriers, x, mask, image_mask)
+
+    def _capture_image_mask(
+        self, input_ids: torch.Tensor | None, image_sentinel_lo: int
+    ) -> torch.Tensor:
+        assert input_ids is not None
+        key = (
+            _CAPTURE_EPOCH,
+            input_ids.device.index or 0,
+            input_ids.shape[0],
+            input_ids.data_ptr(),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        mask = _CAPTURE_IMAGE_MASKS.get(key)
+        if mask is None:
+            mask = torch.empty(
+                input_ids.shape[0], dtype=torch.bool, device=input_ids.device
+            )
+            _CAPTURE_IMAGE_MASKS[key] = mask
+            self._fill_image_mask(mask, input_ids, image_sentinel_lo)
+        return mask
+
+    def _image_mask(
+        self, input_ids: torch.Tensor | None, image_sentinel_lo: int
+    ) -> torch.Tensor:
+        """Stable image-token mask buffer for a captured step's input IDs."""
+        assert input_ids is not None
+        key = (input_ids.shape[0], input_ids.data_ptr())
+        mask = self._image_masks.get(key)
+        if mask is None:
+            mask = torch.empty(
+                input_ids.shape[0], dtype=torch.bool, device=input_ids.device
+            )
+            self._image_masks[key] = mask
+            while len(self._image_masks) > _MAX_PLANS:
+                self._image_masks.popitem(last=False)
+        else:
+            self._image_masks.move_to_end(key)
+        self._fill_image_mask(mask, input_ids, image_sentinel_lo)
+        return mask
+
+    @staticmethod
+    def _fill_image_mask(
+        mask: torch.Tensor, input_ids: torch.Tensor, image_sentinel_lo: int
+    ) -> None:
+        torch.ge(input_ids, image_sentinel_lo, out=mask)
+        mask.logical_and_(input_ids < image_sentinel_lo + 5)
 
     def _route_mask(self, padding: torch.Tensor) -> torch.Tensor:
         """Invert `padding` into a stable buffer the kernel can bind.

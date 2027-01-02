@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC: bool = False
     VLLM_FLASHINFER_DSV41_SM120_B12X_MHC_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ: bool = False
-    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 512
+    VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS: int = 8192
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS: str = ""
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_RS_MAX_TOKENS: int = 1024
     VLLM_FLASHINFER_DSV41_SM120_B12X_PCIE_AG: bool = False
@@ -1570,7 +1570,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Largest token count the b12x WO projection takes (exact plans 1..8 and
     # dynamic power-of-two buckets up to it, all prepared on first use).
     "VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS": lambda: int(
-        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "512")
+        os.getenv("VLLM_FLASHINFER_DSV41_SM120_B12X_WO_PROJ_MAX_TOKENS", "8192")
     ),
     # Opt-in SM12x MoE combine over PCIe: `fp8` or `bf16` replaces the
     # allgather_reducescatter backend's reduce-scatter with FlashInfer's b12x

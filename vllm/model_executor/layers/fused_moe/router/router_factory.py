@@ -240,7 +240,6 @@ def create_fused_moe_router(
         elif (
             e_score_correction_bias is not None
             and hash_indices_table is None
-            and bias_vl is None
             and num_fused_shared_experts == 0
             and gate is not None
             and scoring_func == "sqrtsoftplus"
@@ -254,6 +253,8 @@ def create_fused_moe_router(
                 renormalize=renormalize,
                 routed_scaling_factor=routed_scaling_factor,
                 scoring_func=scoring_func,
+                bias_vl=bias_vl,
+                image_sentinel_lo=image_sentinel_lo,
             )
 
         elif e_score_correction_bias is not None or hash_indices_table is not None:
